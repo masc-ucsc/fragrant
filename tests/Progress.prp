@@ -1,0 +1,219 @@
+const journal = import("../soc/Progress")
+const controller = import("../soc/Controller.Controller")
+const fw = import("../sage/firmware/Intermittent")
+const io = import("../soc/MMIO")
+const nor = import("SpiModel.Nor")
+
+// Cold boot both CPUs from the scan loader. Only the SPI model survives
+// a chip outage. Count programs and erases on actual chip-select edges.
+pub mod Job(clock:Clock, reset:Reset, outage:U1, sample:U16, after:U5,
+    mask:U32=0, duringRead:U1=0, warning:U1=0, protect:U1=0, torn:U1=0) -> (
+    cut:U1@[], failed:U1@[], done:U1@[], stopped:U1@[], running:U1@[],
+    writes:U5@[], erases:U8@[], a:U256@[], b:U256@[], pc:U64@[]) {
+  reg n:U7:[ordering="old"] = 0
+  reg written:U5:[ordering="old"] = 0
+  const load = U1(n < fw.words)
+  const unpowered = reset or outage != 0
+  mut pcs:[11]U64 = nil
+  for i in 0..<11 { pcs[i] = 0 }
+  wire miso:U1 = nil
+  const c = controller<withMCU=true, withProgress=true, sba=false, divider=2>(
+    clock, reset=unpowered, sageReset=0, hold=load, scanSet=load, scanValid=1,
+    scanPC=0x70000000, load, index=n, word=fw.image(index=n), miso,
+    externalEnable=0, tck=0, tms=1, tdi=0, present=0, available=0,
+    stopped=0, resetting=0, pcValid=0, pc=pcs, pins=(sample << 16) | 0x102,
+    powerWarning=warning)
+  const flash = nor<tasks=true>(clock, reset, csn=c.csn, sck=c.sck, mosi=c.mosi,
+    interrupt=U1(written == after), mask, duringRead, protect, torn)
+  miso = flash.miso
+  if unpowered {
+    n = 0
+    written = 0
+  } else {
+    if c.loaded != 0 { wrap n += 1 }
+    if flash.change != 0 { wrap written += 1 }
+  }
+  cut = flash.cut
+  writes = written
+  erases = flash.erases
+  a = flash.a
+  b = flash.b
+  pc = c.sagePC
+  running = c.mcuRun
+  stopped = U1(c.sageRetired != 0 and c.sagePC == 0x700000f0)
+  done = U1(c.gpioOut == 1 and c.mcuRetired != 0 and c.mcuPC == 0x71000038)
+  failed = c.fault | c.mcuFault | c.release | c.mcuHalted | flash.fault |
+    U1((c.csn == 0 and c.mcuRun == 0) or
+       (c.mcuRetired != 0 and c.mcuPC == 0x71000028))
+}
+
+test progress.continuous {
+  mut d = Job
+  tick 85000 {
+    d.reset = clock < 6
+    d.outage = 0
+    d.sample = 7
+    d.after = 31
+    step
+    assert(d.failed == 0 and d.stopped == 0 and d.cut == 0)
+    if d.done != 0 { break }
+  }
+  assert(d.done == 1 and d.writes == 22 and d.erases == 2, "20 page programs and two sector reuses")
+  assert(d.a == ((24 << 192) | (3 << 128) | (7 << 64) | 0xfffffffc00000003))
+  assert(d.b == ((34 << 192) | (4 << 128) | (7 << 64) | 0xfffffffb00000004))
+}
+
+test progress.cuts {
+  mut d = Job
+  mut boot:U3 = 0
+  mut hold:U4 = 0
+  tick 130000 {
+    d.reset = clock < 6
+    d.outage = U1(hold != 0)
+    d.sample = if boot == 0 { 7 } else { 99 }
+    // Boot 0 loses power after the first commit. Boot 1 fails during
+    // recovery. Boots 2..4 each lose the final acknowledgement of a
+    // durable commit. Boot 5 must only resend the answer.
+    d.after = if boot == 2 { 4 } elif boot < 5 { 5 } else { 31 }
+    d.duringRead = U1(boot == 1)
+    d.mask = if boot >= 2 { 0xffffffff } else { 0 }
+    step
+    if hold != 0 { wrap hold -= 1 }
+    else {
+      assert(d.failed == 0 and d.stopped == 0)
+      if d.done != 0 { break }
+      if d.cut != 0 {
+        assert(d.running == 1 and boot < 5)
+        if boot == 1 { assert(d.writes == 0, "recovery made no changes") }
+        wrap boot += 1
+        hold = 6
+      }
+    }
+  }
+  assert(boot == 5 and d.done == 1 and d.writes == 0, "no repeat after a lost commit reply")
+  assert(d.b == ((34 << 192) | (4 << 128) | (7 << 64) | 0xfffffffb00000004), "same result despite changed input")
+}
+
+test progress.torn {
+  mut d = Job
+  mut boundary:U3 = 0
+  mut recovery:U1 = 0
+  mut hold:U4 = 6
+  tick 550000 {
+    // On each fresh run break the erase or a page program of commit 3.
+    // This reuses the first slot, which already contains a valid tag.
+    d.reset = recovery == 0 and hold != 0
+    d.outage = U1(recovery != 0 and hold != 0)
+    d.after = if recovery == 0 { 10 + boundary } else { 31 }
+    d.mask = 0xaaaaaaaa
+    d.sample = if recovery == 0 { 7 } else { 99 }
+    step
+    if hold != 0 { wrap hold -= 1 }
+    else {
+      assert(d.failed == 0 and d.stopped == 0)
+      if d.cut != 0 {
+        assert(recovery == 0 and d.writes == 11 + boundary)
+        assert(d.b == ((15 << 192) | (2 << 128) | (7 << 64) | 0xfffffffd00000002), "last complete record survives")
+        recovery = 1
+        hold = 6
+      } elif d.done != 0 {
+        assert(recovery == 1 and d.writes == 12, "retry only steps 3 and 4")
+        assert(d.b == ((34 << 192) | (4 << 128) | (7 << 64) | 0xfffffffb00000004))
+        wrap boundary += 1
+        if boundary == 6 { break }
+        recovery = 0
+        hold = 6
+      }
+    }
+  }
+  assert(boundary == 6, "recover from torn erase, payloads and both halves of the tag")
+}
+
+test progress.warning {
+  mut d = Job
+  tick 6000 {
+    d.reset = clock < 6
+    d.outage = 0
+    d.sample = 7
+    d.warning = U1(clock == 50)
+    d.after = 31
+    step
+    assert(d.failed == 0 and d.done == 0 and d.writes == 0)
+    if d.stopped != 0 { break }
+  }
+  assert(d.stopped == 1 and d.running == 1, "pending power warning prevents new commits without holding the MCU")
+}
+
+test progress.media {
+  mut d = Job
+  mut failure:U2 = 0
+  mut restart:U4 = 6
+  mut warning:U1 = 0
+  tick 40000 {
+    d.reset = restart != 0
+    d.outage = 0
+    d.sample = 7
+    d.after = 31
+    d.protect = U1(failure == 0)
+    d.torn = U1(failure == 1)
+    d.warning = warning
+    step
+    if restart != 0 { wrap restart -= 1 }
+    else {
+      assert(d.failed == 0 and d.done == 0 and d.a#[0..+64] == 0, "never publish a failed SPI commit")
+      if failure == 2 and d.writes == 1 { warning = 1 }
+      if d.stopped != 0 {
+        if failure == 0 { assert(d.writes == 0, "write enable refused") }
+        else { assert(d.writes == 1, "readback failure or warning blocks further programming") }
+        wrap failure += 1
+        if failure == 3 { break }
+        restart = 6
+      }
+    }
+  }
+  assert(failure == 3)
+}
+
+// Drive malformed commands and media independently of the RV64 image.
+pub mod Port(clock:Clock, reset:Reset, action:U3, fault:U3) ->
+    (ready:U1@[], denied:U1@[], write:U1@[], result:U64@[]) {
+  wire response:io.Reply = nil
+  const address = if action == 3 { 0x60000208 } elif action == 4 { 0x60000220 } else { 0x60000200 }
+  const ctl = journal.Progress<timeout=8>(clock, reset, inhibit=0, device=response,
+    host=(valid=1, write=U1(action != 0), address=address,
+      mask=if action == 5 { 15 } else { 255 }, data=action))
+  const tagA = if fault == 3 { 0x55555555 } elif fault == 4 { 0xffffffff } else { 0xfffffffe00000001 }
+  const tagB = if fault == 4 { 0xffffffff00000000 } elif fault == 5 { 0xfffffffc00000003 } else { 0 }
+  response = (ready=U1(fault != 1), denied=U1(fault == 2),
+    data=if ctl.access.index == 0 { tagA } elif ctl.access.index == 4 { tagB } else { 0 })
+  ready = ctl.reply.ready
+  denied = ctl.reply.denied
+  write = ctl.access.valid & ctl.access.write
+  result = ctl.reply.data
+}
+
+test progress.errors {
+  mut d = Port
+  mut cases:U3 = 0
+  mut hold:U1 = 0
+  tick 96 {
+    d.reset = clock%16 == 0
+    d.action = if clock%16 == 1 or hold != 0 { 1 } elif clock%16 == 12 { 3 }
+               elif clock%16 == 13 { 2 } elif clock%16 == 14 { 4 }
+               elif clock%16 == 15 { 5 } else { 0 }
+    d.fault = clock >> 4
+    step
+    if clock%16 == 1 { hold = 1 }
+    elif hold != 0 and d.ready != 0 { hold = 0 }
+    assert(d.write == 0, "no writes from a malformed or incomplete command")
+    if clock%16 == 10 {
+      assert(d.ready == 1 and d.denied == 0)
+      if clock < 16 { assert(d.result == 0x100000003, "one valid slot") }
+      elif clock >> 4 == 4 { assert(d.result == 3, "generation wraps to zero") }
+      else { assert(d.result == 4, "timeout, denial or invalid headers require recovery") }
+      wrap cases += 1
+    }
+    if clock%16 >= 14 { assert(d.denied == 1, "reject aliases and partial writes") }
+  }
+  assert(cases == 6)
+}

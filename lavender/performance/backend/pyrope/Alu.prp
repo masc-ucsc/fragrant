@@ -1,0 +1,108 @@
+const bru = import("Branch")
+
+// Opcodes are the seven bits of AluOpcodes in backend/decode/opcode/Opcode.scala.
+// Group by the source's high bits to share word extension and masked logic.
+comb word(a:U64, b:U64, lui:U64, op:U4) -> (result:U64) {
+  const x    = a#[0..+32]
+  const n    = b#[0..+5]
+  const back = (0 - n)#[0..+5]
+  const sum  = (x + b)#[0..+32]
+  const w    = match op {
+    == 0 { sum }
+    == 1 { (a#[0] + b)#[0..+32] }
+    == 2 { (a - b)#[0..+32] }
+    == 3 { lui#[0..+32] }
+    == 4 { sum#[0] }
+    == 5 { sum#[0..+8] }
+    == 6 { sum#[0..+16] }
+    == 7 { sum#sext[0..+16]#[0..+32] }
+    == 8 { (x << n)#[0..+32] }
+    == 9 { x >> n }
+    in (10, 11) { (x#sext[0..+32] >> n)#[0..+32] }
+    else { if op#[0] == 0 { ((x << n) | (x >> back))#[0..+32] } else { ((x >> n) | (x << back))#[0..+32] } }
+  }
+  result = w#sext[0..+32]#[0..+64]
+}
+
+comb logic(a:U64, b:U64, op:U7) -> (result:U64) {
+  mut orcb:U64 = 0
+  mut rev8:U64 = 0
+  mut revb:U64 = 0
+  for i in 0..<8 {
+    const byte = a#[i*8..+8]
+    orcb#[i*8..+8]       = if byte == 0 { 0 } else { 255 }
+    rev8#[(7 - i)*8..+8] = byte
+    for j in 0..<8 {
+      revb#[i*8 + j] = byte#[7 - j]
+    }
+  }
+  const rhs  = if op#[5] == 0 and op#[0] != 0 { b ^ 0xffffffffffffffff } else { b }
+  const base = match op#[1..+2] {
+    == 0 { a & rhs }
+    == 1 { a | rhs }
+    == 2 { a ^ rhs }
+    else { orcb }
+  }
+  const half = (b#[0..+16] << 16) | a#[0..+16]
+  // MiscResultSelect ignores bit 2 outside the logic group.
+  result = match op & 0x7b {
+    == 0x48 { a#sext[0..+8]#[0..+64] }
+    == 0x49 { (b#[0..+8] << 8) | a#[0..+8] }
+    == 0x4a { a#sext[0..+16]#[0..+64] }
+    == 0x4b { half#sext[0..+32]#[0..+64] }
+    == 0x50 { revb }
+    == 0x51 { rev8 }
+    == 0x52 { (b#[0..+32] << 32) | a#[0..+32] }
+    == 0x53 { (a & 0xffffffffffffff00) | b }
+    == 0x58 { a#[0..+32] << 1 }
+    == 0x59 { a#[0..+32] << 2 }
+    == 0x5a { a#[0..+32] << 3 }
+    == 0x5b { a#[8..+8] }
+    else { if op#[5] == 0 { base } elif op#[0] == 0 { base#[0] } else { base#[0..+16] } }
+  }
+}
+
+comb compare(a:U64, b:U64, op:U3) -> (result:U64) {
+  const signedLess = bru.less(a, b)
+  result = match op {
+    == 0 { (a - b)#[0..+64] }
+    == 1 { U1(a < b) }
+    in (2, 3) { signedLess }
+    == 4 { if a < b { b } else { a } }
+    == 5 { if a < b { a } else { b } }
+    == 6 { if signedLess != 0 { b } else { a } }
+    else { if signedLess != 0 { a } else { b } }
+  }
+}
+
+pub mod Alu(a:U64, b:U64, op:U7) -> (result:U64@[0]) {
+  const n       = b#[0..+6]
+  const back    = (0 - n)#[0..+6]
+  const bit     = 1 << n
+  const lui     = ((b & 0xfffffffffffff000) + b#sext[0..+12])#[0..+64]
+  const shifted = if op#[0] == 0 and op#[1..+2] != 3 { a#[0..+32] } else { a }
+  // Follow the RTL group selects even for opcode aliases that decode
+  // does not issue. Rotate uses only bit 1, compare uses bits 2:0.
+  // The upper bounds overlap. Lower opcodes have priority.
+  const value = if op == 0 { a#[0..+32] << n }
+    elif op == 1 { a << n }
+    elif op == 2 { a & (bit ^ 0xffffffffffffffff) }
+    elif op == 3 { a | bit }
+    elif op == 4 { a ^ bit }
+    elif op == 5 { a >> n }
+    elif op == 6 { a#[n] }
+    elif op == 7 { (a#sext[0..+64] >> n)#[0..+64] }
+    elif op < 16 { if op#[1] == 0 { (a << n) | (a >> back) } else { (a >> n) | (a << back) } }
+    elif op < 0x20 { word(a, b, lui, op=op#[0..+4]) }
+    elif op == 0x20 { a#[0..+32] + b }
+    elif op == 0x21 { a#[0] + b }
+    elif op == 0x22 { a + b }
+    elif op == 0x23 { lui }
+    elif op < 0x28 { (a >> (29 + op#[0..+2])) + b }
+    elif op < 0x30 { (shifted << (1 + op#[1..+2])) + b }
+    elif op < 0x40 { compare(a, b, op=op#[0..+3]) }
+    elif op < 0x70 { logic(a, b, op) }
+    elif op < 0x78 { if (b != 0) == (op#[1] != 0) { 0 } else { a } }
+    else { 0 }
+  result = value#[0..+64]
+}

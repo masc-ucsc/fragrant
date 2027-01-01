@@ -1,0 +1,19 @@
+const router = import("../jasmine/Jasmine.Jasmine")
+
+formal jasmine.arbitration {
+  mut dut = router
+  assert((dut.grant & (dut.grant - 1)) == 0, "at most one grant")
+  assert((dut.grant & dut.valid) == dut.grant, "only grant valid requests")
+  assert(dut.accept == 0 implies dut.grant == 0, "no admission under backpressure")
+  assert((dut.reset == false and dut.accept == 1) implies
+         (dut.grant != 0) == (dut.valid != 0), "serve waiting clients")
+  assert(dut.reset == true implies (dut.reply == 0 and dut.grant == 0), "quiet in reset")
+  assert(dut.cursor < 9, "cursor stays within the Garden")
+  assert((dut.reset == false and dut.accept == 1 and dut.valid == 511) implies
+         dut.grant == (1 << dut.cursor), "honor round-robin priority")
+  assert((dut.reply & (dut.reply - 1)) == 0, "single response recipient")
+  assert((dut.rspValid == 0 or dut.target >= 9) implies dut.reply == 0, "ignore invalid destinations")
+  assert((dut.reset == false and dut.rspValid == 1 and dut.target < 9) implies
+         dut.reply == (1 << dut.target), "route by origin")
+  assert((dut.receive != 0) == ((dut.reply & dut.ready) != 0), "use the selected client's ready")
+}

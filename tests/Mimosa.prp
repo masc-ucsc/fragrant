@@ -1,0 +1,17 @@
+const fifo = import("../mimosa/pyrope/prim_fifo_sync.prim_fifo_sync")
+
+test mimosa.fifo {
+  mut dut = fifo
+  tick 12 {
+    dut.rst_ni = U1(clock != 0)
+    dut.wvalid_i = U1(clock <= 6 or clock == 9)
+    dut.wdata_i = clock
+    dut.rready_i = U1(clock >= 6 and clock <= 9)
+    dut.clr_i = U1(clock == 10)
+    step
+    if clock == 5 { assert(dut.full_o == 1 and dut.wready_o == 0) }
+    if clock >= 5 and clock < 9 { assert(dut.rdata_o == clock - 4) }
+    if clock == 9 { assert(dut.depth_o == 1 and dut.rdata_o == 9) }
+    if clock >= 10 { assert(dut.depth_o == 0 and dut.rvalid_o == 0) }
+  }
+}

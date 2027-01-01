@@ -1,0 +1,88 @@
+const cpu = import("core/smolrv64_core.smolrv64_core")
+const icache = import("rv_icache/rv_icache.rv_icache")
+const lsu = import("@ROOT@/soc/SmolLSU")
+const line = import("@ROOT@/lavender/performance/cache/pyrope/Line")
+const port = import("@ROOT@/lavender/performance/cache/pyrope/L2Tap")
+
+// Bare M-mode bring-up. The D-cache lives in SmolPeers so its directory
+// can revoke ownership even while the CPU is held in reset.
+pub mod SmolCPU(
+  clock:Clock, reset:Reset, advance:U1, hartId:U64=0, resetCause:U5, mtime:U64, probe:line.Query,
+  fill:port.Reply, reply:line.Reply,
+) -> (
+  fetch:port.Request@[], access:lsu.Word@[], fault:U1@[],
+  retire:U4@[], pc:U160@[], insn:U128@[],
+) {
+  const coreClock = Clock(clock_pin=clock, enable=advance != 0 or reset)
+  wire busy:U1 = nil
+  wire ack:U1 = nil
+  wire valid:U1 = nil
+  wire tag:U17 = nil
+  wire pair:U128 = nil
+  wire ia:U1 = nil
+  wire im:U1 = nil
+  wire da:U1 = nil
+  wire blocked:U1 = nil
+  wire room:U1 = nil
+  wire answer:U64 = nil
+  wire slow:U1 = nil
+  wire fast:U1 = nil
+  wire pre:U4 = nil
+  wire returned:U4 = nil
+  const p = cpu(clk=coreClock, reset=U1(reset), ic_busy=busy, ic_ack=ack,
+    ic_valid=valid, ic_data=pair, ic_rtag=tag, hart_id=hartId, reset_cause=resetCause, hw_ip=0, mtime,
+    hpm_dc_access=da, hpm_dc_miss=0, hpm_ic_access=ia, hpm_ic_miss=im,
+    dmem_rdata=answer, dmem_rvalid=slow, dmem_rvalid_c=fast,
+    dmem_rtag_resp=returned, dmem_pre_a=pre, dmem_pre_b=0, dmem_src_b=0,
+    dmem_rdata_c=answer, dmem_rbusy=blocked, dmem_fans=0, dmem_fok=0,
+    dmem_wready=0, dmem_waccept=0, dmem_wroom=room,
+    ptw_rdata=0, ptw_rvalid=0, dptw_rdata=0, dptw_rvalid=0)
+  const d = lsu.SmolLSU(clock, reset, advance, ren=p.dmem_ren, raddr=p.dmem_raddr,
+    fast=p.dmem_rfast, tag=p.dmem_rtag, wen=p.dmem_wen, waddr=p.dmem_waddr,
+    data=p.dmem_wdata, mask=p.dmem_wmask, reply)
+  da = reply.ready
+  answer = d.rdata
+  slow = d.valid
+  fast = d.tagged
+  returned = d.response
+  pre = d.pre
+  blocked = d.busy
+  room = d.room
+  const unsupported = p.ptw_read | p.dptw_read | p.dmem_cbo | p.ifence |
+    (p.dmem_ren & p.dmem_runcached) | (p.dmem_wen & p.dmem_wuncached)
+  access = if reset or unsupported != 0 { (valid=0, write=0, address=0, bits=0, mask=0) }
+           else { d.request }
+
+  // Capture each I-cache pulse once. L2 can return on either phase of
+  // the Garden clock. Keep the response until the next enabled edge.
+  reg pending:line.Query:[clock_pin=clock, ordering="old"] = line.idle
+  reg ready:U1:[clock_pin=clock, ordering="old"] = 0
+  reg bits:U512:[clock_pin=clock, ordering="old"] = nil
+  const ic = icache(clk=coreClock, reset=U1(reset),
+    rd_req=p.ic_req, rd_addr=p.ic_va, rd_pa=p.ic_pa, rd_tag=p.ic_tag,
+    inv_req=0, ep_bump=p.imem_ctx_chg, fill_hold=p.imem_hold, fill_cancel=p.imem_cancel,
+    pb_v=probe.valid, pb_pa=probe.key << 6, l2_rdata=bits, l2_ack=ready)
+  busy = ic.inv_busy
+  ack = ic.rd_ack
+  valid = ic.rd_valid
+  tag = ic.rd_resp_tag
+  pair = ic.rd_data
+  ia = ic.perf_access
+  im = ic.perf_miss
+  if advance != 0 {
+    ready = 0
+    if ic.l2_req != 0 { pending = (valid=1, key=ic.l2_addr) }
+  }
+  if fill.ready != 0 {
+    pending = line.idle
+    bits = fill.bits
+    ready = 1
+  }
+  fetch = (valid=pending.valid, key=pending.key, write=0, mask=0, bits=0)
+  retire = if advance != 0 and !reset { p.retire } else { 0 }
+  pc = p.retire_pc
+  insn = p.retire_insn
+  fault = U1(!reset and (unsupported != 0 or fill.bad != 0 or d.fault != 0 or
+    ic.err != 0 or p.fe_err != 0 or p.lsu_err != 0 or
+    (advance != 0 and ic.l2_req != 0 and pending.valid != 0)))
+}

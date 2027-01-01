@@ -1,0 +1,282 @@
+const cmd    = import("../cache/pyrope/MemoryOp")
+const cfg    = import("../common/pyrope/XSConfig")
+const line   = import("../cache/pyrope/Line")
+const hier   = import("../cache/pyrope/Hierarchy")
+const scalar = import("../mem/pyrope/ScalarAccess")
+
+// Very small L2 forces inclusive eviction of a still-resident L1 line.
+pub mod memory(
+  clock:Clock,
+  reset:Reset,
+  run:U1,
+  load:U1,
+  slot:U9,
+  word:U64,
+  address:U64,
+  active:U1,
+  store:U1,
+  probe:U1,
+  blocked:U1=0,
+  lr:U1=0,
+  pair:U1,
+  parallel:U1,
+) -> (
+  accept:U1@[],
+  both:U2@[],
+  copy:U64@[],
+  data:U64@[],
+  e:hier.Events@[],
+  hit:U1@[],
+  install:U1@[],
+  readback:U64@[],
+  ready:U1@[],
+  reserved:U1@[],
+  sent:U1@[],
+) {
+  const C                  = cfg.params(
+    sets=8,
+    ways=2,
+    iSets=8,
+    iWays=2,
+    l2Banks=2,
+    l2Sets=2,
+    llcSets=2,
+    llcClientSets=2,
+    llcClientWays=4,
+    llcWays=2,
+    l2Ways=2,
+    l2Misses=4,
+    nMissEntries=4,
+    dPrefetch=1,
+    iPrefetch=1,
+    ramCycles=4,
+    prefetch=false,
+    loadPipelineWidth=2,
+  )
+  const mem:scalar.Request = (compare=0, address=address, size=3, data=word, store=store, command=if lr != 0 { cmd.lr } elif store != 0 { 1 } else { 0 })
+  const snoop:line.Query   = (key=address#[6..+58], valid=probe)
+  mut reads:[2]line.Read = nil
+  reads[0] = (covered=0, age=0, address=address, size=3, valid=pair)
+  reads[1] = (covered=0, age=1, address=if parallel != 0 { 0x80000448 } else { (address + 64)#[0..+64] }, size=3, valid=pair)
+  mut predicted:[2]line.Query = nil
+  predicted[0] = line.idle
+  predicted[1] = line.idle
+  const system = hier.Hierarchy<C>(
+    predicted,
+    clock,
+    reset,
+    run,
+    load,
+    slot,
+    word,
+    mem,
+    update=line.noUpdate,
+    reads,
+    sample=reads,
+    pc=0x80000040,
+    serial=active,
+    enable=1,
+    injectFault=0,
+    probe=snoop,
+    probeEnable=blocked ^ 1,
+  )
+  reg hand:U2:[reset_pin=reset] = 0
+  accept   = hand#[0]
+  sent     = hand#[1]
+  hand     = (system.probeDone << 1) | system.probeReady
+  reserved = system.reserved
+  ready    = system.commit.ready
+  data     = system.commit.data
+  readback = system.readback
+  reg sampled:hier.Events = nil
+  e       = sampled
+  sampled = system.events
+  reg got:U1:[reset_pin=reset] = 0
+  hit = got
+  got = system.snoop.valid
+  reg released:U64 = nil
+  copy     = released
+  released = system.snoop.bits#[0..+64]
+  install  = system.events.dFill
+  both     = (system.reply[1].ready << 1) | system.reply[0].ready
+}
+test memory.dirty {
+  mut d = memory
+  tick 41 {
+    d.reset    = clock == 0
+    d.run      = U1(clock >= 2)
+    d.load     = U1(clock == 1)
+    d.slot     = 128
+    d.word     = if clock == 1 { 42 } else { 77 }
+    d.address  = 0x80000400
+    d.active   = U1(clock >= 2 and clock < 36)
+    d.store    = U1(clock == 34)
+    d.probe    = U1(clock == 37)
+    d.pair     = 0
+    d.parallel = 0
+    step
+    if clock == 4 {
+      assert(d.e.dMiss == 1)
+    }
+    if clock == 33 {
+      assert(d.e.dFill == 1)
+    }
+    if clock >= 2 and clock < 33 {
+      assert(d.ready == 0)
+    }
+    if clock == 33 {
+      assert(d.ready == 1 and d.data == 42)
+    }
+    if clock == 35 {
+      assert(d.ready == 1 and d.data == 77)
+    }
+    if clock == 37 or clock == 38 {
+      assert(d.hit == 0)
+    }
+    if clock == 39 {
+      assert(d.hit == 1 and d.copy == 77)
+    }
+    if clock == 40 {
+      assert(d.readback == 77)
+    }
+  }
+}
+test memory.replace {
+  mut d       = memory
+  mut dirty   = false
+  mut release = false
+  mut second  = false
+  tick 191 {
+    d.reset    = clock == 0
+    d.run      = U1(clock >= 2)
+    d.load     = U1(clock == 1)
+    d.slot     = 128
+    d.word     = if clock == 1 { 42 } else { 77 }
+    d.address  = if clock < 40 or clock >= 150 { 0x80000400 } elif clock < 76 { 0x80000500 } elif clock < 113 { 0x80000600 } else { 0x80000700 }
+    d.active   = U1(clock >= 2 and (clock < 37 or clock >= 40))
+    d.store    = U1(clock == 34)
+    d.pair     = U1(clock == 38)
+    d.parallel = 0
+    d.probe    = 0
+    step
+    if clock == 38 {
+      assert(d.both == 1 and d.e.bankConflict == 1)
+    }
+    if clock >= 40 {
+      if d.e.writeback != 0 {
+        dirty = true
+      }
+      if d.e.invalidate != 0 {
+        release = true
+      }
+      if clock >= 150 and d.e.dMiss != 0 {
+        second = true
+      }
+    }
+    if clock == 189 {
+      assert(d.ready == 1 and d.data == 77)
+    }
+  }
+  assert(dirty and release and second)
+}
+// Hit under miss. The two requests use different
+// data banks. A stream of duplicate misses should allocate only once.
+test memory.parallelReads {
+  mut d      = memory
+  mut seen   = false
+  mut joined = false
+  tick 77 {
+    d.reset    = clock == 0
+    d.run      = U1(clock >= 2)
+    d.load     = U1(clock == 1)
+    d.slot     = 128
+    d.word     = 42
+    d.address  = 0x80000400
+    d.active   = U1(clock >= 2 and clock < 35)
+    d.store    = 0
+    d.probe    = 0
+    d.pair     = U1(clock >= 36)
+    d.parallel = 1
+    step
+    if clock >= 36 {
+      assert(d.e.bankConflict == 0)
+      if d.install != 0 {
+        // Full-line refill takes all banks. Only its own forwarded beat succeeds.
+        assert(d.both == 2)
+      } else {
+        assert(d.both#[0] == 1)
+      }
+      if d.e.dMiss != 0 {
+        assert(!seen)
+        seen = true
+      }
+      if d.e.merged != 0 {
+        joined = true
+      }
+    }
+    if clock >= 72 {
+      assert(d.both == 3)
+    }
+  }
+  assert(seen and joined)
+}
+
+// Fill one slice under backpressure, then enqueue on the other slice.
+// All five tasks share one snoop port. The first dequeue takes place
+// while the first slice is still reporting full.
+test memory.probes {
+  mut d = memory
+  // Two RXSNP slots precede each four-entry SourceB queue.
+  tick 13 {
+    d.reset    = clock == 0
+    d.run      = 1
+    d.load     = 0
+    d.slot     = 0
+    d.word     = 0
+    d.address  = 0x80000400
+    d.active   = 0
+    d.store    = 0
+    d.probe    = U1(clock >= 1 and clock <= 7)
+    d.blocked  = U1(clock < 7)
+    d.pair     = 0
+    d.parallel = 0
+    step
+    if clock >= 1 and clock <= 7 {
+      assert(d.accept == U1(clock != 7))
+    }
+    assert(d.sent == U1(clock >= 7 and clock < 13))
+  }
+}
+
+test memory.lockedProbe {
+  mut d        = memory
+  mut accepted = false
+  mut issued   = false
+  tick 110 {
+    d.reset    = clock == 0
+    d.run      = U1(clock >= 2)
+    d.load     = U1(clock == 1)
+    d.slot     = 128
+    d.word     = 42
+    d.address  = 0x80000400
+    d.active   = U1(clock >= 2 and clock <= 34)
+    d.lr       = 1
+    d.store    = 0
+    d.probe    = U1(clock == 37)
+    d.pair     = 0
+    d.parallel = 0
+    step
+    if clock == 37 {
+      assert(d.reserved != 0 and d.accept != 0)
+      accepted = true
+    }
+    if d.sent != 0 {
+      assert(accepted and !issued and d.reserved == 0)
+      issued = true
+    }
+    if clock >= 38 and clock < 89 {
+      assert(d.reserved != 0 and !issued)
+    }
+  }
+  assert(issued)
+}

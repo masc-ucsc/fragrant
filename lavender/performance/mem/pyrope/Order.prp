@@ -1,0 +1,91 @@
+const u = import("../../backend/pyrope/IntUop")
+// Additional aligned stores retired with the ordered port. The physical
+// SQ still drains at most two sectors per cycle.
+pub type Batch<C> = (count:Unsigned(bits=std.clog2(C.commitWidth + 1)), rows:Unsigned(bits=204*C.commitWidth))
+pub type Sector   = (key:U60, mask:U16, bits:U128)
+pub comb unpack(row:U204) -> (store:Sector) {
+  store = (bits=row#[76..+128], key=row#[0..+60], mask=row#[60..+16])
+}
+pub type Train<C>      = (valid:U1, ld:u.Index<C>, st:u.Index<C>)
+pub type Prediction<C> = (wait:U1, strict:U1, store:Unsigned(bits=std.clog2(C.storeQueue)))
+pub type Match<C>      = (slot:u.Index<C>, word:U61, mask:U16)
+pub type Address<C>    = (valid:U1, entry:Match<C>, idx:Unsigned(bits=std.clog2(C.storeQueue)))
+pub type Forward<C>    = (
+  producer:Unsigned(bits=std.clog2(C.storeQueue)),
+  unknown:Unsigned(bits=C.storeQueue),
+  data:U64,
+  mask:U8,
+  blocked:U1,
+  multiple:U1,
+  nuke:U1,
+  fresh:U1,
+)
+pub type Tag<C>        = (base:u.Tag<C>, data:u.Tag<C>)
+pub type Data          = (base:U64, data:U64)
+pub type Watch<C>      = (valid:U1, entry:Match<C>, pending:Unsigned(bits=C.storeQueue))
+pub type Events        = (
+  tlbRetry:U1,
+  predicted:U1,
+  canceled:U1,
+  rejected:U1,
+  baseCancel:U1,
+  addrCancel:U1,
+  dataCancel:U1,
+  fpPredicted:U1,
+  fpCanceled:U1,
+  speculative:U1,
+  forwarded:U1,
+  blocked:U1,
+  violation:U1,
+  replay:U1,
+  retry:U1,
+  issued:U1,
+)
+
+pub comb distance<C>(head:u.Index<C>, slot:u.Index<C>) -> (age:u.Index<C>) {
+  age = (if slot >= head { slot - head } else { slot + C.opSlots - head })#[0..<C.opBits]
+}
+// ROB slots in [head, cut), including when the interval wraps.
+pub comb prefix<C>(cut:u.Cut<C>) -> (mask:Unsigned(bits=C.opSlots)) {
+  const low  = ((1 << cut.head) - 1)#[0..<C.opSlots]
+  const high = ((1 << cut.slot) - 1)#[0..<C.opSlots]
+  mask = if cut.head <= cut.slot { low ^ high } else { high | ~low }
+}
+
+pub comb bytes(address:U64, size:U2) -> (mask:U16) {
+  mask = (((1 << (1 << size)) - 1) << address#[0..+3])#[0..+16]
+}
+// A store may cover two words. Each load probe selects one of them.
+pub comb lanes<C>(ld:Match<C>, st:Match<C>) -> (mask:U8) {
+  const second = (st.word + 1)#[0..+61] == ld.word
+  mask = (if st.word == ld.word { st.mask#[0..+8] } elif second { st.mask#[8..+8] } else { 0 }) & ld.mask#[0..+8]
+}
+// LoadQueueRAW uses a 24-bit sector CAM and a 16-bit byte mask.
+// Keep full addresses for forwarding. A partial-tag alias can cause
+// a conservative replay, but must never supply data.
+pub comb violation<C>(ld:Match<C>, st:Match<C>) -> (hit:Bool) {
+  const lower = st.word#[0..+25] == ld.word#[0..+25]
+  const upper = (st.word + 1)#[0..+25] == ld.word#[0..+25]
+  const bytes = if lower { st.mask#[0..+8] } elif upper { st.mask#[8..+8] } else { 0 }
+  hit = (bytes & ld.mask#[0..+8]) != 0
+}
+// S1 selects one producer for the entire 16-byte sector. The scalar
+// data path can return the two words on different beats.
+pub comb intersects<C>(ld:Match<C>, st:Match<C>) -> (hit:Bool) {
+  const upper:Match<C> = (mask=ld.mask#[8..+8], slot=ld.slot, word=(ld.word + 1)#[0..+61])
+  hit = lanes<C>(ld, st).mask != 0 or (ld.word#[0] == 0 and lanes<C>(ld=upper, st).mask != 0)
+}
+// ForwardModule.S2 compares inclusive byte endpoints in a 16-byte
+// segment. Multiple hits are safe only when the youngest covers all.
+pub comb safe(first:U4, last:U5, multiple:U1, pos:U4, size:U3) -> (ok:U1) {
+  const endByte = pos + (if size >= 4 { 15 } else { ((1 << size) - 1)#[0..+4] })
+  ok = U1(multiple == 0 or (pos <= first and endByte >= last))
+}
+pub comb folded<C>(pc:U64) -> (hash:Unsigned(bits=std.clog2(C.waitTableSize))) {
+  comptime const w = std.clog2(C.waitTableSize)
+  mut bits:Unsigned(bits=w) = 0
+  for i in 1..<C.vaBits {
+    bits#[(i - 1)%w] = bits#[(i - 1)%w] ^ pc#[i]
+  }
+  hash = bits
+}

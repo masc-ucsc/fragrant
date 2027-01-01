@@ -1,0 +1,73 @@
+const cfg = import("../lavender/performance/common/pyrope/XSConfig")
+const garden = import("../soc/Garden.Garden")
+const tl = import("../jasmine/Link")
+
+// Boot all nine clients against a stalled, single-beat backing store.
+// The performance core stores 42 through its L2, reloads it and stores the
+// copy at 0x80000108. The Minions start after its fence. Each one loads the
+// copy through the L2 tap and spins there unless it reads 42. Then it jumps
+// to 0x80800000, outside the L2 window. A Minion therefore appears as a
+// Jasmine client only if it saw the performance core's value.
+pub mod GardenWorkload<C=cfg.standard>(clock:Clock, reset:Reset, stall:U1) -> (
+  clients:U9@[], retired:U8@[], committed:U1@[],
+  hit:U1@[], miss:U1@[], tapped:U8@[], fetched:U1@[], failed:U1@[],
+) {
+  reg sending:U1 = 0
+  reg request:tl.Packet = nil
+  reg seen:U9 = 0
+  reg progress:U8 = 0
+  reg cpu:U1 = 0
+  reg start:U1 = 0
+  reg taps:U8 = 0
+  reg lines:U1 = 0
+  reg errorSeen:U1 = 0
+  reg reused:U1 = 0
+  reg filled:U1 = 0
+  mut response:tl.Packet = tl.idle
+  response.origin = 31
+  response.target = request.origin
+  response.ch = tl.D
+  response.opcode = U1(request.opcode == 4)
+  response.size = request.size
+  response.tl_source = request.tl_source
+  // Lavender computes 42 as mcause (power-on = 1) plus 41. The Minions
+  // check that sum and their own mcause before jumping outside the L2.
+  response.data = if request.addr == 0x80000000 { 0x3420217300000097 }
+                  elif request.addr == 0x80000008 { 0x1020b02302910113 }
+                  elif request.addr == 0x80000010 { 0x1030b4231000b183 }
+                  elif request.addr == 0x80000018 { 0x0000006f0ff0000f }
+                  elif request.addr == 0x80010000 { 0x7f0317ffff0297 }
+                  elif request.addr == 0x80010008 { 0x1082b40302a00393 }
+                  elif request.addr == 0x80010010 { 0x6f00740463 }
+                  elif request.addr == 0x80010018 { 0x00100413342023f3 }
+                  elif request.addr == 0x80010020 { 0xffc3006700839063 }
+                  elif request.addr >= 0x80000000 and request.addr < 0x80020000 { 17 }
+                  else { 0x0000006f0000006f }
+  const ready = U1(sending == 0 and stall == 0)
+  const chip = garden<C=C>(clock, reset, enable=if start != 0 { 255 } else { 0 }, reqReady=ready, rspValid=sending, rsp=response)
+  if ready != 0 and chip.reqValid != 0 {
+    request = chip.req
+    sending = 1
+    const beat = chip.req
+    // Every line fits in the L2, so nothing writes to the backing store.
+    if beat.target != 31 or beat.ch != tl.A or beat.opcode != 4 or beat.size != 3 { errorSeen = 1 }
+    if beat.origin == 0 { lines = 1 }
+  } elif sending != 0 and chip.rspReady != 0 { sending = 0 }
+  seen = seen | chip.grant
+  progress = progress | chip.retired
+  cpu = cpu | chip.commit
+  // The core sits in its final loop only after the fence retires.
+  if chip.commit != 0 and chip.pc == 0x8000001c { start = 1 }
+  taps = taps | chip.tapped
+  reused = reused | chip.hit
+  filled = filled | chip.miss
+  if chip.fault != 0 or chip.trap != 0 or chip.exception != 0 { errorSeen = 1 }
+  clients = seen
+  retired = progress
+  committed = cpu
+  hit = reused
+  miss = filled
+  tapped = taps
+  fetched = lines
+  failed = errorSeen
+}

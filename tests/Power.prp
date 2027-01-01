@@ -1,0 +1,132 @@
+const m = import("../soc/Mailbox")
+const power = import("../soc/Suspend.Suspend")
+
+pub mod Box(clock:Clock, reset:Reset, src:U4, privilege:U2, wr:U1, addr:U12, value:U64,
+  reply:U1, code:U64) ->
+  (reject:U1@[], data:U64@[], stale:U1@[], accepted:U3@[], pc:U48@[], header:U64@[]) {
+  const box = m.Mailbox<present=7>(clock, reset,
+    client=(valid=1, mode=privilege, source=src, write=wr, address=0x60010000 + addr, value=value),
+    sage=(valid=1, write=reply, offset=if reply != 0 { 24 } else { 0 }, value=code))
+  reg error:U1:[ordering="old"] = 0
+  reg word:U64:[ordering="old"] = 0
+  reg invalid:U1:[ordering="old"] = 0
+  error = box.denied
+  word = box.data
+  invalid = box.mailError
+  reject = error
+  data = word
+  stale = invalid
+  accepted = box.suspend
+  pc = box.resumePC
+  header = box.mailData
+}
+
+test power.mail {
+  mut b = Box
+  tick 24 {
+    b.reset = clock < 2
+    b.src = if clock == 4 { 4 } elif clock == 5 { 15 } elif (clock >= 12 and clock <= 16) or clock == 21 { 2 } else { 0 }
+    b.privilege = if clock == 2 { 0 } elif clock == 3 { 1 } else { 3 }
+    b.wr = U1(clock <= 10 or (clock >= 12 and clock <= 14) or clock == 19 or clock == 21)
+    b.addr = if clock == 7 or clock == 8 or clock == 13 or clock == 18 { 8 }
+             elif clock == 9 or clock == 10 or clock == 14 { 16 }
+             elif clock == 19 or clock == 21 { 24 } else { 0 }
+    b.value = if clock == 7 or clock == 13 { 0x8000000000000002 }
+              elif clock == 8 { 0x8000000000000000 }
+              elif clock == 9 { 0x1000080000000 }
+              elif clock == 10 or clock == 14 { 0x81000000 }
+              elif clock == 12 { 0x5678001000080005 }
+              elif clock >= 19 { 0 } else { 0x1234001000080005 }
+    b.reply = U1(clock == 12 or clock == 14 or clock == 17)
+    b.code = if clock == 12 { 0x9999000000000000 } elif clock == 14 { 0x1234000000000000 }
+             else { 0x56780000ffffffff }
+    step
+    if (clock >= 2 and clock <= 5) or clock == 7 or clock == 9 {
+      assert(b.reject == 1, "reject U, S, Minion, DMA, forged source and truncated PC")
+    }
+    if clock == 6 or clock == 8 or clock == 10 or (clock >= 12 and clock <= 14) {
+      assert(b.reject == 0)
+    }
+    if clock == 11 { assert(b.header == 0x1234001000080005) }
+    if clock == 12 { assert(b.stale == 1, "reject stale token") }
+    if clock == 15 { assert(b.header == 0x5678001000080005, "second hart serviced before first reads ack") }
+    if clock == 17 { assert(b.data == 0x1234000402080005 and b.reject == 0) }
+    if clock == 18 { assert(b.data == 0 and b.reject == 0) }
+    if clock == 19 { assert(b.accepted == 1 and b.pc == 0x81000000) }
+    else { assert(b.accepted == 0) }
+  }
+}
+
+pub mod Checkpoint(clock:Clock, reset:Reset, request:U1, wake:U1, debug:U1,
+  clear:U1, flush:U8, drain:U1, accept:U1, finish:U1) ->
+  (halt:U1@[], stopped:U1@[], resumed:U1@[], held:U1@[], cycles:U8@[], state:U64@[], index:U2@[]) {
+  wire source:U64 = nil
+  const domain = power<words=4, minions=true>(clock, reset, request, resumePC=0x80000000,
+    quiescent=1, drained=drain, clean=1, flushed=flush, wake, debug, debugTaken=finish,
+    saveValid=1, saveData=source, restoreReady=accept, restored=finish)
+  reg counter:U8:[clock_pin=domain.gated] = 0
+  const clearState = reset or clear != 0
+  reg registers:U64:[clock_pin=domain.gated, reset_pin=clearState] = 0
+  wrap counter += 1
+  if domain.hold == 0 and request == 0 { registers = 0xabcd1234fedc5678 }
+  elif domain.restoreValid != 0 and accept != 0 {
+    registers#[(domain.index << 4)..+16] = domain.restoreData#[0..+16]
+  }
+  source = registers#[(domain.index << 4)..+16]
+  cycles = counter
+  state = registers
+  halt = domain.halt
+  stopped = domain.stopped
+  held = domain.hold
+  resumed = domain.resume
+  index = domain.index
+}
+
+test power.suspend {
+  mut d = Checkpoint
+  mut prev:U8 = 0
+  tick 36 {
+    d.reset = clock < 2
+    d.request = U1(clock == 4 or clock == 8)
+    d.wake = U1(clock == 6)
+    d.debug = U1(clock == 23)
+    d.clear = U1(clock >= 19 and clock <= 24)
+    d.flush = if clock < 17 { 127 } else { 255 }
+    d.drain = U1(clock >= 15)
+    d.accept = U1(clock >= 25 and clock != 27)
+    d.finish = U1(clock >= 31)
+    step
+    if clock == 6 { assert(d.held == 0, "wake cancels a partial save") }
+    if clock < 17 { assert(d.stopped == 0, "wait for all eight L1s") }
+    if clock >= 18 and clock <= 22 { assert(d.stopped == 1 and d.cycles == prev, "clock stopped") }
+    if clock >= 23 and clock <= 31 { assert(d.halt == 1 and d.stopped == 0, "debug wake remains latched") }
+    if clock == 24 { assert(d.state == 0, "core state lost") }
+    if clock == 27 { assert(d.index == 2, "restore waits under backpressure") }
+    if clock == 31 { assert(d.resumed == 1 and d.state == 0xabcd1234fedc5678, "restore from SRAM") }
+    prev = d.cycles
+  }
+}
+
+// Sample one-cycle wake requests on the always-on side of the gate.
+// Race the initial request, the last drain edge and the first sleeping edge.
+test power.wake_race {
+  mut d = Checkpoint
+  tick 30 {
+    d.reset = clock < 2
+    d.request = U1(clock == 4 or clock == 6 or clock == 14)
+    d.wake = U1(clock == 4 or clock == 12 or clock == 21)
+    d.debug = 0
+    d.clear = 0
+    d.flush = 255
+    d.drain = U1(clock >= 12)
+    d.accept = 1
+    d.finish = 1
+    step
+    if clock == 4 or clock == 12 { assert(d.held == 0, "wake takes priority over sleep") }
+    if clock == 11 { assert(d.held == 1 and d.index == 0, "first save reached drain") }
+    if clock >= 2 {
+      assert(d.stopped == U1(clock == 20), "only the uncontested request can gate the clock")
+      assert(d.resumed == U1(clock == 26), "one wake after gating must produce one resume")
+    }
+  }
+}

@@ -1,0 +1,76 @@
+// Rename table and free list use the same snapshot ring with different
+// payloads. A flush invalidates a suffix in dequeue order, even across wrap.
+pub type Control<C> = (
+  enq:U1,
+  deq:U1,
+  flush:Unsigned(bits=C.snapshots),
+  useSaved:U1,
+  select:Unsigned(bits=std.clog2(C.snapshots)),
+)
+pub type Pointer<Bits> = (flag:U1, value:Unsigned(bits=Bits))
+
+pub mod Snapshot<C, T>(
+  clock:Clock,
+  reset:Reset,
+  redirect:U1,
+  control:Control<C>,
+  data:T,
+  read:Unsigned(bits=std.clog2(C.snapshots)),
+) -> (
+  saved:T@[],
+  entries:[C.snapshots]T@[],
+  valid:Unsigned(bits=C.snapshots)@[],
+  enqPtr:Unsigned(bits=std.clog2(C.snapshots) + 1)@[],
+  deqPtr:Unsigned(bits=std.clog2(C.snapshots) + 1)@[],
+) {
+  comptime const n    = C.snapshots
+  comptime const bits = std.clog2(n)
+  // Keep wrap and slot separate so the ring also handles odd depths.
+  reg take:Pointer<bits>:[reset_pin=reset] = 0
+  reg put:Pointer<bits>:[reset_pin=reset] = 0
+  const head = take.value + take.flag*n
+  const tail = put.value + put.flag*n
+  const full = take.value == put.value and take.flag != put.flag
+  const enqueue = redirect == 0 and control.enq != 0 and !full
+  const dequeue = redirect == 0 and control.deq != 0
+  enqPtr = (put.flag << bits) | put.value
+  deqPtr = (take.flag << bits) | take.value
+  mut live:Unsigned(bits=n) = 0
+  for i in 0..<n {
+    reg slot:T = nil
+    reg present:U1:[reset_pin=reset] = 0
+    entries[i] = slot
+    live#[i] = present
+    if enqueue and put.value == i {
+      slot = data
+      present = 1
+    }
+    if control.flush#[i] != 0 or (dequeue and take.value == i) {
+      present = 0
+    }
+  }
+  saved = entries[read%n]
+  valid = live
+  mut endPtr:Unsigned(bits=bits + 1) = tail
+  if enqueue {
+    endPtr = (tail + 1)%(2*n)
+  }
+  if (live & control.flush) != 0 {
+    // Snapshot.scala zips candidate.tail with candidate.drop(1).
+    // Only the head qualifies when empty. Interior candidates must be
+    // live and flushed. The last candidate is the unconditional fallback.
+    for i in 0..<n {
+      const p = (head + n - 1 - i)%(2*n)
+      const present = live#[p%n] != 0
+      if i == 0 or (present and control.flush#[p%n] != 0) or (i == n - 1 and !present) {
+        endPtr = p
+      }
+    }
+  }
+  put = (flag=U1(endPtr >= n), value=endPtr%n)
+  if dequeue {
+    assert(reset or head != tail)
+    const advance = (head + 1)%(2*n)
+    take = (flag=U1(advance >= n), value=advance%n)
+  }
+}

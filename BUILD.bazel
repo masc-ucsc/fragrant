@@ -1,0 +1,82 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+exports_files([
+    ".bazelrc",
+    ".bazelversion",
+    "MODULE.bazel",
+])
+
+filegroup(
+    name = "pyrope",
+    srcs = glob(
+        ["**/*.prp"],
+        exclude = [
+            "build/**",
+            "bazel-*/**",
+        ],
+    ),
+    visibility = ["//visibility:public"],
+)
+
+config_setting(
+    name = "prebuilt",
+    define_values = {"fragrant_prebuilt": "true"},
+)
+
+[alias(
+    name = tool,
+    actual = select({
+        ":prebuilt": "@livehd_bin//:" + tool,
+        "//conditions:default": "@livehd//lhd:" + tool,
+    }),
+) for tool in [
+    "lhd",
+    "lhd_simrt",
+]]
+
+SMOKE = [
+    "Jasmine",
+    "Network",
+    "Performance",
+    "Mimosa",
+    "MinionISA",
+    "Sage",
+    "Service",
+    "Shutdown",
+    "Progress",
+    "MCU",
+    "Debug",
+    "Power",
+    "Smol",
+    "Ownership",
+    "Cache",
+    "Bridge",
+    "Shared",
+    "formal",
+]
+
+INTEGRATION = [
+    "garden-boot",
+    "garden-boot-small",
+    "managed-boot",
+    "chip-boot",
+    "compile-all",
+]
+
+[sh_test(
+    name = target.lower().replace("-", "_") + "_test",
+    size = "large" if target in INTEGRATION else "medium",
+    srcs = ["tools/bazel_test.sh"],
+    args = [
+        "$(rlocationpath :lhd)",
+        "$(rlocationpath :lhd_simrt)",
+        target,
+    ],
+    data = [
+        "Makefile",
+        ":lhd",
+        ":lhd_simrt",
+        ":pyrope",
+    ],
+    tags = ["integration"] if target in INTEGRATION else ["regression-smoke"],
+) for target in SMOKE + INTEGRATION]

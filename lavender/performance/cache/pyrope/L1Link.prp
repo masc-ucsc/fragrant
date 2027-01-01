@@ -1,0 +1,79 @@
+const cfg = import("../../common/pyrope/XSConfig")
+const line = import("Line")
+const port = import("L2Tap")
+
+// A remote pair of L1s shares the same line port as a Minion cluster.
+// Keep an accepted miss until its cache consumes the fill. A store can
+// arrive during a read, so reserve a separate write-through slot for it.
+pub mod L1Link<C=cfg.small>(
+  clock:Clock, reset:Reset, fetch:line.Query, data:[C.channels]line.Query,
+  store:line.Block, iGrant:U1, dGrant:U1, reply:port.Reply,
+) -> (
+  request:port.Request@[], iAccepted:U1@[], dAccepted:Unsigned(bits=C.channels)@[],
+  iFill:line.Block@[], dFill:line.Block@[], upcoming:line.Query@[], storeRoom:U1@[], fault:U1@[],
+) {
+  comptime const idle = 0
+  comptime const read = 1
+  comptime const fill = 2
+  reg state:U2:[ordering="old"] = idle
+  reg preferData:U1 = 0
+  reg instruction:U1 = 0
+  reg lineIn:line.Block = line.empty
+  reg pending:line.Block:[ordering="old"] = line.empty
+  reg failed:U1:[ordering="old"] = 0
+
+  // A D refill with a merged store needs the write slot. Drain an older
+  // write even while that fill waits for the D cache to accept it.
+  const writing = state != read and pending.valid != 0
+  const reading = state == read
+  request = (
+    valid=U1(reading or writing), write=U1(writing),
+    key=if writing { pending.key } else { lineIn.key },
+    bits=if writing { pending.bits } else { 0 }, mask=0xffffffffffffffff,
+  )
+  storeRoom = pending.valid ^ 1
+  if store.valid != 0 {
+    if pending.valid != 0 or store.corrupt != 0 { failed = 1 }
+    pending = store
+  } elif writing and reply.ready != 0 {
+    pending.valid = 0
+    failed |= reply.bad
+  }
+  fault = failed
+
+  iAccepted = 0
+  dAccepted = 0
+  iFill = lineIn
+  dFill = lineIn
+  iFill.valid = U1(state == fill and instruction != 0)
+  dFill.valid = U1(state == fill and instruction == 0)
+  // DCache reads the prospective victim one cycle before accepting data.
+  upcoming = (valid=U1(state != idle and instruction == 0), key=lineIn.key)
+  if state == idle and pending.valid == 0 and store.valid == 0 {
+    mut candidate = line.idle
+    for j in 0..<C.channels {
+      if data[j].valid != 0 { candidate = data[j] }
+    }
+    if fetch.valid != 0 and (preferData == 0 or candidate.valid == 0) {
+      instruction = 1
+      preferData = 1
+      lineIn.key = fetch.key
+      iAccepted = 1
+      state = read
+    } elif candidate.valid != 0 {
+      instruction = 0
+      preferData = 0
+      lineIn.key = candidate.key
+      for j in 0..<C.channels {
+        dAccepted#[j] = U1(data[j].valid != 0 and data[j].key == candidate.key)
+      }
+      state = read
+    }
+  } elif reading and reply.ready != 0 {
+    lineIn.bits = reply.bits
+    lineIn.corrupt = reply.bad
+    state = fill
+  } elif state == fill and (if instruction != 0 { iGrant } else { dGrant }) != 0 {
+    state = idle
+  }
+}

@@ -1,0 +1,48 @@
+const decode = import("../../lavender/chipyard/pyrope/FloatExec.decode")
+const executeFormat = import("../../lavender/chipyard/pyrope/FloatExec.executeFormat")
+
+// FP arithmetic reads committed registers at WB. A pending cache load keeps
+// subsequent FP users at ID until its tagged response updates the register file.
+pub mod FPU<C>(clk:Clock, commit:Bool, frm:U3, inst:U32, loadData:Unsigned(bits=C.dLen), response:Bool, rst:Reset, storeRs:U5, tag:U5, x:Unsigned(bits=C.xLen)) -> (flags:U5@[], intResult:Unsigned(bits=C.xLen)@[], pending:Bool@[], storeData:Unsigned(bits=C.dLen)@[]) {
+  reg words:[32]Unsigned(bits=C.fLen):[ordering="old"] = nil
+  reg outstanding:Bool:[ordering="old"] = false
+  reg loadSize:U2 = 0
+  const d = decode<C>(inst)
+  const box = (1 << 64) - (1 << C.fLen)
+  const a = box | words[inst#[15..<20]]
+  const b = box | words[inst#[20..<25]]
+  const c = box | words[inst#[27..<32]]
+  const calc = commit and d.valid and !d.load and !d.store
+  const fmt = inst#[25..<27]
+  const rm = if inst#[12..<15] == 7 { frm } else { inst#[12..<15] }
+  mut data:U64 = 0
+  mut exceptionFlags:U5 = 0
+  if C.minFLen <= 32 and calc and fmt == 0 {
+    (data, exceptionFlags=executeFormat.flags) = executeFormat<C=C, E=8, F=23>(inst=inst, a=a, b=b, c=c, x=x, rm=rm)
+  } elif C.fLen == 64 and calc and fmt == 1 {
+    (data, exceptionFlags=executeFormat.flags) = executeFormat<C=C, E=11, F=52>(inst=inst, a=a, b=b, c=c, x=x, rm=rm)
+  } elif C.minFLen == 16 and calc and fmt == 2 {
+    (data, exceptionFlags=executeFormat.flags) = executeFormat<C=C, E=5, F=10>(inst=inst, a=a, b=b, c=c, x=x, rm=rm)
+  }
+  const load = commit and d.load
+  const size = if outstanding { loadSize } else { inst#[12..<14] }
+  const accept = response and (outstanding or load)
+  if accept {
+    const loaded = if size == 1 { 0xffffffffffff0000 | loadData#[0..<16] } elif size == 2 { 0xffffffff00000000 | loadData#[0..<32] } else { loadData }
+    words[tag] = loaded#[0..<C.fLen]
+  } elif calc and !d.toX {
+    words[inst#[7..<12]] = data#[0..<C.fLen]
+  }
+  if rst or accept {
+    outstanding = false
+  } elif load {
+    outstanding = true
+  }
+  if load {
+    loadSize = inst#[12..<14]
+  }
+  intResult = data#[0..<C.xLen]
+  storeData = words[storeRs]
+  flags = exceptionFlags
+  pending = outstanding
+}

@@ -1,0 +1,281 @@
+const home    = import("../soc/Home.Home")
+const sharing = import("../soc/Tap.Tap")
+const tl      = import("../jasmine/Link")
+const chi     = import("../lavender/performance/cache/pyrope/ChiHome")
+const cfg     = import("../lavender/performance/common/pyrope/XSConfig")
+const line    = import("../lavender/performance/cache/pyrope/Line")
+const port    = import("../lavender/performance/cache/pyrope/L2Tap")
+const hier    = import("../lavender/performance/cache/pyrope/Hierarchy")
+const scalar  = import("../lavender/performance/mem/pyrope/ScalarAccess")
+
+// Agent 0 is the core side of the performance hierarchy. Agents 1 to 4 send
+// packets to the tap. Home connects the L2 to a stalling 4 KiB memory. The L2
+// holds 32 lines in two-way sets, so the test lines also move through Home.
+pub mod shared(
+  clock:Clock,
+  reset:Reset,
+  run:U1,
+  load:U1,
+  slot:U9,
+  stall:U1,
+  request:U5,
+  store:U5,
+  wide:U5,
+  slots:U45,
+  words:Unsigned(bits=5*32),
+) -> (bad:U1@[], beat:U3@[], data:Unsigned(bits=5*64)@[], done:U5@[], fills:U1@[], writebacks:U1@[]) {
+  const C = cfg.params(
+    sets=8,
+    ways=2,
+    iSets=8,
+    iWays=2,
+    l2Banks=2,
+    l2Sets=8,
+    l2Ways=2,
+    l2Misses=4,
+    llcSets=2,
+    llcClientSets=2,
+    llcClientWays=4,
+    llcWays=2,
+    nMissEntries=4,
+    dPrefetch=1,
+    iPrefetch=1,
+    ramCycles=4,
+    prefetch=false,
+    loadPipelineWidth=2,
+  )
+  mut reads:[2]line.Read      = nil
+  mut predicted:[2]line.Query = nil
+  for j in 0..<2 {
+    reads[j]     = (address=0, age=0, covered=0, size=3, valid=0)
+    predicted[j] = line.idle
+  }
+  // A result is visible one edge after it completes. Mask its request there.
+  reg sampled:line.Reply = 0
+  reg returned:U4        = 0
+  reg finished:U4        = 0
+  reg offset:U3          = 0
+  reg payload:U64        = nil
+  reg error:U1           = 0
+  reg position:U3        = 0
+  done = (returned << 1) | sampled.ready
+  data = sampled.data
+  for i in 0..<4 {
+    data#[64*(i + 1)..+64] = payload
+  }
+  beat = position
+  bad  = error
+  const mem:scalar.Request = (
+    address=0x80000000 + slots#[0..+9]*8,
+    command=store#[0],
+    compare=0,
+    data=words#[0..+32],
+    size=3,
+    store=store#[0],
+  )
+  wire remote:chi.FromHome = nil
+  wire tap:port.Request    = nil
+  const cache = hier.Hierarchy<C=C, coherent=true>(
+    clock,
+    reset,
+    run,
+    load=0,
+    slot=0,
+    word=0,
+    mem,
+    predicted,
+    update=line.noUpdate,
+    reads,
+    sample=reads,
+    pc=0x80000000,
+    fetchValid=0,
+    serial=request#[0] & (sampled.ready ^ 1),
+    enable=1,
+    injectFault=0,
+    probe=line.idle,
+    remote,
+    tap,
+  )
+  sampled = cache.commit
+
+  mut packets:[4]tl.Packet = nil
+  for i in 0..<4 {
+    const a     = i + 1
+    const where = slots#[9*a..+9]
+    packets[i]           = tl.idle
+    packets[i].origin    = a
+    packets[i].opcode    = if store#[a] != 0 { 0 } else { 4 }
+    packets[i].size      = if wide#[a] != 0 { 6 } else { 3 }
+    packets[i].addr      = 0x80000000 + (if wide#[a] != 0 { where & 0x1f8 } else { where })*8
+    packets[i].mask      = 255
+    packets[i].data      = words#[32*a..+32]
+    packets[i].tl_source = a + 7
+  }
+  // The client keeps valid until its grant, then waits for the reply.
+  reg granted:U4 = 0
+  const taps = sharing<N=4>(
+    clock,
+    reset,
+    valid=request#[1..+4] & ~granted & ~finished & (if run != 0 { 15 } else { 0 }),
+    tx=packets,
+    ready=if stall != 0 { 0 } else { 15 },
+    reply=cache.tapReply,
+  )
+  tap = taps.request
+  const accepted = if stall != 0 { 0 } else { taps.rxv }
+  mut ending:U4 = 0
+  mut wrong:U1  = 0
+  for i in 0..<4 {
+    if accepted#[i] != 0 {
+      const a        = i + 1
+      const expected = if store#[a] != 0 { 0 } else { 1 }
+      ending#[i] = U1(wide#[a] == 0 or offset == 7)
+      wrong      = U1(
+        taps.rx.target != a or taps.rx.tl_source != a + 7 or taps.rx.ch != tl.D or taps.rx.denied != 0 or taps.rx.opcode != expected
+      )
+    }
+  }
+  position = offset
+  if accepted != 0 {
+    offset = if ending != 0 { 0 } else { (offset + 1)#[0..+3] }
+  }
+  returned = accepted
+  finished = ending
+  payload  = taps.rx.data
+  error    = wrong | cache.commit.bad
+  granted  = (granted | taps.grant) & ~ending
+
+  // Memory accepts one packet and answers it before the next one.
+  reg ram:[512]U64   = nil
+  reg busy:U1        = 0
+  reg held:tl.Packet = nil
+  reg index:U3       = 0
+  const row = (held.addr#[3..+9] + index)#[0..+9]
+  mut rx:tl.Packet = tl.idle
+  rx.ch     = tl.D
+  rx.opcode = U1(held.opcode == 4)
+  rx.size   = held.size
+  rx.data   = ram[row]
+  const ready = busy ^ 1
+  const valid = busy & (stall ^ 1)
+  const h     = home<C=C>(clock, reset, up=cache.home, txr=ready, rxv=valid, rx)
+  remote = h.down
+  if load != 0 {
+    ram[slot] = 0
+  } elif busy == 0 and h.txv != 0 and h.tx.opcode == 0 {
+    ram[h.tx.addr#[3..+9]] = h.tx.data
+  }
+  if busy == 0 {
+    index = 0
+    held  = h.tx
+    busy  = h.txv
+  } elif valid != 0 and h.rxr != 0 {
+    if held.opcode != 4 or index == 7 {
+      busy = 0
+    }
+    wrap index += 1
+  }
+  reg filling:U1 = 0
+  reg writing:U1 = 0
+  fills      = filling
+  writebacks = writing
+  filling    = h.txv & U1(h.tx.opcode == 4) & ready
+  writing    = h.txv & U1(h.tx.opcode == 0) & ready
+}
+
+// Each agent increments its own word in five lines. Four of the lines share a
+// set of the L2. Reads cover one word, or a whole line for tap clients. They
+// return at least the last value completed before they started and never one
+// not yet issued. All state is packed. LiveHD drops the updates of the other
+// elements of a test array across ticks.
+test shared.ownership {
+  mut d                           = shared
+  mut issued:Unsigned(bits=25*32) = 0
+  mut floor:Unsigned(bits=25*32)  = 0
+  mut least:Unsigned(bits=5*160)  = 0
+  mut rows:Unsigned(bits=5*3)     = 0
+  mut lanes:Unsigned(bits=5*3)    = 0
+  mut slots:U45                   = 0
+  mut words:Unsigned(bits=5*32)   = 0
+  mut busy:U5                     = 0
+  mut wrote:U5                    = 0
+  mut wide:U5                     = 0
+  mut idle:Unsigned(bits=5*16)    = 0
+  mut writes:Unsigned(bits=5*16)  = 0
+  mut checks:Unsigned(bits=5*16)  = 0
+  mut fills:U32                   = 0
+  mut writebacks:U32              = 0
+  mut rnd:U32                     = 5
+  tick 30000 {
+    d.reset = clock == 0
+    d.load  = U1(clock >= 1 and clock <= 512)
+    d.slot  = if clock >= 1 and clock <= 512 { clock - 1 } else { 0 }
+    d.run   = U1(clock > 520)
+    d.stall = U1(clock%64 < 24 and rnd#[20..+2] != 0)
+    for a in 0..<5 {
+      wrap rnd = rnd*1664525 + 1013904223
+      if clock > 540 and busy#[a] == 0 and rnd#[28..+2] != 0 {
+        mut l:U3 = rnd#[8..+3]
+        if l >= 5 {
+          wrap l -= 5
+        }
+        const write = rnd#[17] != 0
+        const who   = if write { a } else { rnd#[12..+4]%5 }
+        const id    = (l*5 + who)#[0..+5]
+        rows#[3*a..+3]      = l
+        lanes#[3*a..+3]     = who
+        slots#[9*a..+9]     = ((if l < 4 { l*128 } else { 8 }) + who)#[0..+9]
+        busy#[a]            = 1
+        wrote#[a]           = U1(write)
+        wide#[a]            = U1(!write and a != 0 and rnd#[22] != 0)
+        least#[160*a..+160] = (floor >> (l*160))#[0..+160]
+        if write {
+          const count = ((issued >> (id*32)) + 1)#[0..+32]
+          issued#[id*32..+32] = count
+          words#[32*a..+32]   = count
+        }
+      }
+    }
+    d.request = busy
+    d.store   = wrote
+    d.wide    = wide
+    d.slots   = slots
+    d.words   = words
+    step
+    assert(d.bad == 0, "reply routing or fault")
+    wrap fills      += d.fills
+    wrap writebacks += d.writebacks
+    for a in 0..<5 {
+      if d.done#[a] != 0 and busy#[a] != 0 {
+        const l    = rows#[3*a..+3]
+        const lane = if wide#[a] != 0 { d.beat } else { lanes#[3*a..+3] }
+        const id   = (l*5 + lane)#[0..+6]
+        const got  = d.data#[64*a..+64]
+        if wrote#[a] != 0 {
+          floor#[id*32..+32] = words#[32*a..+32]
+          writes#[16*a..+16] = (writes#[16*a..+16] + 1)#[0..+16]
+        } elif lane < 5 {
+          assert(got >= (least#[160*a..+160] >> (lane*32))#[0..+32], "stale read")
+          assert(got <= (issued >> (id*32))#[0..+32], "value from the future")
+          checks#[16*a..+16] = (checks#[16*a..+16] + 1)#[0..+16]
+        } else {
+          assert(got == 0, "unused word")
+        }
+        if wide#[a] == 0 or d.beat == 7 {
+          busy#[a] = 0
+        }
+        idle#[16*a..+16] = 0
+      } elif busy#[a] != 0 {
+        idle#[16*a..+16] = (idle#[16*a..+16] + 1)#[0..+16]
+        assert(idle#[16*a..+16] < 6000, "request made no progress")
+      }
+    }
+  }
+  puts(
+    "writes {writes#[0..+16]} {writes#[16..+16]} {writes#[32..+16]} {writes#[48..+16]} {writes#[64..+16]} checks {checks#[0..+16]} {checks#[16..+16]} {checks#[32..+16]} {checks#[48..+16]} {checks#[64..+16]} fills {fills} writebacks {writebacks}"
+  )
+  for a in 0..<5 {
+    assert(writes#[16*a..+16] > 20 and checks#[16*a..+16] > 20, "every agent progressed")
+  }
+  assert(fills > 100 and writebacks > 100, "lines moved through Home")
+}

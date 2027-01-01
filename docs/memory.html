@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cache coherence · Fragrant</title>
+<link rel="stylesheet" href="guide.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<nav aria-label="Guide">
+<a class="brand" href="architecture.html"><svg width="25" height="25" viewBox="0 0 28 28" aria-hidden="true" fill="currentColor"><path d="M13 13C4 13 2 9 2 2c7 0 11 2 11 11Zm2 0C15 4 19 2 26 2c0 7-2 11-11 11ZM13 15c0 9-4 11-11 11 0-7 2-11 11-11Z"/><path opacity=".56" d="M15 15c9 0 11 4 11 11-7 0-11-2-11-11Z"/></svg>Fragrant</a>
+<a href="architecture.html">Architecture</a>
+<a href="architecture.html#processors">Processors</a>
+<a href="memory.html" aria-current="page">Memory</a>
+<a href="jasmine.html">Jasmine</a>
+<a href="io.html">I/O</a>
+<a href="power.html">Power</a>
+<a href="verification.html">Verification</a>
+<a href="acknowledgements.html">Acknowledgements</a>
+</nav>
+<main id="content">
+<p class="kicker">Garden  /  Memory system</p>
+<h1>Cache coherence</h1>
+<p class="lead">Lavender hosts the L2. Smol’s write-back caches can hold the newest copy of a line. The local directory prototype ensures that a requesting CPU or DMA reader gets that data. Minion L1s rely on software maintenance.</p>
+<div class="toc" role="navigation" aria-label="On this page">
+<a href="#priority">Who gets the L2?</a>
+<a href="#directory">Local directory</a>
+<a href="#example">Following a dirty line</a>
+<a href="#limits">Integration still needed</a>
+</div>
+<h2 id="priority">Who gets the L2?</h2>
+<p>Lavender’s <code>WideSystem</code> exposes a 64-byte line port called the tap. Hold the request and its byte mask stable through <code>ready</code>. The default Garden window runs from <code>0x80000000</code> through <code>0x8001ffff</code>.</p>
+<ul>
+<li>A tap read may take a bank when the host L1s and stride prefetcher leave it free. A tap write also waits for core stores, probes and a matching LR/SC reservation.</li>
+<li>Lavender takes priority when it acquires an outer-memory line. A transaction already admitted to a bank retains its place.</li>
+<li>The <a href="lavender-perf.html#pipeline">standard profile</a> uses four independent banks for a 2 MiB L2. The small debug profile uses one 128 KiB bank. Strict priority has no starvation bound.</li>
+</ul>
+<h2 id="directory">Local directory</h2>
+<p>The <a href="lavender-efficient.html">Smol fixture</a> checks permissions even on L1 hits. Its local directory tracks possible Smol copies and at most one dirty owner per line. A line that silently evicts may leave an extra presence bit, causing a redundant probe. The default geometry packs 2,048 lines into 128 rows, each covering 16 lines.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Request</th><th scope="col">Action before completion</th></tr></thead>
+<tbody>
+<tr><td>Current owner reads</td><td>Read the local copy. A clean miss can fill from L2.</td></tr>
+<tr><td>Another client reads a dirty line</td><td>Clean the Smol owner and wait for writeback. The clean copy can remain shared.</td></tr>
+<tr><td>Smol stores</td><td>Flush a peer, invalidate host instruction and data copies, and probe instruction caches. Only the writer may retain a dirty line.</td></tr>
+<tr><td>Host or DMA stores</td><td>Flush Smol copies before the write. A DMA tap write invalidates matching host L1 copies.</td></tr>
+<tr><td>Minion shares data</td><td>Follow the <a href="mimosa.html#handoff">software flush and eviction protocol</a>. The directory cannot invalidate the Minion’s private copy.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Permission arbitration is serialized. A store is accepted into the ordered store queue before a later clean or flush. Fills and writebacks must still drain during a probe, or a requester could block the very writeback it needs.</p>
+<h2 id="example">Following a dirty line</h2>
+<ol><li>Smol 0 reads 40 and stores 41 in its private L1D. The backing copy may still contain 40.</li>
+<li>Smol 1 asks for the same word. The directory requests a clean, waits for 41 to reach L2 and allows the read.</li>
+<li>Smol 1 gains write ownership and updates the word to 42. The test DMA requester must observe 42 and the unchanged adjacent word.</li></ol>
+<p>The <a href="../tests/SmolBoot.prp.in">pair test</a> runs the two programs in sequence. The <a href="../tests/SmolCaches.prp.in">cache test</a> adds byte-masked DMA, dirty lines owned by different caches and instruction invalidation.</p>
+<h2 id="limits">Integration still needed</h2>
+<p>The fixture uses a cache hierarchy and driven host transactions. Connect the live Lavender pipeline, handle speculative loads and atomics, and recall Smol owners on L2 eviction or external probes before claiming a fully coherent Garden. The <a href="jasmine.html#scale">cross-Garden directory</a> is a separate problem.</p>
+<pre><code>make Shared Ownership smol-caches smol-boot</code></pre>
+<h2 id="sources">Source files</h2>
+<div class="related">
+<a href="../soc/L1Directory.prp">L1Directory.prp</a>
+<a href="../soc/L1Fabric.prp">L1Fabric.prp</a>
+<a href="../lavender/performance/cache/pyrope/SharedL2.prp">SharedL2.prp</a>
+<a href="../lavender/performance/cache/pyrope/L2Tap.prp">L2Tap.prp</a>
+<a href="../formal/L1Directory.verify.prp">L1Directory.verify.prp</a>
+</div>
+</main>
+<footer><div><a href="architecture.html">Fragrant architecture</a>
+<a href="jasmine.html">Jasmine network →</a></div></footer>
+</body>
+</html>

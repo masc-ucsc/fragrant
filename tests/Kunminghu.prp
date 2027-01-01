@@ -1,0 +1,26 @@
+const boot = import("GardenWorkload.GardenWorkload")
+const cfg = import("../lavender/performance/common/pyrope/XSConfig")
+
+// Run exactly the debug workload with the full predictor and cache geometry.
+// The larger directories need a longer initialization interval.
+pub mod Kunminghu(clock:Clock, reset:Reset, stall:U1) -> (done:U1@[], failed:U1@[]) {
+  const C = cfg.standard
+  cassert(C.decodeWidth == 8 and C.renameWidth == 8 and C.commitWidth == 8 and C.robSize == 160)
+  cassert(C.tage and C.tageTables == 8 and C.tageEntries == 4096 and C.mbtbEntries == 8192)
+  cassert(C.sv48 and C.l2Banks == 4 and C.l2Sets == 1024 and C.l2Ways == 8)
+  const g = boot<C=C>(clock, reset, stall)
+  done = g.committed & g.fetched & g.hit & g.miss &
+         U1(g.tapped == 255 and g.retired == 255 and g.clients == 511)
+  failed = g.failed
+}
+
+test garden.standard {
+  mut dut = Kunminghu
+  tick 12000 {
+    dut.reset = clock < 8
+    dut.stall = U1(clock % 7 == 3)
+    step
+  }
+  assert(dut.failed == 0, "unexpected packet, exception or address")
+  assert(dut.done == 1, "eight Minions must observe the standard Lavender core's store")
+}

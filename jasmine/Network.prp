@@ -1,0 +1,43 @@
+const route = import("Jasmine.Jasmine")
+const port = import("../lavender/performance/cache/pyrope/L2Tap")
+
+// The L2 in Garden zero handles its own L1s directly. Other Gardens
+// bring one L1 link each. Every Garden also brings one Minion tap.
+// Latch both owner and payload until the L2 completes the line operation.
+pub mod Network<gardens=2>(
+  clock:Clock, reset:Reset, cpu:[gardens]port.Request, gpu:[gardens]port.Request, result:port.Reply,
+) -> (
+  request:port.Request@[], cpuReady:Unsigned(bits=gardens)@[], gpuReady:Unsigned(bits=gardens)@[],
+) {
+  cassert(gardens == 1 or gardens == 2 or gardens == 4 or gardens == 16)
+  if gardens == 1 {
+    request = gpu[0]
+    cpuReady = 0
+    gpuReady = result.ready
+  } else {
+    reg owner:Unsigned(bits=gardens) = 0
+    reg core:U1 = 0
+    reg held:port.Request = port.quiet
+    mut offers:Unsigned(bits=gardens) = 0
+    for i in 0..<gardens {
+      offers#[i] = cpu[i].valid | gpu[i].valid
+    }
+    const pick = route<N=gardens>(clock, reset, valid=offers, accept=U1(owner == 0), rspValid=0, target=0, ready=0)
+    request = held
+    cpuReady = if result.ready != 0 and core != 0 { owner } else { 0 }
+    gpuReady = if result.ready != 0 and core == 0 { owner } else { 0 }
+    if owner == 0 {
+      owner = pick.grant
+      for i in 0..<gardens {
+        if pick.grant#[i] != 0 {
+          // The local performance core has priority over its Minions.
+          core = cpu[i].valid
+          held = if cpu[i].valid != 0 { cpu[i] } else { gpu[i] }
+        }
+      }
+    } elif result.ready != 0 {
+      owner = 0
+      held = port.quiet
+    }
+  }
+}

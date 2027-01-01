@@ -1,0 +1,132 @@
+const lfst  = import("LFST")
+const ssit  = import("SSIT")
+const cfg   = import("../../common/pyrope/XSConfig")
+const order = import("Order")
+const u     = import("../../backend/pyrope/IntUop")
+const table = import("WaitTable.WaitTable")
+type PC<C> = Unsigned(bits=std.clog2(C.waitTableSize))
+
+// Train a load/store pair on an address violation. Keep the lower ID
+// when merging sets. Strict waits require repeated failure and multiple pending stores.
+// The LFST holds the most recent store queue indices for each set.
+pub mod StoreSet<C=cfg.standard>(
+  clock:Clock,
+  decode:[C.decodeWidth]PC<C>,
+  enable:Unsigned(bits=C.decodeWidth),
+  reset:Reset,
+  flush:U1,
+  ops:[C.renameWidth]u.Op<C>,
+  fire:Unsigned(bits=C.renameWidth),
+  tail:Unsigned(bits=std.clog2(C.storeQueue)),
+  truncate:U1=0,
+  limit:Unsigned(bits=std.clog2(C.storeQueue) + 1)=0,
+  resolved:[C.storePipes]order.Address<C>,
+  train:order.Train<C>,
+  retry:U1,
+  pc:U64,
+) -> (prediction:[C.renameWidth]order.Prediction<C>@[]) {
+  comptime const n     = C.waitTableSize
+  comptime const lanes = C.renameWidth
+  comptime const b     = std.clog2(C.storeQueue)
+  cassert(n == 1 << std.clog2(n) and C.strictPeriod > 0 and lanes == C.decodeWidth)
+  mut folded:[lanes]PC<C> = nil
+  for i in 0..<lanes {
+    folded[i] = order.folded<C>(pc=ops[i].inst.pc)
+  }
+  if !C.storeSets {
+    const wait = table<C>(
+      clock,
+      reset,
+      pc=folded,
+      update=retry,
+      address=order.folded<C>(pc=pc),
+      disable=0,
+      noSpecLoad=U1(!C.loadSpeculation),
+      timeout=C.lvpredTimeout%8,
+    )
+    for i in 0..<lanes {
+      prediction[i] = (wait=0, strict=wait.waitMask#[i], store=0)
+    }
+  } else {
+    reg pcs:[C.opSlots]PC<C> = nil
+    // MemCtrl captures the pair before the SSIT takes over two decode
+    // ports. On normal reads the response travels with the RAT result.
+    reg ld:PC<C>                    = nil
+    reg st:PC<C>                    = nil
+    reg update:U1:[reset_pin=reset] = 0
+    const read = ssit.SSIT<C>(clock, reset, enable, pc=decode, update, ld, st, timeout=C.lvpredTimeout)
+    update = train.valid
+    if train.valid != 0 {
+      ld = pcs[train.ld%C.opSlots]
+      st = pcs[train.st%C.opSlots]
+    }
+    // Capture the dispatched set and both wrap flags with each physical
+    // store slot. MemCtrl registers both issue ports before invalidation.
+    comptime const size  = C.storeQueue
+    comptime const ports = C.storePipes
+    reg epoch:Unsigned(bits=std.clog2(C.storeQueueMultiple) + 1):[reset_pin=reset] = 0
+    reg owner:[size]ssit.ID<C>                                                     = nil
+    reg tags:[size]lfst.Ptr<C>                                                     = nil
+    reg tracked:Unsigned(bits=size):[reset_pin=reset]                              = 0
+    reg issue:Unsigned(bits=ports):[reset_pin=reset]                               = 0
+    reg hit:Unsigned(bits=ports)                                                   = nil
+    reg issued:[ports]lfst.Ptr<C>                                                  = nil
+    reg labels:[ports]ssit.ID<C>                                                   = nil
+    mut store:Unsigned(bits=lanes) = 0
+    mut sq:[lanes]lfst.Ptr<C>      = nil
+    mut end:lfst.Ptr<C>            = (epoch << b) | tail
+    for i in 0..<lanes {
+      const op = ops[i]
+      sq[i]     = end
+      store#[i] = U1(op.unit == u.ordered and (op.inst.x#[0..+7] == 0x23 or u.fpStore(x=op.inst.x)))
+      if fire#[i] != 0 and store#[i] != 0 {
+        wrap end += 1
+      }
+    }
+    // A replay can straddle the SQ wrap. The load records the next
+    // older-store boundary modulo two SQ lengths. At most one physical
+    // queue was discarded, so the difference recovers the LFST epoch.
+    comptime const bits = std.clog2(size*C.storeQueueMultiple) + 1
+    const dropped = (end - limit)#[0..+(b + 1)]
+    const recover = (end - dropped)#[0..<bits]
+    const wait    = lfst.LFST<C>(
+      clock,
+      reset,
+      clear=flush,
+      valid=fire & read.valid,
+      store,
+      ids=read.ids,
+      sq,
+      issue,
+      hit,
+      issued,
+      labels,
+      redirect=truncate,
+      recover,
+      disabled=0,
+      noSpec=U1(!C.loadSpeculation),
+      waitStore=0,
+    )
+    for j in 0..<ports {
+      const slot = resolved[j].idx
+      issue#[j] = if flush != 0 { 0 } else { resolved[j].valid }
+      hit#[j]   = tracked#[slot]
+      issued[j] = tags[slot]
+      labels[j] = owner[slot]
+    }
+    epoch = if flush != 0 { 0 } elif truncate != 0 { recover >> b } else { end >> b }
+    for i in 0..<lanes {
+      const hard = read.strict#[i] & wait.shouldWait#[i] & wait.strict#[i]
+      prediction[i] = (store=wait.target[i]#[0..<b], strict=if C.loadSpeculation { hard } else { 1 }, wait=wait.shouldWait#[i])
+      if fire#[i] != 0 {
+        pcs[ops[i].slot%C.opSlots] = folded[i]
+        if store#[i] != 0 {
+          const slot = sq[i]#[0..<b]
+          tags[slot]     = sq[i]
+          owner[slot]    = read.ids[i]
+          tracked#[slot] = read.valid#[i]
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,31 @@
+---
+BasedOnStyle: Google
+ColumnLimit: 160
+AlignConsecutiveAssignments: None
+AlignConsecutiveDeclarations: None
+AlignArrayOfStructures: Right
+AlignConsecutiveBitFields:
+  Enabled: true
+  AcrossComments: true
+AlignConsecutiveMacros:
+  Enabled: true
+  AcrossComments: true
+AlignConsecutiveShortCaseStatements:
+  Enabled: true
+  AcrossComments: true
+  AlignCaseColons: true
+AlignTrailingComments: 'true'
+AlignEscapedNewlines: 'true'
+AlignAfterOpenBracket: 'Align'
+AlignOperands: 'true'
+AllowAllArgumentsOnNextLine: true
+BinPackArguments: true
+AllowShortIfStatementsOnASingleLine: 'false'
+AllowShortCaseLabelsOnASingleLine: 'true'
+BreakConstructorInitializers: 'BeforeComma'
+BreakBeforeBinaryOperators: 'true'
+BreakStringLiterals: false
+AccessModifierOffset: -2
+IndentAccessModifiers: 'false'
+InsertBraces: 'true'
+...

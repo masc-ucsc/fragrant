@@ -1,0 +1,342 @@
+const rt    = import("ResolveTrain.ResolveTrain")
+const rq    = import("ResolveQueue")
+const dual  = import("TwoFetch")
+const ctrl  = import("FtqControl.FtqControl")
+const cfg   = import("../../common/pyrope/XSConfig")
+const b     = import("Bpu")
+const micro = import("MicroBtb")
+const u     = import("../../backend/pyrope/IntUop")
+const ib    = import("IBuffer")
+
+pub type Ptr<C>    = Unsigned(bits=C.ftqBits)
+pub type Mask<C>   = Unsigned(bits=C.halfwords)
+pub type Meta<C>   = (
+  history:b.History<C>,
+  branch:micro.Update<C>,
+  banks:b.Lookup<C>,
+  conditional:Mask<C>,
+  matches:Mask<C>,
+  base:Mask<C>,
+  strong:Mask<C>,
+  miss:U1,
+  ways:dual.Ways<C>,
+  endOffset:b.Position<C>,
+)
+pub type Packet<C> = (start:U64, data:Unsigned(bits=16*C.halfwords), faults:Mask<C>, size:ib.Size<C>, taken:U1)
+
+pub type Bundle<C> = (first:Packet<C>, second:Packet<C>, pair:U1, size:ib.Size<C>)
+
+// Tail publishes a confirmed S3 packet. The IFU can bypass an empty queue
+// or consume a saved response after a stall. Commit releases FTQ space
+// independently of predictor training (Ftq.scala).
+pub mod WideFtq<C=cfg.standard>(
+  at2:Ptr<C>,
+  at3:Ptr<C>,
+  clock:Clock,
+  decodeTags:Unsigned(bits=C.decodeWidth*C.ftqBits)=0,
+  emptyPrefix:U1=0,
+  flush:U1,
+  hold:U1,
+  ifuFire:U1=0,
+  ifuTag:Ptr<C>=0,
+  look:Packet<C>,
+  lookEnd:b.Position<C>,
+  lookValid:U1,
+  lookWays:dual.Ways<C>,
+  meta:Meta<C>,
+  override2:U1,
+  override3:U1,
+  packet:Packet<C>,
+  pairedRead:U1,
+  position:b.Position<C>,
+  progress:u.Cursor<C>,
+  push:U1,
+  ready:U1,
+  repair:u.Cursor<C>=(offset=0, tag=0, taken=0, valid=0),
+  reserve:U1,
+  reset:Reset,
+  resolutions:[C.branches]rq.Resolve<C>,
+  resolve:micro.Update<C>,
+  rollback:U1=0,
+  start:U64,
+) -> (
+  bundle:Bundle<C>@[],
+  canPredict:U1@[],
+  next:Ptr<C>@[],
+  occupancy:Ptr<C>@[],
+  out:Packet<C>@[],
+  predictReady:U1@[],
+  repairing:U1@[],
+  restore:b.History<C>@[],
+  restoreSc:b.ScState@[],
+  space:U1@[],
+  tag:Ptr<C>@[],
+  targets:[C.decodeWidth]U64@[],
+  train:b.Train<C>@[],
+  valid:U1@[],
+) {
+  comptime const n = C.ftqSize
+  comptime const k = std.clog2(C.halfwords)
+  reg entries:[n]Meta<C>                     = nil
+  reg responses:[n]Packet<C>                 = nil
+  reg tail:Ptr<C>:[reset_pin=reset]          = 0
+  reg committed:Ptr<C>:[reset_pin=reset]     = 0
+  reg partial:U1:[reset_pin=reset]           = 0
+  reg limit:b.Position<C>:[reset_pin=reset]  = 0
+  reg history:b.History<C>:[reset_pin=reset] = 0
+  // An FTQ entry stays live through retirement. Decode can use its
+  // original target even when the IFU bypassed response storage.
+  for i in 0..<C.decodeWidth {
+    const index = decodeTags#[i*C.ftqBits..+C.ftqBits]
+    targets[i] = entries[index%n].branch.target
+  }
+  // Ifu.wbRedirect and IfuRedirectReceiver each register the tag.
+  // Keep FTQ allocation independent of IFU resolution and suppress a
+  // cancelled packet before it can train the predictors.
+  reg wb:Ptr<C>                   = nil
+  reg checked:Ptr<C>              = nil
+  reg report:U2:[reset_pin=reset] = 0
+  // An IFU correction reaches the predictor only after PredChecker.
+  // Hold the redirected stream until that packet reaches writeback.
+  reg waiting:U1:[reset_pin=reset] = 0
+  reg owner:Ptr<C>                 = nil
+  repairing = waiting
+  if flush != 0 {
+    waiting = 0
+  } elif push != 0 and meta.miss != 0 and override3 != 0 {
+    waiting = 1
+    owner   = tail
+  } elif report#[1] != 0 and owner == checked {
+    waiting = 0
+  }
+  const repairMeta = entries[checked%n]
+  const events     = rt<C>(
+    clock,
+    reset,
+    ports=resolutions,
+    early=repairMeta.branch,
+    earlyTag=checked,
+    enqueue=push,
+    repair=report#[1] & repairMeta.miss & (flush ^ 1),
+    tail,
+    redirect=flush,
+    cut=if emptyPrefix != 0 { (repair.tag - 1)#[0..<C.ftqBits] }
+      elif repair.valid != 0 { repair.tag }
+      elif progress.valid != 0 { progress.tag }
+      else { committed },
+    hold,
+  )
+  report  = if flush != 0 { 0 } else { ((report << 1) | ifuFire)#[0..+2] }
+  checked = wb
+  wb      = ifuTag
+  // Snapshot metadata before the FTQ slot can be reused. Resolutions
+  // are the sole source of training, including direct IFU repairs.
+  reg prior:Meta<C> = nil
+  const location = events.out.position
+  train = (
+    base=prior.base#[location],
+    branch=events.out,
+    history=prior.history,
+    hit=prior.matches#[location],
+    lookup=prior.banks,
+    miss=events.miss,
+    strong=prior.strong#[location],
+  )
+
+  if events.capture != 0 {
+    prior = entries[events.index%n]
+  }
+  // A redirect can retire a partial packet, or follow an earlier partial
+  // retirement (trap/replay). Remove all unretired branches in that packet.
+  const retired                     = progress.valid != 0
+  const cursor                      = if retired { progress.tag } else { committed }
+  const saved:Meta<C>               = entries[cursor%n]
+  const end                         = if retired { progress.offset#[0..<k] } else { limit }
+  const complete                    = end == saved.endOffset
+  const keep                        = retired or partial != 0
+  const after                       = (cursor + 1)#[0..<C.ftqBits]
+  const cutoff                      = ((saved.branch.start%C.halfwords)/2 + end)#[0..<k]
+  const override                    = resolve.valid != 0 and retired and repair.valid == 0
+  const finalBranch:micro.Update<C> = if override { resolve } else { saved.branch }
+  const path                        = b.advance<C>(
+    history=saved.history,
+    start=finalBranch.start,
+    position=finalBranch.position,
+    target=finalBranch.target,
+    taken=U1(finalBranch.taken != 0 and (override or complete)),
+  )
+  const recovered                   = if retired { path } else { history }
+  reg committedSc:b.ScState:[reset_pin=reset] = b.empty
+  const before = saved.conditional & ((1 << (cutoff + 1)) - 1)#[0..<C.halfwords]
+  restoreSc   = if retired {
+    b.advanceSc<C>(
+      state=saved.banks.sc,
+      conditional=before,
+      start=finalBranch.start,
+      target=finalBranch.target,
+      position=finalBranch.position,
+      taken=U1(finalBranch.taken != 0 and (override or complete)),
+      kind=finalBranch.attr#[0..+2],
+    )
+  } else {
+    committedSc
+  }
+  committedSc = restoreSc
+  restore     = recovered
+  history     = recovered
+  // Rewind prediction and fetch at resolution. Commit may be retiring
+  // an older packet on this edge and must not release the branch yet.
+  const correcting = repair.valid != 0
+  // A memory redirect carries no branch resolution. A packet with
+  // no surviving parcels reuses the tag, including its RAS snapshot.
+  const replay  = correcting and rollback != 0
+  const empty   = replay and emptyPrefix != 0
+  const restart = if empty { repair.tag } elif correcting { (repair.tag + 1)#[0..<C.ftqBits] } elif keep { after } else { cursor }
+  if correcting {
+    mut packetMeta = entries[repair.tag%n]
+    const pos    = if replay { ((resolve.start%C.halfwords)/2 + repair.offset)#[0..<k] } else { resolve.position }
+    const prefix = if empty { 0 } else { ((1 << (pos + 1)) - 1)#[0..<C.halfwords] }
+    packetMeta.conditional     &= prefix
+    packetMeta.branch          = resolve
+    packetMeta.branch.position = pos
+    packetMeta.endOffset       = repair.offset#[0..<k]
+    packetMeta.miss            = 1
+    restore                    = b.advance<C>(history=packetMeta.history, start=resolve.start, position=pos, target=resolve.target, taken=resolve.taken)
+    restoreSc                  = b.advanceSc<C>(
+      state=packetMeta.banks.sc,
+      conditional=packetMeta.conditional,
+      start=resolve.start,
+      target=resolve.target,
+      position=pos,
+      taken=resolve.taken,
+      kind=resolve.attr#[0..+2],
+    )
+    if empty {
+      restore   = packetMeta.history
+      restoreSc = packetMeta.banks.sc
+    } else {
+      entries[repair.tag%n] = packetMeta
+    }
+  }
+  const drainedPrefix = replay and !empty and cursor == repair.tag and keep and repair.offset == end
+  const finished      = drainedPrefix or (retired and complete) or (flush != 0 and keep and !correcting)
+  wire paired:U1  = nil
+  wire consume:U1 = nil
+  const pointers = ctrl<C>(
+    clock,
+    reset,
+    hold,
+    reserve,
+    start,
+    position,
+    confirm=push,
+    pfReady=1,
+    override2,
+    at2,
+    override3,
+    at3,
+    ready=consume,
+    two=paired,
+    retired=U1(finished),
+    last=cursor,
+    flush,
+    restart,
+  )
+  const used     = (tail - pointers.head)#[0..<C.ftqBits]
+  space        = U1(used < n)
+  occupancy    = used
+  next         = pointers.next
+  predictReady = pointers.space
+  canPredict   = pointers.canPredict
+  tag          = pointers.tag
+  const bypass = tail == pointers.tag
+  // A rewound prefetch pointer invalidates the matching way lookup.
+  // Save the packet until the replacement request has crossed that port.
+  // A PredChecker repair already owns the fetched bytes. Only a BPU
+  // override invalidates the way lookup for the corrected packet.
+  const predecoded = !bypass and entries[pointers.tag%n].miss != 0
+  const issued     = pointers.pfTag != pointers.tag or predecoded
+  const distance   = (tail - pointers.tag)#[0..<C.ftqBits]
+  // The IFU can consume S2 with S3. In that case fetch leads the
+  // training tail by one until the younger slot publishes its metadata.
+  // Never reinterpret that negative distance as buffered packets.
+  const send = pointers.valid != 0 and distance <= n and issued and (!bypass or (push != 0 and override3 == 0))
+  out = if bypass { packet } else { responses[pointers.tag%n] }
+  const firstTag  = pointers.tag%n
+  const secondTag = (pointers.tag + 1)%n
+  // A predictor match alone cannot authorize a second transfer. Keep
+  // the actual two-block SRAM grant through one cycle of IFU stall.
+  reg priorPair:U1:[reset_pin=reset] = 0
+  const early    = bypass and pairedRead != 0 and lookValid != 0 and at2 == (tail + 1)#[0..<C.ftqBits] and at3 == tail
+  const arriving = priorPair != 0 and distance == 1 and push != 0 and at3 == tail
+  if flush != 0 {
+    priorPair = 0
+  } elif push != 0 {
+    priorPair = pairedRead
+  }
+  const other    = if early { look } elif arriving { packet } else { responses[secondTag] }
+  const a        = if bypass { meta } else { entries[firstTag] }
+  const bMeta    = if arriving { meta } else { entries[secondTag] }
+  const endB     = if early { lookEnd } else { bMeta.endOffset }
+  const waysB    = if early { lookWays } else { bMeta.ways }
+  const eligible = dual.eligible<C>(
+    a=out.start,
+    b=other.start,
+    endA=(out.start%C.halfwords/2 + a.endOffset)#[0..<k],
+    endB=(other.start%C.halfwords/2 + endB)#[0..<k],
+    safe=U1(pointers.twoReady != 0 and (early or arriving or (distance >= 2 and distance <= n))),
+    blocked=U1(override2 != 0 or override3 != 0),
+  )
+  const lhs      = dual.region<C>(start=out.start, endOffset=a.endOffset)
+  const rhs      = dual.region<C>(start=other.start, endOffset=endB)
+  comptime const wayBits = std.clog2(C.iWays)
+  comptime const setBits = std.clog2(C.iSets)
+  const follows = if out.taken != 0 { a.branch.target } else { (out.start + 2*(a.endOffset + 1))#[0..+64] }
+  paired  = dual.permit<B=C.iBanks, S=setBits, W=wayBits>(
+    banksA=lhs.banks,
+    banksB=rhs.banks,
+    waysA=a.ways,
+    waysB,
+    setsA=lhs.sets,
+    setsB=rhs.sets,
+    valid=eligible,
+    found=U1(send and a.miss == 0 and other.start == follows and out.size + other.size <= C.halfwords and C.twoFetch),
+    fault=U6(out.faults != 0 or other.faults != 0),
+    mmio=0,
+  )
+  bundle  = (first=out, second=other, pair=paired, size=if paired != 0 { (out.size + other.size)#[0..+std.clog2(C.halfwords + 1)] } else { out.size })
+  valid   = U1(send)
+  consume = U1(send and ready != 0)
+  if retired {
+    limit     = end
+    committed = if complete { after } else { cursor }
+    partial   = U1(!complete)
+  }
+  if correcting {
+    if drainedPrefix {
+      committed = restart
+      partial   = 0
+    }
+    tail = restart
+  } elif flush != 0 {
+    committed = restart
+    tail      = restart
+    partial   = 0
+    if keep and (!complete or override) {
+      mut repaired:Meta<C> = saved
+      repaired.conditional  = saved.conditional & ((1 << (cutoff + 1)) - 1)#[0..<C.halfwords]
+      repaired.branch       = finalBranch
+      repaired.branch.taken = U1(override and resolve.taken != 0)
+      repaired.miss         = U1(override)
+      entries[cursor%n]     = repaired
+    }
+  } else {
+    if push != 0 {
+      entries[tail%n] = meta
+      if !bypass or consume == 0 {
+        responses[tail%n] = packet
+      }
+      wrap tail += 1
+    }
+  }
+}

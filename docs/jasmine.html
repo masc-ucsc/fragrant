@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jasmine network · Fragrant</title>
+<link rel="stylesheet" href="guide.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<nav aria-label="Guide">
+<a class="brand" href="architecture.html"><svg width="25" height="25" viewBox="0 0 28 28" aria-hidden="true" fill="currentColor"><path d="M13 13C4 13 2 9 2 2c7 0 11 2 11 11Zm2 0C15 4 19 2 26 2c0 7-2 11-11 11ZM13 15c0 9-4 11-11 11 0-7 2-11 11-11Z"/><path opacity=".56" d="M15 15c9 0 11 4 11 11-7 0-11-2-11-11Z"/></svg>Fragrant</a>
+<a href="architecture.html">Architecture</a>
+<a href="architecture.html#processors">Processors</a>
+<a href="memory.html">Memory</a>
+<a href="jasmine.html" aria-current="page">Jasmine</a>
+<a href="io.html">I/O</a>
+<a href="power.html">Power</a>
+<a href="verification.html">Verification</a>
+<a href="acknowledgements.html">Acknowledgements</a>
+</nav>
+<main id="content">
+<p class="kicker">Chip fabric  /  Routing</p>
+<h1>Jasmine network</h1>
+<p class="lead">Jasmine arbitrates Garden traffic and routes replies to the originating client. Direct-boot experiments support 1, 2, 4 or 16 Gardens on a common clock.</p>
+<div class="toc" role="navigation" aria-label="On this page">
+<a href="#path">Request path</a>
+<a href="#scale">Scaling the design</a>
+<a href="#memory">Backing interface</a>
+<a href="#checks">Coverage</a>
+</div>
+<h2 id="path">Request path</h2>
+<p>Each cluster has nine local ports. Port 0 backs the host L2 in Garden 0. Ports 1–8 carry Minion requests outside the L2 window. On the direct multi-Garden path, other performance cores send L1 misses and write-through stores to Garden 0 over the line network.</p>
+<p>GardenBus selects a Garden and then a local port. Arbitration advances on acceptance. The fabric saves the requester until the response finishes, allowing different Gardens to reuse the same local source IDs. The packet origin identifies a Garden on the multi-Garden bus, so it cannot authorize a hart’s management access.</p>
+<h2 id="scale">Scaling the design</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Direct top</th><th scope="col">Gardens</th><th scope="col">Lavender CPUs</th><th scope="col">Minions</th><th scope="col">L2s today</th><th scope="col">Target L2s</th></tr></thead>
+<tbody>
+<tr><td><a href="../soc/Garden.prp">garden</a></td><td>1</td><td>1</td><td>8</td><td>1</td><td>1</td></tr>
+<tr><td><a href="../soc/Chip2.prp">chip2</a></td><td>2</td><td>2</td><td>16</td><td>1</td><td>2</td></tr>
+<tr><td><a href="../soc/Chip4.prp">chip4</a></td><td>4</td><td>4</td><td>32</td><td>1</td><td>4</td></tr>
+<tr><td><a href="../soc/Chip16.prp">chip16</a></td><td>16</td><td>16</td><td>128</td><td>1</td><td>16</td></tr>
+</tbody>
+</table>
+</div>
+<p>The direct tops omit Smol. In the target, add two efficient CPUs per Garden. Each Garden gets a local L2 and a clock domain. Physical address bits select a directory slice that tracks ownership across L2s. That home must remain reachable when its local Garden sleeps.</p>
+<p class="callout">Two-Garden sharing currently passes through one L2. Tap writes invalidate the host’s L1s. Remote L1s receive no invalidation on this comparison path, so arbitrary mutable sharing between Gardens is unsafe.</p>
+<h2 id="memory">Backing interface</h2>
+<p>One blocking 16 KiB shared cache sits behind the L2 in the comparison design. It has 256 direct-mapped lines with eight independent valid bits per line. A read miss fills a word. A write reaches memory and invalidates the matching cached word. The <a href="io.html#map">private address checks</a> apply before either lookup or bypass.</p>
+<ul>
+<li>Accept a packet when <code>reqValid &amp;&amp; reqReady</code>. Honor the byte mask on each transfer of up to eight bytes.</li>
+<li>Return a later D beat to the original sender, preserving <code>tl_source</code> and size. Use opcode 1 for a read or 0 for a write.</li>
+<li>Hold the reply stable while <code>rspReady</code> is low. The shared cache can split a 64-byte read into eight beats.</li>
+</ul>
+<h2 id="checks">Coverage</h2>
+<p><code>network.sizes</code> drives all four scales under stalls using traffic generators. The two-Garden program runs both performance CPUs and sixteen Minions. It checks that all Minions observe a store by the second CPU.</p>
+<pre><code>make Jasmine Network Cache chip-boot
+make compile DESIGN=chip4</code></pre>
+<h2 id="sources">Source files</h2>
+<div class="related">
+<a href="../jasmine/Jasmine.prp">Jasmine.prp</a>
+<a href="../jasmine/Network.prp">Network.prp</a>
+<a href="../jasmine/GardenBus.prp">GardenBus.prp</a>
+<a href="../jasmine/Link.prp">Link.prp</a>
+<a href="../jasmine/SharedCache.prp">SharedCache.prp</a>
+<a href="../soc/Chip.prp">Chip.prp</a>
+<a href="../tests/Chip.prp">Chip.prp</a>
+</div>
+</main>
+<footer><div><a href="architecture.html">Fragrant architecture</a>
+<a href="io.html">Address map and I/O →</a></div></footer>
+</body>
+</html>

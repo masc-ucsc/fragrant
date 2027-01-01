@@ -1,0 +1,765 @@
+const net    = import("../cache/pyrope/ChiNetwork")
+const chi    = import("../cache/pyrope/ChiHome")
+const cmd    = import("../cache/pyrope/MemoryOp")
+const cfg    = import("../common/pyrope/XSConfig")
+const line   = import("../cache/pyrope/Line")
+const hier   = import("../cache/pyrope/Hierarchy")
+const scalar = import("../mem/pyrope/ScalarAccess")
+
+pub mod peers(
+  clock:Clock,
+  reset:Reset,
+  run:U1,
+  load:U1,
+  store:U1,
+  request:U3,
+  word:U64,
+  slot:U9,
+  block:U1,
+  pause:U6=0,
+) -> (data:[3]U64@[], direct:U3@[], dirty:U3@[], done:U3@[], req:U3@[], snoops:U3@[], writebacks:U3@[]) {
+  const C = cfg.params(
+    sets=8,
+    ways=2,
+    iSets=8,
+    iWays=2,
+    l2Banks=2,
+    l2Sets=8,
+    llcSets=2,
+    llcClientSets=2,
+    llcClientWays=4,
+    llcWays=2,
+    l2Ways=2,
+    l2Misses=4,
+    nMissEntries=4,
+    dPrefetch=1,
+    iPrefetch=1,
+    ramCycles=4,
+    prefetch=false,
+    loadPipelineWidth=2,
+  )
+
+  wire responses:[3]chi.FromHome = nil
+  mut ports:[3]chi.ToHome     = nil
+  mut reads:[2]line.Read      = nil
+  mut predicted:[2]line.Query = nil
+  for j in 0..<2 {
+    reads[j]     = (address=0, age=0, covered=0, size=3, valid=0)
+    predicted[j] = line.idle
+  }
+  for i in 0..<3 {
+    const write              = store & request#[i]
+    const mem:scalar.Request = (address=0x80000000 + slot*8, command=write, compare=0, data=word, size=3, store=write)
+    const cache              = hier.Hierarchy<C=C, coherent=true>(
+      clock,
+      reset,
+      run,
+      load,
+      slot,
+      word,
+      mem,
+      predicted,
+      update=line.noUpdate,
+      reads,
+      sample=reads,
+      pc=0x80000000,
+      fetchValid=0,
+      serial=request#[i],
+      enable=1,
+      injectFault=0,
+      probe=line.idle,
+      probeEnable=block ^ 1,
+      remote=responses[i],
+    )
+    ports[i] = cache.home
+    reg sampled:line.Reply:[reset_pin=reset] = 0
+    done#[i] = sampled.ready
+    data[i]  = sampled.data
+    sampled  = cache.commit
+    reg seen:U1:[reset_pin=reset]   = 0
+    reg source:U1:[reset_pin=reset] = 0
+    snoops#[i] = seen
+    req#[i]    = cache.home.req.valid
+    dirty#[i]  = source
+    reg release:U1:[reset_pin=reset] = 0
+    writebacks#[i] = release
+    release        = cache.home.req.valid & responses[i].accepted & U1(cache.home.req.op == chi.writeBack)
+    seen           = cache.probeDone
+    source         = cache.home.data.valid
+  }
+  const home = net.Network<C=C, N=3>(clock, reset, load, slot, word, upstream=ports, enable=pause ^ 63)
+  reg sent:U3:[reset_pin=reset] = 0
+  direct    = sent
+  sent      = home.direct
+  responses = home.ports
+}
+
+test peers.dirty {
+  mut d            = peers
+  mut phase:U4     = 0
+  mut probes:U3    = 0
+  mut sources:U3   = 0
+  mut paths:U3     = 0
+  mut forwarded:U4 = 0
+  tick 450 {
+    d.reset   = clock == 0
+    d.run     = U1(clock >= 4)
+    d.load    = U1(clock == 1)
+    d.slot    = 0
+    d.word    = if clock == 1 { 17 } elif phase == 0 { 91 } else { 43 }
+    d.block   = U1(clock < 87)
+    d.pause   = if phase == 1 and clock%13 < 7 { 16 } elif phase == 4 and clock%13 < 7 { 2 } else { 0 }
+    d.store   = U1(phase == 0 or phase == 3)
+    d.request = if clock < 13 or phase >= 6 { 0 } elif phase == 0 or phase == 4 { 1 } elif phase == 1 or phase == 3 { 2 } else { 4 }
+    step
+    paths |= d.direct
+    if d.direct != 0 {
+      wrap forwarded += 1
+    }
+    probes  |= d.snoops
+    sources |= d.dirty
+    if d.done != 0 {
+      if phase == 1 {
+        assert(d.data[1] == 91)
+      }
+      if phase == 2 {
+        assert(d.data[2] == 91)
+      }
+      if phase == 4 {
+        assert(d.data[0] == 43)
+      }
+      if phase == 5 {
+        assert(d.data[2] == 43)
+      }
+      wrap phase += 1
+    }
+  }
+  assert(phase == 6)
+  assert(probes == 7)
+  assert(sources == 3)
+  assert(paths == 3 and forwarded == 4)
+}
+
+// Cross-bank copybacks are independent. Keep the command ports
+// occupied until completion. A writeback needs no CompAck, but a
+// subsequent read must ignore a CompAck with another bank ID.
+pub mod homeTraffic(
+  clock:Clock,
+  reset:Reset,
+  phase:U5,
+) -> (accepted:U2@[], bad:U2@[], data:U128@[], ids:U24@[], last:U2@[], payload:U2@[], valid:U2@[]) {
+  comptime const C = cfg.params(l2Banks=2)
+  mut nodes:[2]chi.ToHome = nil
+  for i in 0..<2 {
+    const bank = if phase < 4 { i } else { 1 - i }
+    nodes[i] = (
+      accept=1,
+      ack=U1(phase == 11),
+      data=(bits=((80 + i) << 256) | (40 + i), corrupt=i, key=if phase == 5 { 1 - i } else { i }, valid=U1(phase >= 4 and phase <= 6)),
+      dataId=if phase == 4 { 1 - i } else { i },
+      dbid=i,
+      done=line.idle,
+      passDirty=1,
+      ready=U1(phase != 10 and phase != 11),
+      req=(
+        key=bank,
+        op=if phase == 1 { if i == 0 { chi.writeBack } else { chi.writeEvict } } else { chi.readUnique },
+        txn=if phase == 1 { i } else { 10 + i },
+        valid=U1(phase == 1 or phase >= 5),
+      ),
+    )
+  }
+  const home = chi.Home<C=C, N=2, words=32>(clock, reset, load=0, slot=0, word=0, upstream=nodes)
+  for i in 0..<2 {
+    const r = home.ports[i]
+    reg sampled:chi.FromHome:[reset_pin=reset] = 0
+    accepted#[i]     = sampled.accepted
+    valid#[i]        = sampled.valid
+    last#[i]         = sampled.last
+    payload#[i]      = sampled.hasData
+    data#[64*i..+64] = sampled.bits#[0..+64]
+    bad#[i]          = sampled.bad
+    ids#[12*i..+12]  = sampled.txn
+    sampled          = r
+  }
+}
+test homeTraffic.flow {
+  mut d = homeTraffic
+  tick 16 {
+    d.reset = clock == 0
+    d.phase = clock
+    step
+    if clock != 0 {
+      assert(d.accepted == if clock == 1 or clock == 8 { 3 } else { 0 })
+      if clock == 3 {
+        assert(d.valid == 3 and d.payload == 0 and d.last == 3)
+      } elif clock >= 10 and clock <= 13 {
+        assert(d.valid == 3 and d.payload == 3 and d.bad == 1)
+        assert(d.ids == 0x00b00a)
+        if clock == 13 {
+          assert(d.last == 3 and d.data == 0x500000000000000051)
+        } else {
+          assert(d.last == 0 and d.data == 0x280000000000000029)
+        }
+      } else {
+        assert(d.valid == 0)
+      }
+    }
+  }
+}
+
+// All three requesters contend for the same line, upgrade, then read
+// the final owner's value. Remove a request only after its commit edge.
+test peers.contention {
+  mut d          = peers
+  mut pending:U3 = 7
+  mut phase:U3   = 0
+  tick 700 {
+    d.reset   = clock == 0
+    d.run     = U1(clock >= 4)
+    d.load    = U1(clock == 1)
+    d.slot    = 9
+    d.word    = if clock == 1 { 13 } else { 59 }
+    d.block   = U1(clock >= 48 and clock < 90)
+    d.store   = U1(phase == 1)
+    d.request = if clock < 13 or phase >= 3 { 0 } else { pending }
+    step
+    if d.done != 0 {
+      assert((d.done & pending) == d.done)
+      if phase == 0 or phase == 2 {
+        const expected:U64 = if phase == 0 { 13 } else { 59 }
+        if d.done#[0] != 0 {
+          assert(d.data[0] == expected)
+        }
+        if d.done#[1] != 0 {
+          assert(d.data[1] == expected)
+        }
+        if d.done#[2] != 0 {
+          assert(d.data[2] == expected)
+        }
+      }
+      pending &= d.done ^ 7
+      if pending == 0 {
+        pending = 7
+        wrap phase += 1
+      }
+    }
+  }
+  assert(phase == 3)
+}
+
+// Stall the first DAT flit while a different line acquires a slot
+// in the same bank. The first line stays busy until its own CompAck.
+pub mod overlap(clock:Clock, reset:Reset, phase:U5) -> (a:chi.FromHome@[], accepted:U2@[], b:chi.FromHome@[]) {
+  mut ports:[2]chi.ToHome = nil
+  for i in 0..<2 {
+    ports[i]       = chi.quiet
+    ports[i].req   = (key=U1(phase == 4), op=chi.readUnique, txn=5 + i, valid=if i == 0 { U1(phase == 3) } else { U1(phase == 4 or phase >= 7) })
+    ports[i].ready = U1(phase >= 7)
+    ports[i].ack   = if i == 0 { U1(phase == 12) } else { U1(phase == 11) }
+    ports[i].dbid  = i
+  }
+  const home = chi.Home<C=cfg.small, N=2, words=32>(
+    clock,
+    reset,
+    load=U1(phase == 1 or phase == 2),
+    slot=if phase == 1 { 0 } else { 8 },
+    word=if phase == 1 { 44 } else { 55 },
+    upstream=ports,
+  )
+  reg first:chi.FromHome:[reset_pin=reset]  = 0
+  reg second:chi.FromHome:[reset_pin=reset] = 0
+  a        = first
+  b        = second
+  accepted = a.accepted | (b.accepted << 1)
+  first    = home.ports[0]
+  second   = home.ports[1]
+}
+
+test overlap.ack {
+  mut d         = overlap
+  mut counts:U4 = 0
+  tick 14 {
+    d.reset = clock == 0
+    d.phase = clock
+    step
+    if clock > 0 {
+      assert(d.accepted == if clock == 3 { 1 } elif clock == 4 or clock == 13 { 2 } else { 0 })
+      if clock >= 5 and clock <= 7 {
+        assert(d.a.valid != 0 and d.a.beat == 0)
+      }
+      if clock >= 7 and clock <= 10 {
+        assert(d.a.valid != d.b.valid)
+        if d.a.valid != 0 {
+          assert(d.a.txn == 5 and d.a.dbid == 0 and d.a.beat == counts#[0..+2])
+          assert(d.a.bits == if d.a.last != 0 { 0 } else { 44 })
+          wrap counts += 1
+        } else {
+          assert(d.b.txn == 6 and d.b.dbid == 1 and d.b.beat == counts#[2..+2])
+          assert(d.b.bits == if d.b.last != 0 { 0 } else { 55 })
+          wrap counts += 4
+        }
+      }
+    }
+  }
+  assert(counts == 10)
+}
+
+const rn = import("../cache/pyrope/ChiNode")
+pub mod reorder(clock:Clock, reset:Reset, phase:U4) -> (packet:line.Block@[], pending:U4@[], up:chi.ToHome@[]) {
+  mut remote = chi.idle
+  remote.accepted = U1(phase == 1 or phase == 2)
+  remote.valid    = U1(phase >= 3 and phase <= 8)
+  remote.txn      = U1(phase < 7)
+  remote.key      = remote.txn
+  remote.hasData  = 1
+  remote.beat     = U1(phase == 3 or phase == 5 or phase == 6 or phase == 8)
+  remote.last     = remote.beat
+  remote.bits     = phase
+  remote.bad      = U1(phase == 4)
+  remote.dbid     = if phase == 5 { 11 } else { 9 + remote.txn }
+  mut victims:[cfg.small.l2Banks]line.Query = nil
+  for i in 0..<cfg.small.l2Banks {
+    victims[i] = line.idle
+  }
+  const node = rn.Node<C=cfg.small, words=32>(
+    victims,
+    clock,
+    reset,
+    accept=1,
+    done=line.idle,
+    need=(key=U1(phase >= 2), valid=U1(phase != 0 and phase <= 4)),
+    remote,
+    reply=line.empty,
+    store=line.empty,
+    upgrade=line.idle,
+  )
+  reg sent:chi.ToHome:[reset_pin=reset] = 0
+  reg data:line.Block:[reset_pin=reset] = 0
+  reg active:U4:[reset_pin=reset]       = 0
+  up      = sent
+  packet  = data
+  pending = active
+  sent    = node.up
+  data    = node.incoming
+  active  = node.pending
+}
+test reorder.beats {
+  mut d = reorder
+  tick 10 {
+    d.reset = clock == 0
+    d.phase = clock
+    step
+    if clock == 1 or clock == 2 {
+      assert(d.up.req.valid == 1 and d.up.req.txn == clock - 1)
+    }
+    if clock >= 3 {
+      assert(d.up.req.valid == 0)
+      assert(d.pending == if clock <= 6 { 3 } elif clock <= 8 { 1 } else { 0 })
+      assert(d.up.ready == U1(clock >= 4 and clock <= 8 and clock != 5))
+      assert(d.packet.valid == U1(clock == 6 or clock == 8))
+      if clock == 6 {
+        assert(d.packet.bits == ((6 << 256) | 4) and d.packet.corrupt != 0)
+      }
+      if clock == 8 {
+        assert(d.packet.bits == ((8 << 256) | 7) and d.packet.corrupt == 0)
+      }
+      assert(d.up.ack == U1(clock == 7 or clock == 9))
+      if d.up.ack != 0 {
+        assert(d.up.dbid == if clock == 7 { 10 } else { 9 })
+      }
+    }
+  }
+}
+
+// Six dirty lines conflict in a four-way client set. Replacement
+// must collect dirty data before admitting the fifth writer. Stall
+// each channel separately, then read every line from another hart.
+test peers.capacity {
+  mut d         = peers
+  mut phase:U5  = 0
+  mut before:U5 = 0
+  tick 2000 {
+    d.reset = clock == 0
+    d.load  = U1(clock >= 1 and clock <= 6)
+    d.run   = U1(clock >= 8)
+    d.block = U1((clock%64) >= 56)
+    d.pause = if clock%16 < 8 { (1 << (clock%8))#[0..+6] } else { 0 }
+    const row = if clock <= 6 { if clock == 0 { 0 } else { clock - 1 } } elif phase < 6 { phase } else { phase - 6 }
+    d.slot    = (row*32)#[0..+9]
+    d.store   = U1(phase < 6)
+    d.request = if clock < 20 or phase >= 12 { 0 } elif phase < 6 { 1 } else { 2 }
+    d.word    = if clock <= 6 { 0 } else { 91 + row }
+    step
+    if d.dirty#[0] != 0 and d.snoops#[0] != 0 and phase < 6 {
+      wrap before += 1
+    }
+    if d.done != 0 {
+      if phase < 6 {
+        assert(d.done == 1)
+      } else {
+        assert(d.done == 2 and d.data[1] == 91 + row)
+      }
+      wrap phase += 1
+    }
+  }
+  assert(phase == 12 and before >= 2)
+}
+
+pub mod channelStress(clock:Clock, reset:Reset, take:U1, offer:U1, word:U16) -> (accepted:U1@[], consumed:U1@[], data:U16@[]) {
+  comptime const C = cfg.params(chiStages=5, chiCredits=3)
+  const q = net.Channel<C=C, W=16>(clock, reset, offer, payload=word, take)
+  reg inputFire:U1:[reset_pin=reset]  = 0
+  reg outputFire:U1:[reset_pin=reset] = 0
+  reg previous:U16                    = nil
+  accepted   = inputFire
+  consumed   = outputFire
+  data       = previous
+  inputFire  = q.ready & offer
+  outputFire = q.valid & take
+  previous   = q.value
+}
+
+test channelStress.credit {
+  mut d            = channelStress
+  mut sent:U16     = 0
+  mut received:U16 = 0
+  tick 512 {
+    d.reset = clock == 0
+    d.take  = U1(clock >= 60 and (clock%5 != 1 or clock >= 420))
+    d.offer = U1(clock > 0 and clock < 420 and clock%7 != 0)
+    d.word  = sent
+    step
+    if d.consumed != 0 {
+      assert(received < sent and d.data == received)
+      wrap received += 1
+    }
+    wrap sent += d.accepted
+    assert(sent <= received + 3)
+    if clock == 59 {
+      assert(sent == 3 and received == 0)
+    }
+  }
+  assert(sent == received and received > 85)
+}
+
+pub mod requestPressure(
+  clock:Clock,
+  reset:Reset,
+  index:U3,
+  repeatLine:U1=0,
+  offer:U1,
+  take:U1,
+  respond:U1,
+) -> (accepted:U1@[], removed:U1@[], replay:U1@[], result:chi.Req@[], retry:U1@[]) {
+  comptime const C = cfg.params(chiStages=2, chiCredits=4, l2Misses=8, llcQueue=2)
+  const q = net.Requests<C>(
+    clock,
+    reset,
+    req=(key=if repeatLine != 0 { 66 } else { index + 64 }, op=chi.readUnique, txn=index, valid=offer),
+    take,
+    enable=1,
+    response=0,
+    responseValid=0,
+    responseEnable=respond,
+    responseTake=1,
+  )
+  reg previous:chi.Req           = nil
+  reg fires:U4:[reset_pin=reset] = 0
+  result   = previous
+  accepted = fires#[0]
+  removed  = fires#[1]
+  retry    = fires#[2]
+  replay   = fires#[3]
+  previous = q.out
+  fires    = q.accepted | ((q.out.valid & take) << 1) | (q.reject << 2) | (q.replay << 3)
+}
+
+test requestPressure.retry {
+  mut d          = requestPressure
+  mut sent:U4    = 0
+  mut retries:U5 = 0
+  mut replays:U5 = 0
+  mut seen:U8    = 0
+  tick 350 {
+    d.reset   = clock == 0
+    d.index   = sent#[0..+3]
+    d.offer   = U1(clock > 0 and sent < 8)
+    d.take    = U1(clock > 60 and clock%5 != 2)
+    d.respond = U1(clock > 35 and clock%4 != 0)
+    step
+    wrap sent    += d.accepted
+    wrap retries += d.retry
+    wrap replays += d.replay
+    if d.removed != 0 {
+      const id = d.result.txn
+      assert(id < 8 and d.result.key == 64 + id and d.result.op == chi.readUnique)
+      assert(seen#[id] == 0)
+      seen#[id] = 1
+    }
+  }
+  assert(sent == 8 and retries == 6 and replays == 6 and seen == 255)
+}
+
+// A dirty writeback, a clean eviction and cross-home, same-bank reads. The first RN provides
+// its line with REQ, the second after admission. Backpressure both
+// directions and check the poison bit on the recovered data.
+pub mod copyTraffic(clock:Clock, reset:Reset, phase:U8) -> (acked:U2@[], bad:U2@[], done:U2@[], seen:U2@[], values:U128@[]) {
+  comptime const C = cfg.params(l2Banks=2, chiCredits=1, chiStages=3)
+  mut nodes:[2]chi.ToHome = nil
+  wire replies:[2]chi.FromHome = nil
+  for i in 0..<2 {
+    reg state:U3:[reset_pin=reset] = 0
+    reg ack:U1:[reset_pin=reset]   = 0
+    reg dbid:U12                   = nil
+    const live = replies[i]
+    reg sample:chi.FromHome:[reset_pin=reset] = 0
+    const rx = sample
+    sample = live
+    const write = state == 0
+    const copy  = if i == 0 { live.accepted & U1(write) } else { U1(phase == 40) }
+    nodes[i]           = chi.quiet
+    nodes[i].accept    = 1
+    nodes[i].req       = (
+      key=if write { 2*i } else { 2 - 2*i },
+      op=if write { if i == 0 { chi.writeBack } else { chi.writeEvict } } else { chi.readUnique },
+      txn=if write { 7 } else { 9 },
+      valid=U1((write and phase >= 2) or (state == 2 and phase >= 100)),
+    )
+    nodes[i].passDirty = U1(i == 0)
+    nodes[i].data      = (bits=((120 + i) << 256) | (60 + i), corrupt=i, key=2*i, valid=copy)
+    nodes[i].ack       = ack
+    nodes[i].dbid      = dbid
+    ack                = live.valid & live.last & live.hasData
+    dbid               = live.dbid
+    if live.accepted != 0 {
+      wrap state += 1
+    } elif live.valid != 0 and live.last != 0 {
+      wrap state += 1
+    }
+    acked#[i]          = rx.valid & rx.copy & U1(rx.hasData == 0 and rx.txn == 7 and rx.dbid == 2*i)
+    seen#[i]           = rx.valid & rx.hasData & U1(rx.txn == 9 and rx.key == 2 - 2*i and rx.dbid == 2 - 2*i and rx.passDirty == i)
+    done#[i]           = rx.last & seen#[i]
+    bad#[i]            = rx.bad
+    values#[64*i..+64] = rx.bits#[0..+64]
+  }
+  const network = net.Network<C=C, H=2, N=2, words=64>(
+    clock,
+    reset,
+    load=0,
+    slot=0,
+    word=0,
+    upstream=nodes,
+    enable=if phase < 22 { 62 } elif phase < 50 { 61 } elif phase < 120 { 47 } else { 63 },
+  )
+  replies = network.ports
+}
+test copyTraffic.transfer {
+  mut d            = copyTraffic
+  mut responses:U4 = 0
+  mut beats:U4     = 0
+  tick 200 {
+    d.phase = clock
+    d.reset = clock == 0
+    step
+    if d.acked != 0 {
+      assert(d.acked == 3 and clock > 22 and clock < 50)
+      wrap responses += 1
+    }
+    if d.seen != 0 {
+      assert(d.seen == 3 and d.bad == 1 and clock >= 120)
+      if beats == 0 {
+        assert(d.done == 0 and d.values == ((60 << 64) | 61))
+      } else {
+        assert(d.done == 3 and d.values == ((120 << 64) | 121))
+      }
+      wrap beats += 1
+    }
+  }
+  assert(responses == 1 and beats == 2)
+}
+
+// Four conflicts in one private two-way L2 set. The RN must
+// voluntarily return two victims before any peer reads them.
+test peers.release {
+  mut d           = peers
+  mut phase:U4    = 0
+  mut releases:U4 = 0
+  tick 1500 {
+    d.reset = clock == 0
+    d.load  = U1(clock >= 1 and clock <= 4)
+    d.run   = U1(clock >= 8)
+    d.block = 0
+    d.pause = if clock%13 < 6 { 2 } else { 0 }
+    const row = if clock <= 4 { if clock == 0 { 0 } else { clock - 1 } } else { phase%4 }
+    d.slot    = (row*128)#[0..+9]
+    d.store   = U1(phase < 4)
+    d.request = if clock < 20 or phase >= 8 { 0 } elif phase < 4 { 1 } elif clock >= 750 { 2 } else { 0 }
+    d.word    = if clock <= 4 { 0 } else { 191 + row }
+    step
+    if d.writebacks#[0] != 0 and clock < 750 {
+      wrap releases += 1
+    }
+    if d.done != 0 {
+      if phase < 4 {
+        assert(d.done == 1)
+      } else {
+        assert(d.done == 2 and d.data[1] == 191 + row)
+      }
+      wrap phase += 1
+    }
+  }
+  assert(phase == 8 and releases == 2)
+}
+
+// Fill the request buffer, reject transaction two and present a
+// younger transaction for that same line while PCrdGrant is stalled.
+test requestPressure.sameLine {
+  mut d        = requestPressure
+  mut sent:U3  = 0
+  mut seen:U4  = 0
+  mut rejected = false
+  mut replayed = false
+  tick 160 {
+    d.reset      = clock == 0
+    d.index      = sent
+    d.repeatLine = U1(sent == 3)
+    d.offer      = U1(clock > 0 and sent < 4)
+    d.take       = U1(clock > 40)
+    d.respond    = U1(clock > 55)
+    step
+    if d.accepted != 0 {
+      if sent == 3 {
+        assert(seen#[2] == 1)
+      }
+      wrap sent += 1
+    }
+    rejected = rejected or d.retry != 0
+    replayed = replayed or d.replay != 0
+    if d.removed != 0 {
+      const id = d.result.txn
+      assert(id < 4 and seen#[id] == 0)
+      if id >= 2 {
+        assert(d.result.key == 66)
+      }
+      seen#[id] = 1
+    }
+  }
+  assert(seen == 15 and rejected and replayed)
+}
+
+// Three lines map to the same two-way LLC set. Touching line zero
+// selects line two for dirty replacement. Cleaning writes back once,
+// while an exclusive transfer hands dirty responsibility to the RN.
+pub mod selfData(clock:Clock, reset:Reset, phase:U4) -> (dirty:U1@[], hit:line.Block@[], write:line.Block@[]) {
+  const C     = cfg.params(llcWays=2, llcSets=2)
+  const key   = if phase == 2 or phase == 5 { 2 } elif phase == 4 or phase == 9 or phase == 10 { 4 } else { 0 }
+  const fill  = phase == 1 or phase == 2 or phase == 4
+  const read  = phase == 3 or phase == 9
+  const clean = phase == 6 or phase == 7
+  const d     = chi.Resident<C=C, banks=1, rows=8>(
+    clock,
+    reset,
+    lookup=key,
+    boot=line.idle,
+    op=if fill { chi.writeBack } elif clean { chi.cleanShared } elif phase == 9 { chi.readUnique } else { chi.readShared },
+    exclusive=U1(phase == 9),
+    changed=U1(fill),
+    install=U1(fill),
+    update=(key=key, valid=U1(fill or read or clean), bits=key + 40, corrupt=U1(key == 2)),
+  )
+  reg result:line.Block = nil
+  reg old:line.Block    = nil
+  reg modified:U1       = nil
+  hit      = result
+  dirty    = modified
+  write    = old
+  result   = d.cached
+  modified = d.selfDirty
+  old      = d.drain
+}
+
+test selfData.replace {
+  mut d = selfData
+  tick 11 {
+    d.reset = clock == 0
+    d.phase = clock
+    step
+    if clock > 0 {
+      assert(d.write.valid == U1(clock == 4 or clock == 6))
+      if clock == 4 {
+        assert(d.write.key == 2 and d.write.bits == 42 and d.write.corrupt == 1)
+      } elif clock == 6 {
+        assert(d.write.key == 0 and d.write.bits == 40 and d.write.corrupt == 0)
+      }
+      assert(d.hit.valid == U1(clock == 3 or (clock >= 6 and clock <= 9)))
+      if d.hit.valid != 0 {
+        assert(d.hit.bits == d.hit.key + 40)
+        assert(d.dirty == U1(clock == 3 or clock == 6 or clock == 9))
+      }
+    }
+  }
+}
+
+// The first reader has silently dropped its clean copy. A dataless
+// snoop must fall back to RAM. The third reader then hits self storage.
+pub mod homeMiss(clock:Clock, reset:Reset, phase:U7) -> (reply:[3]chi.FromHome@[]) {
+  mut nodes:[3]chi.ToHome = nil
+  wire ports:[3]chi.FromHome = nil
+  for i in 0..<3 {
+    reg prev:chi.FromHome:[reset_pin=reset] = 0
+    const previous = prev
+    nodes[i]        = chi.quiet
+    nodes[i].accept = 1
+    nodes[i].done   = previous.snp
+    nodes[i].ack    = previous.last & previous.valid
+    nodes[i].dbid   = previous.dbid
+    nodes[i].req    = (key=0, op=if phase == 62 { chi.makeUnique } else { chi.readShared }, txn=i, valid=U1(
+        phase == 2 + 20*i or (phase == 62 and i == 2)
+      ))
+    reply[i]        = previous
+    prev            = ports[i]
+  }
+  const h = chi.Home<C=cfg.small, N=3, delay=6, latency=3, words=64>(clock, reset, load=U1(phase == 1), slot=0, word=91, upstream=nodes)
+  ports = h.ports
+}
+
+test homeMiss.urgent {
+  mut d          = homeMiss
+  mut first:U3   = 0
+  mut last:U3    = 0
+  mut invalid:U3 = 0
+  mut missing    = false
+  mut upgrade    = false
+  tick 80 {
+    d.phase = clock
+    d.reset = clock == 0
+    step
+    for i in 0..<3 {
+      const r = d.reply[i]
+      if clock > 0 and r.snp.valid != 0 {
+        if clock < 62 {
+          assert(i == 0 and clock == 23 and r.opcode == 4 and r.route#[37] == 1)
+          missing = true
+        } else {
+          assert(i != 2 and r.opcode == 10 and r.route#[37] == 0)
+          invalid#[i] = 1
+        }
+      }
+      if clock > 0 and r.valid != 0 {
+        if clock >= 62 {
+          assert(i == 2 and r.hasData == 0 and r.sole == 1 and invalid == 3)
+          upgrade = true
+        } elif r.last == 0 {
+          assert(r.bits == 91 and r.hasData == 1 and r.passDirty == 0)
+          assert(clock == if i == 0 { 9 } elif i == 1 { 32 } else { 46 })
+          first#[i] = 1
+        } else {
+          assert(first#[i] == 1 and r.beat == 1)
+          last#[i] = 1
+        }
+      }
+    }
+  }
+  assert(last == 7 and missing and upgrade)
+}

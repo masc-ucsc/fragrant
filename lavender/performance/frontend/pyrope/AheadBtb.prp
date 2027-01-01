@@ -1,0 +1,239 @@
+const plru  = import("../../common/pyrope/TreePLRU")
+const cfg   = import("../../common/pyrope/XSConfig")
+const b     = import("Bpu")
+const micro = import("MicroBtb")
+const pd    = import("PreDecode")
+
+type Entry<C> = (tag:Unsigned(bits=C.abtbTag), position:b.Position<C>, attr:U4, low:Unsigned(bits=C.abtbTarget), carry:U2)
+
+// Capture the S1 hit decision before writes can change the row. Train
+// the same lookup even when the prefetch queue runs ahead of the IFU.
+// Store this metadata as one word in each prediction queue entry.
+pub type Snapshot<C> = Unsigned(bits=1 + std.clog2(C.abtbEntries/C.abtbWays) + C.abtbWays*(5 + std.clog2(C.halfwords) + C.abtbTarget))
+type Match<C>        = (hit:U1, position:b.Position<C>, attr:U4, low:Unsigned(bits=C.abtbTarget))
+
+type Way<C>   = Unsigned(bits=std.clog2(C.abtbWays))
+type Write<C> = (entry:Entry<C>, row:b.AheadIndex<C>, way:Way<C>, init:U1)
+
+// WriteBuffer.scala. Coalesce pending writes by set and tag, prefer
+// clean slots, then PLRU. A read owns the single port for this cycle.
+mod Buffer<C>(busy:U1, clock:Clock, request:Write<C>, reset:Reset, send:U1) -> (out:Write<C>@[], valid:U1@[]) {
+  comptime const n = C.abtbBuffer
+  wire selected:Unsigned(bits=std.clog2(n)) = nil
+  reg dirty:Unsigned(bits=n):[reset_pin=reset]    = 0
+  reg tree:Unsigned(bits=n - 1):[reset_pin=reset] = 0
+  mut dest                              = plru.victim<n>(tree)
+  mut first:Unsigned(bits=std.clog2(n)) = 0
+  mut found                             = false
+  for j in 0..<n {
+    comptime const i = n - 1 - j
+    // Every slot compares its tag in parallel and can bypass to the drain.
+    reg saved:Write<C> = nil
+    if j == 0 or dirty#[i] != 0 {
+      out = saved
+    }
+    if dirty#[i] == 0 {
+      if !found {
+        dest = i
+      }
+    } else {
+      first = i
+      if saved.row == request.row and saved.entry.tag == request.entry.tag {
+        dest  = i
+        found = true
+      }
+    }
+    if send != 0 and selected == i {
+      saved = request
+    }
+  }
+  selected = dest
+  const drain = busy == 0 and dirty != 0
+  valid = U1(drain)
+  if drain {
+    dirty#[first] = 0
+  }
+  if send != 0 {
+    dirty#[dest] = 1
+    tree         = plru.touch<n>(tree, way=dest)
+  }
+}
+
+// Each half of an ahead BTB bank has one masked lane per way. Omit
+// the target carry bits when the configurable target fix is disabled.
+comb unpack<C, width>(bits:Unsigned(bits=width)) -> (entry:Entry<C>) {
+  comptime const lo  = C.abtbTarget
+  comptime const pos = std.clog2(C.halfwords)
+  comptime const top = lo + pos + 4 + C.abtbTag
+  entry = (
+    attr=bits#[(lo + pos)..+4],
+    carry=if C.abtbFix { bits#[(top + 1)..+2] } else { 0 },
+    low=bits#[0..<lo],
+    position=bits#[lo..+pos],
+    tag=bits#[(lo + pos + 4)..+C.abtbTag],
+  )
+}
+
+mod Bank<C>(
+  address:b.AheadIndex<C>,
+  clock:Clock,
+  enable:U1,
+  request:U1,
+  wr:Write<C>,
+) -> (present:Unsigned(bits=C.abtbWays)@[], read:[C.abtbWays]Entry<C>@[]) {
+  comptime const n     = C.abtbEntries/(C.abtbWays*C.abtbBanks)
+  comptime const ways  = C.abtbWays/2
+  comptime const pos   = std.clog2(C.halfwords)
+  comptime const lo    = C.abtbTarget
+  comptime const top   = lo + pos + 4 + C.abtbTag
+  comptime const width = top + 1 + (if C.abtbFix { 2 } else { 0 })
+  const e    = wr.entry
+  const data = (e.low | (e.position << lo) | (e.attr << (lo + pos)) | (e.tag << (lo + pos + 4)) | (1 << top) | (
+      e.carry << (top + 1)
+    ))#[0..<width]
+  reg row:Unsigned(bits=if n > 1 { std.clog2(n) } else { 1 }) = nil
+  for half in 0..<2 {
+    reg entries:[n]Unsigned(bits=width*ways):[wensize=ways] = nil
+    const fetch = entries[row]
+    for i in 0..<ways {
+      comptime const way = half*ways + i
+      read[way]     = unpack<C=C, width=width>(bits=fetch#[i*width..+width])
+      present#[way] = fetch#[i*width + top]
+    }
+    if enable != 0 and wr.way/ways == half {
+      entries[wr.row/C.abtbBanks]#[(wr.way%ways)*width..+width] = data
+    }
+  }
+  if request != 0 {
+    row = address/C.abtbBanks
+  }
+}
+
+// The predecessor chooses the bank and set. Only the successor supplies
+// the tag. An override reuses the predecessor index with the corrected PC.
+pub mod AheadBtb<C=cfg.standard>(
+  clock:Clock,
+  enable:U1,
+  fast:micro.Update<C>,
+  index:b.AheadIndex<C>,
+  overrides:Unsigned(bits=C.halfwords)=0,
+  predicted:Unsigned(bits=C.halfwords)=0,
+  read:U1,
+  readIndex:b.AheadIndex<C>,
+  reset:Reset,
+  start:U64,
+  update:Snapshot<C>,
+) -> (base:Unsigned(bits=C.halfwords)@[], conditional:Unsigned(bits=C.halfwords)@[], prediction:b.Candidate<C>@[], snapshot:Snapshot<C>@[]) {
+  comptime const w = C.abtbWays
+  comptime const n = C.abtbEntries/w
+  comptime const k = C.abtbCounter
+  reg counters:Unsigned(bits=C.abtbEntries*k):[reset_pin=reset] = 0
+  reg t2:Write<C>                                               = nil
+  reg send:U1:[reset_pin=reset]                                 = 0
+  reg trees:Unsigned(bits=n*(w - 1))                            = nil
+  reg live:Unsigned(bits=C.abtbEntries):[reset_pin=reset]       = 0
+  reg train:micro.Update<C>                                     = nil
+  reg active:U1:[reset_pin=reset]                               = 0
+  reg meta:Snapshot<C>                                          = nil
+  comptime const bits  = std.clog2(n)
+  comptime const pos   = std.clog2(C.halfwords)
+  comptime const lo    = C.abtbTarget
+  comptime const width = 5 + pos + lo
+  const set = meta#[1..+bits]
+  mut prev:[w]Match<C> = nil
+  snapshot = (index << 1) | enable
+  mut fetch:[w]Entry<C>               = nil
+  mut valid:Unsigned(bits=w)          = 0
+  mut writes:[C.abtbBanks]Write<C>    = nil
+  mut mask:Unsigned(bits=C.abtbBanks) = 0
+  for i in 0..<C.abtbBanks {
+    const busy  = read != 0 and readIndex%C.abtbBanks == i
+    const drain = Buffer<C>(busy=U1(busy), clock, request=t2, reset, send=U1(send != 0 and t2.row%C.abtbBanks == i))
+    const ram   = Bank<C>(address=readIndex, clock, enable=drain.valid, request=U1(busy), wr=drain.out)
+    if i == 0 or index%C.abtbBanks == i {
+      fetch = ram.read
+      valid = ram.present
+    }
+    writes[i] = drain.out
+    mask#[i]  = drain.valid
+  }
+  const present = live#[set*w..+w]
+  mut tree:Unsigned(bits=w - 1) = if present == 0 { 0 } else { trees#[set*(w - 1)..+(w - 1)] }
+  mut dest                      = plru.victim<w>(tree)
+  mut found                     = false
+  conditional = 0
+  base        = 0
+  mut result:b.Candidate<C> = (attr=0, hit=0, position=0, strong=0, taken=0, target=0)
+  for j in 0..<w {
+    comptime const i = w - 1 - j
+    const e         = fetch[i]
+    const matched   = C.abtb and enable != 0 and live#[index*w + i] != 0 and valid#[i] != 0 and e.tag == start#[1..+C.abtbTag]
+    const direction = counters#[(index*w + i)*k + k - 1]
+    const taken     = e.attr#[0..+2] != pd.conditional or (if overrides#[e.position] != 0 { predicted#[e.position] } else { direction }) != 0
+    if matched and e.attr#[0..+2] == pd.conditional {
+      conditional#[e.position] = 1
+      base#[e.position]        = direction
+    }
+    comptime const off = 1 + bits + i*width
+    snapshot#[off..+width] = (e.low, e.position, e.attr, U1(matched))#[..]
+    prev[i]                = (attr=meta#[(off + lo + pos)..+4], hit=meta#[off + width - 1], low=meta#[off..+lo], position=meta#[(off + lo)..+pos])
+    if matched {
+      result.hit = 1
+      if taken and (result.taken == 0 or e.position <= result.position) {
+        result = (hit=1, taken=1, position=e.position, attr=e.attr, strong=0, target=b.expand<C.abtbTarget>(pc=start, low=e.low, carry=e.carry))
+      }
+    }
+    const old = prev[i]
+    if present#[i] == 0 and !found {
+      dest = i
+    }
+    if old.hit != 0 and old.position == train.position and old.attr == train.attr {
+      dest  = i
+      found = true
+    }
+  }
+  prediction = result
+  mut counts = counters
+  for i in 0..<w {
+    const e    = prev[i]
+    const cond = e.hit != 0 and e.attr#[0..+2] == pd.conditional
+    const slot = (set*w + i)*k
+    if active != 0 and cond and (train.taken == 0 or e.position <= train.position) {
+      counts#[slot..+k] = b.adjust<k>(value=counters#[slot..+k], up=U1(train.taken != 0 and train.position == e.position))
+    }
+  }
+  if active != 0 and found and train.taken != 0 {
+    trees#[set*(w - 1)..+(w - 1)] = plru.touch<w>(tree, way=dest)
+  }
+  for i in 0..<C.abtbBanks {
+    const wr    = writes[i]
+    const slot  = wr.row*w + wr.way
+    const prior = if live#[wr.row*w..+w] == 0 { 0 } else { trees#[wr.row*(w - 1)..+(w - 1)] }
+    if mask#[i] != 0 {
+      live#[slot]                      = 1
+      trees#[wr.row*(w - 1)..+(w - 1)] = plru.touch<w>(tree=prior, way=wr.way)
+      if wr.init != 0 {
+        counts#[slot*k..+k] = 1 << (k - 1)
+      }
+    }
+  }
+  counters = counts
+  const low     = train.target#[1..+C.abtbTarget]
+  const correct = train.attr#[0..+2] == pd.indirect and prev[dest].low != low
+  send   = U1(active != 0 and train.taken != 0 and (!found or correct))
+  t2     = (
+    row=set,
+    way=dest,
+    init=U1(!found),
+    entry=(
+      tag=train.start#[1..+C.abtbTag],
+      position=train.position,
+      attr=train.attr,
+      low=low,
+      carry=if C.abtbFix { b.carry<C.abtbTarget>(pc=train.start, target=train.target) } else { 0 },
+    ),
+  )
+  active = U1(C.abtb and fast.valid != 0 and update#[0] != 0)
+  train  = fast
+  meta   = update
+}

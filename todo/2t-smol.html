@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2t-smol · Managed boot for eleven cores</title>
+<link rel="stylesheet" href="../docs/guide.css">
+</head>
+<body>
+<nav aria-label="Project"><a class="brand" href="index.html">← Fragrant TODO</a>
+<a href="../docs/lavender-efficient.html">SmolRV64</a><a href="../docs/sage.html#release">Sage controls</a></nav>
+<main>
+<h1><strong class="tag test">2t-smol</strong> Managed boot for eleven cores</h1>
+<p class="lead">Sage currently boots Lavender and eight Minions in one test and a pair of Smol CPUs in another. Run all eleven on the same Garden L2, with Sage and the optional MCU outside the count.</p>
+
+<h2>Depends on</h2>
+<p>The <a href="../docs/lavender-efficient.html#boundary">external Smol checkout</a> needs the 64-bit hart ID input. Use disjoint data for first boot. Shared writable lines need <a href="2t-coherence.html">local coherence</a>.</p>
+
+<h2>Subtasks — pending</h2>
+<ul class="subtasks">
+<li id="C"><strong>C — Reproduce the external build.</strong>
+  <ul><li>Record a checkout that includes the hart ID changes or supply a reproducible patch for the pinned revision. Exercise it from clean sources through <a href="../tools/smol.py">LiveHD</a>.</li>
+  <li>Keep the CPU and private caches in Verilog. Confine temporary translations to the build directory. Leave Smol’s FPGA arbiter and standalone L2 outside Fragrant.</li></ul></li>
+<li id="D"><strong>D — Join the two systems.</strong>
+  <ul><li>Connect <a href="../soc/SmolGroup.prp.in">SmolGroup</a> to <a href="../soc/Managed.prp">Managed</a>. Route release bits 9 and 10, first retirement, faults and reset causes to their actual slots.</li>
+  <li>Advance both Smol pipelines and L1s on alternate Garden cycles. Separate Lavender release from L2 availability so Sage can boot Smol alone.</li></ul></li>
+<li id="E"><strong>E — Finish the CPU interfaces.</strong>
+  <ul><li>Handle interrupts, uncached accesses, cache maintenance and <code>fence.i</code> at the <a href="../soc/SmolLSU.prp">LSU</a>. Coordinate page walks with the <a href="2t-memory.html">memory task</a>.</li></ul></li>
+</ul>
+
+<h2>Subtasks — landed</h2>
+<ul class="subtasks">
+<li id="A"><strong>A — Managed nine-core Garden.</strong> <a href="../tests/Managed.prp">Managed</a> exercises firmware release and observes worker execution.</li>
+<li id="B"><strong>B — External CPU pair.</strong> <a href="../tests/SmolBoot.prp.in">SmolBoot</a> checks distinct IDs, release order and a failed first fetch.</li>
+</ul>
+<h2>Completion check</h2>
+<p>Keep <code>make managed-boot smol-boot garden-boot garden-boot-small</code> passing. Add a combined LiveHD run with one first-retirement flag and one firmware-ready message per worker. Start slot 1 first, inject a slot 0 fault, then repeat a clean boot with all eleven completing the workload.</p>
+</main>
+</body>
+</html>

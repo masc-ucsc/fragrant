@@ -1,0 +1,18 @@
+const work = import("../soc/Work.Work")
+
+formal work.ownership {
+  mut dut = work
+  assert((dut.sageIRQ & dut.appIRQ) == 0, "only one side owns the message")
+  assert(dut.run == 0 implies (dut.sageIRQ | dut.appIRQ) == 0, "no interrupt for a stopped MCU")
+  assert(dut.app.address >> 12 == 0x61001 implies dut.forward.valid == 0,
+         "no mailbox access reaches an external device")
+  assert((dut.sage.valid != 0 and dut.sage.write != 0 and dut.sageReply.denied == 0) implies
+         (dut.sageIRQ != 0 and dut.sage.address == 0x60000028 and dut.sage.mask == 255 and
+          dut.sage.data >> 32 == dut.token), "Sage can answer only a matching request")
+  assert((dut.app.valid != 0 and dut.app.write != 0 and dut.app.address >> 12 == 0x61001 and
+          dut.appReply.denied == 0) implies
+         (dut.app.mask == 255 and dut.run != 0 and
+          ((dut.app.address == 0x61001008 and dut.phase == 0 and dut.app.data >> 32 == 0) or
+           (dut.app.address == 0x61001000 and dut.appIRQ != 0 and dut.app.data >> 32 == dut.token and
+            (dut.app.data & 0xffffffff) == dut.payload))), "submit into an empty slot or consume the exact reply")
+}

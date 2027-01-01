@@ -1,0 +1,53 @@
+const cause = import("ResetCause")
+const performance = import("Performance.Performance")
+const mimosa = import("../mimosa/Mimosa.Mimosa")
+const sharing = import("Tap.Tap")
+const tl = import("../jasmine/Link")
+const port = import("../lavender/performance/cache/pyrope/L2Tap")
+const cfg = import("../lavender/performance/common/pyrope/XSConfig")
+
+// The compute side of one Garden. Port 0 backs the chip L2 in Garden
+// zero. Ports 1..8 serve Minion accesses outside the shared window.
+pub mod Cluster<C=cfg.standard, words=16384, externalL2=false>(
+  clock:Clock, reset:Reset, id:U4, enable:U8, vector:U32,
+  txr:U9, rxv:U9, rx:tl.Packet, tap:port.Request, cpuReply:port.Reply, gpuReply:port.Reply, halt:U8=0, resume:U8=0, resetHalt:U8=0,
+  resetCause:U5=cause.powerOn,
+) -> (
+  valid:U9@[], tx:[9]tl.Packet@[], ready:U9@[],
+  cpu:port.Request@[], gpu:port.Request@[], result:port.Reply@[],
+  pc:U64@[], commit:U1@[], trap:U1@[], retired:U8@[], exception:U8@[], fault:U1@[], tapped:U8@[], halted:U8@[], dpc:[8]U64@[],
+) {
+  const p = performance<C=C, words=words, externalL2=externalL2>(
+    clock, reset, resetCause, hartId=id, txr=txr#[0], rxv=rxv#[0], rx, tap, completion=cpuReply)
+  wire accepted:U8 = nil
+  wire answered:U8 = nil
+  wire response:tl.Packet = nil
+  mut returns:[8]tl.Packet = nil
+  for i in 0..<8 { returns[i] = if answered#[i] != 0 { response } else { rx } }
+  const m = mimosa(clock, reset, resetCause, enable, vector, shire=id + 1,
+    txr=txr#[1..+8] | accepted, rxv=rxv#[1..+8] | answered, rx=returns, halt, resume, resetHalt)
+  halted = m.halted
+  dpc = m.dpc
+  mut local:U8 = 0
+  for i in 0..<8 {
+    local#[i] = U1(m.tx[i].addr >= C.resetVector and m.tx[i].addr < C.resetVector + 8*words)
+    tx[1+i] = m.tx[i]
+  }
+  const taps = sharing<N=8>(clock, reset, valid=m.txv & local, tx=m.tx, ready=m.rxr, reply=gpuReply)
+  accepted = taps.grant
+  answered = taps.rxv
+  response = taps.rx
+  tapped = taps.grant
+  cpu = p.uplink
+  gpu = taps.request
+  result = p.tapReply
+  tx[0] = p.tx
+  valid = p.txv | ((m.txv & ~local) << 1)
+  ready = p.rxr | (m.rxr << 1)
+  fault = p.fault | U1(m.fault != 0)
+  pc = p.pc
+  commit = p.commit
+  trap = p.trap
+  retired = m.retired
+  exception = m.exception
+}

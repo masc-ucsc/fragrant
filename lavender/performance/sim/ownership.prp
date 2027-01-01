@@ -1,0 +1,325 @@
+const net    = import("../cache/pyrope/ChiNetwork")
+const chi    = import("../cache/pyrope/ChiHome")
+const cfg    = import("../common/pyrope/XSConfig")
+const line   = import("../cache/pyrope/Line")
+const hier   = import("../cache/pyrope/Hierarchy")
+const scalar = import("../mem/pyrope/ScalarAccess")
+
+// Two cores with private hierarchies, or one core without coherence. Each
+// core has a serial port and a load port. The load port only adds misses.
+mod rig<coherent>(
+  clock:Clock,
+  load:U1,
+  loads:U18,
+  look:U2,
+  pause:U6,
+  request:U2,
+  reset:Reset,
+  run:U1,
+  slot:U9,
+  slots:U18,
+  store:U2,
+  word:U64,
+  words:U128,
+) -> (data:U128@[], done:U2@[], snoops:U1@[]) {
+  const C = cfg.params(
+    sets=8,
+    ways=2,
+    iSets=8,
+    iWays=2,
+    l2Banks=2,
+    l2Sets=8,
+    llcSets=2,
+    llcClientSets=2,
+    llcClientWays=4,
+    llcWays=2,
+    l2Ways=2,
+    l2Misses=4,
+    nMissEntries=4,
+    dPrefetch=1,
+    iPrefetch=1,
+    ramCycles=4,
+    prefetch=false,
+    loadPipelineWidth=2,
+  )
+  comptime const cores = if coherent { 2 } else { 1 }
+  wire responses:[2]chi.FromHome = nil
+  mut ports:[2]chi.ToHome     = nil
+  mut predicted:[2]line.Query = nil
+  for j in 0..<2 {
+    predicted[j] = line.idle
+    ports[j]     = chi.quiet
+  }
+  // Completion is sampled. Mask the finished request on the edge that
+  // reports it, so it cannot commit twice.
+  wire finished:U2 = nil
+  mut finishing:U2 = 0
+  const live = request & ~finished
+  snoops = 0
+  for i in 0..<cores {
+    const write              = store#[i]
+    const mem:scalar.Request = (
+      address=0x80000000 + slots#[9*i..+9]*8,
+      command=write,
+      compare=0,
+      data=words#[64*i..+64],
+      size=3,
+      store=write,
+    )
+    mut reads:[2]line.Read = nil
+    reads[0] = (address=0x80000000 + loads#[9*i..+9]*8, age=0, covered=0, size=3, valid=look#[i])
+    reads[1] = (address=0, age=0, covered=0, size=3, valid=0)
+    const cache = hier.Hierarchy<C=C, coherent=coherent>(
+      clock,
+      reset,
+      run,
+      load,
+      slot,
+      word,
+      mem,
+      predicted,
+      update=line.noUpdate,
+      reads,
+      sample=reads,
+      pc=0x80000000,
+      fetchValid=0,
+      serial=live#[i],
+      enable=1,
+      injectFault=0,
+      probe=line.idle,
+      remote=responses[i],
+    )
+    ports[i] = cache.home
+    reg sampled:line.Reply:[reset_pin=reset] = 0
+    finishing#[i]    = sampled.ready
+    done#[i]         = sampled.ready
+    data#[64*i..+64] = sampled.data
+    sampled          = cache.commit
+    if i == 0 {
+      reg seen:U1:[reset_pin=reset] = 0
+      snoops = seen
+      seen   = cache.probeDone
+    }
+  }
+  mut back:[2]chi.FromHome = nil
+  for j in 0..<2 {
+    back[j] = chi.idle
+  }
+  if coherent {
+    const home = net.Network<C=C, N=2>(clock, reset, load, slot, word, upstream=ports, enable=pause ^ 63)
+    back = home.ports
+  }
+  responses = back
+  finished  = finishing
+}
+
+pub mod pair(
+  clock:Clock,
+  load:U1,
+  loads:U18,
+  look:U2,
+  pause:U6,
+  request:U2,
+  reset:Reset,
+  run:U1,
+  slot:U9,
+  slots:U18,
+  store:U2,
+  word:U64,
+  words:U128,
+) -> (data:U128@[], done:U2@[], snoops:U1@[]) {
+  const r = rig<coherent=true>(clock, load, loads, look, pause, request, reset, run, slot, slots, store, word, words)
+  data   = r.data
+  done   = r.done
+  snoops = r.snoops
+}
+
+pub mod single(
+  clock:Clock,
+  load:U1,
+  loads:U18,
+  look:U2,
+  pause:U6,
+  request:U2,
+  reset:Reset,
+  run:U1,
+  slot:U9,
+  slots:U18,
+  store:U2,
+  word:U64,
+  words:U128,
+) -> (data:U128@[], done:U2@[], snoops:U1@[]) {
+  const r = rig<coherent=false>(clock, load, loads, look, pause, request, reset, run, slot, slots, store, word, words)
+  data   = r.data
+  done   = r.done
+  snoops = r.snoops
+}
+
+// Each core increments its own word in five lines. Four of the lines share one
+// two-way L2 set. Both cores read every word. A read returns at least the last
+// value completed before it started, and never one not yet issued. The state is
+// packed because a test array element other than the first does not keep its
+// value across ticks.
+test pair.ownership {
+  mut d                           = pair
+  mut issued:Unsigned(bits=10*32) = 0
+  mut floor:Unsigned(bits=10*32)  = 0
+  mut least:U64                   = 0
+  mut value:U64                   = 0
+  mut ids:U8                      = 0
+  mut slots:U18                   = 0
+  mut busy:U2                     = 0
+  mut wrote:U2                    = 0
+  mut idle:U32                    = 0
+  mut counts:U128                 = 0
+  mut snoops:U32                  = 0
+  mut loads:U18                   = 0
+  mut look:U2                     = 0
+  mut rnd:U32                     = 5
+  tick 40000 {
+    d.reset = clock == 0
+    d.load  = U1(clock >= 1 and clock <= 40)
+    d.slot  = if clock >= 1 and clock <= 40 { if clock <= 32 { ((clock - 1)/8)*128 + (clock - 1)%8 } else { clock - 25 } } else { 0 }
+    d.word  = 0
+    d.run   = U1(clock >= 44)
+    d.pause = if clock%64 < 24 { rnd#[20..+6] } else { 0 }
+    for a in 0..<2 {
+      wrap rnd = rnd*1664525 + 1013904223
+      if clock >= 60 and clock%16 == 0 {
+        look#[a]        = rnd#[25]
+        loads#[9*a..+9] = (rnd#[26..+2]*128)#[0..+9]
+      }
+      if clock >= 60 and busy#[a] == 0 and rnd#[28..+2] != 0 {
+        mut l:U3 = rnd#[8..+3]
+        if l >= 5 {
+          wrap l -= 5
+        }
+        const write = rnd#[17] != 0
+        const who   = if write { a } else { rnd#[12] }
+        const id    = (l*2 + who)#[0..+4]
+        ids#[4*a..+4]     = id
+        slots#[9*a..+9]   = ((if l < 4 { l*128 } else { 8 }) + who)#[0..+9]
+        busy#[a]          = 1
+        wrote#[a]         = U1(write)
+        least#[32*a..+32] = (floor >> (id*32))#[0..+32]
+        if write {
+          const count = ((issued >> (id*32)) + 1)#[0..+32]
+          issued#[id*32..+32] = count
+          value#[32*a..+32]   = count
+        }
+      }
+    }
+    d.look    = look
+    d.loads   = loads
+    d.request = busy
+    d.store   = wrote
+    d.slots   = slots
+    d.words   = (value#[32..+32] << 64) | value#[0..+32]
+    step
+    wrap snoops += d.snoops
+    for a in 0..<2 {
+      if d.done#[a] != 0 and busy#[a] != 0 {
+        const id  = ids#[4*a..+4]
+        const got = d.data#[64*a..+64]
+        if wrote#[a] != 0 {
+          floor#[id*32..+32] = value#[32*a..+32]
+          counts#[32*a..+32] = (counts#[32*a..+32] + 1)#[0..+32]
+        } else {
+          assert(got >= least#[32*a..+32], "stale read")
+          assert(got <= (issued >> (id*32))#[0..+32], "value from the future")
+          counts#[32*(2 + a)..+32] = (counts#[32*(2 + a)..+32] + 1)#[0..+32]
+        }
+        busy#[a]         = 0
+        idle#[16*a..+16] = 0
+      } elif busy#[a] != 0 {
+        idle#[16*a..+16] = (idle#[16*a..+16] + 1)#[0..+16]
+        assert(idle#[16*a..+16] < 3000, "request made no progress")
+      }
+    }
+  }
+  puts("pair writes {counts#[0..+32]} {counts#[32..+32]} reads {counts#[64..+32]} {counts#[96..+32]} snoops {snoops}")
+  assert(counts#[0..+32] > 100 and counts#[32..+32] > 100 and counts#[64..+32] > 100 and counts#[96..+32] > 100 and snoops > 100)
+}
+
+// The same check for one core. Without a home the LLC holds the only copy of an
+// evicted line. A refill that the L2 cancels must not lose it.
+test single.ownership {
+  mut d                           = single
+  mut issued:Unsigned(bits=10*32) = 0
+  mut floor:Unsigned(bits=10*32)  = 0
+  mut least:U64                   = 0
+  mut value:U64                   = 0
+  mut ids:U8                      = 0
+  mut slots:U18                   = 0
+  mut busy:U2                     = 0
+  mut wrote:U2                    = 0
+  mut idle:U32                    = 0
+  mut counts:U128                 = 0
+  mut snoops:U32                  = 0
+  mut loads:U18                   = 0
+  mut look:U2                     = 0
+  mut rnd:U32                     = 5
+  tick 40000 {
+    d.reset = clock == 0
+    d.load  = U1(clock >= 1 and clock <= 40)
+    d.slot  = if clock >= 1 and clock <= 40 { if clock <= 32 { ((clock - 1)/8)*128 + (clock - 1)%8 } else { clock - 25 } } else { 0 }
+    d.word  = 0
+    d.run   = U1(clock >= 44)
+    d.pause = if clock%64 < 24 { rnd#[20..+6] } else { 0 }
+    for a in 0..<2 {
+      wrap rnd = rnd*1664525 + 1013904223
+      if clock >= 60 and clock%16 == 0 {
+        look#[a]        = rnd#[25]
+        loads#[9*a..+9] = (rnd#[26..+2]*128)#[0..+9]
+      }
+      if clock >= 60 and a == 0 and busy#[a] == 0 and rnd#[28..+2] != 0 {
+        mut l:U3 = rnd#[8..+3]
+        if l >= 5 {
+          wrap l -= 5
+        }
+        const write = rnd#[17] != 0
+        const who   = if write { a } else { rnd#[12] }
+        const id    = (l*2 + who)#[0..+4]
+        ids#[4*a..+4]     = id
+        slots#[9*a..+9]   = ((if l < 4 { l*128 } else { 8 }) + who)#[0..+9]
+        busy#[a]          = 1
+        wrote#[a]         = U1(write)
+        least#[32*a..+32] = (floor >> (id*32))#[0..+32]
+        if write {
+          const count = ((issued >> (id*32)) + 1)#[0..+32]
+          issued#[id*32..+32] = count
+          value#[32*a..+32]   = count
+        }
+      }
+    }
+    d.look    = look
+    d.loads   = loads
+    d.request = busy
+    d.store   = wrote
+    d.slots   = slots
+    d.words   = (value#[32..+32] << 64) | value#[0..+32]
+    step
+    wrap snoops += d.snoops
+    for a in 0..<2 {
+      if d.done#[a] != 0 and busy#[a] != 0 {
+        const id  = ids#[4*a..+4]
+        const got = d.data#[64*a..+64]
+        if wrote#[a] != 0 {
+          floor#[id*32..+32] = value#[32*a..+32]
+          counts#[32*a..+32] = (counts#[32*a..+32] + 1)#[0..+32]
+        } else {
+          assert(got >= least#[32*a..+32], "stale read")
+          assert(got <= (issued >> (id*32))#[0..+32], "value from the future")
+          counts#[32*(2 + a)..+32] = (counts#[32*(2 + a)..+32] + 1)#[0..+32]
+        }
+        busy#[a]         = 0
+        idle#[16*a..+16] = 0
+      } elif busy#[a] != 0 {
+        idle#[16*a..+16] = (idle#[16*a..+16] + 1)#[0..+16]
+        assert(idle#[16*a..+16] < 3000, "request made no progress")
+      }
+    }
+  }
+  puts("single writes {counts#[0..+32]} {counts#[32..+32]} reads {counts#[64..+32]} {counts#[96..+32]} snoops {snoops}")
+  assert(counts#[0..+32] > 100 and counts#[64..+32] > 100)
+}

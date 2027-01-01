@@ -1,0 +1,386 @@
+const monitor   = import("Reservation.Reservation")
+const banks     = import("DataBanks")
+const stream    = import("Stream.Stream")
+const mt        = import("MissTrack")
+const wbq       = import("WritebackQueue")
+const l1        = import("L1Cache")
+const cfg       = import("../../common/pyrope/XSConfig")
+const line      = import("Line")
+const cmd       = import("MemoryOp")
+const lsu       = import("../../mem/pyrope/ScalarAccess")
+const directory = import("Directory.Directory")
+const file      = import("MissFile.MissFile")
+
+// Physical load ports plus a commit port for stores, AMOs and vector
+// elements. Bank masks cover all rows touched by an access. Readers of
+// the same set can share a bank. A conflicting request retries.
+pub mod DCache<C=cfg.standard, words=512>(
+  checkPair:U1=0,
+  clock:Clock,
+  dAccepted:Unsigned(bits=C.channels)=0,
+  drop:line.Query,
+  enable:U1,
+  fill:line.Block,
+  injectFault:U1,
+  install:line.Update=line.noUpdate,
+  mem:lsu.Request,
+  offer:U1,
+  probe:U1,
+  reads:[C.loads]line.Read,
+  reset:Reset,
+  run:U1,
+  sample:[C.loads]line.Read,
+  samplePair:U1=0,
+  serial:U1,
+  storeRoom:U1=1,
+  stride:line.Query=line.idle,
+  upcoming:line.Query,
+  update:line.Update,
+) -> (
+  bankRetry:Unsigned(bits=C.loads)@[],
+  commit:line.Reply@[],
+  commitMiss:U1@[],
+  commitReplay:U1@[],
+  conflict:U1@[],
+  grant:U1@[],
+  handled:Unsigned(bits=C.loads)@[],
+  hints:Unsigned(bits=C.channels)@[],
+  locked:line.Key@[],
+  merged:U1@[],
+  miss:U1@[],
+  permission:Unsigned(bits=C.channels)@[],
+  prefetch:U1@[],
+  release:line.Query@[],
+  reply:[C.loads]line.Reply@[],
+  request:[C.channels]line.Query@[],
+  reserved:U1@[],
+  second:U128@[],
+  wbKey:line.Key@[],
+  wbState:U4@[],
+  write:line.Block@[],
+) {
+  comptime const p       = C.loads + 1
+  comptime const count   = p + 1
+  comptime const reserve = if C.dPrefetch < C.misses { C.dPrefetch } else { C.misses - 1 }
+  cassert(C.offsetBits == 6 and C.misses >= 2 and C.channels <= C.l2Banks)
+  // The L2 victim depends on this cycle's committed store. Snoop it
+  // on the following tag access and prevent stale hits until cleared.
+  reg snoop:line.Query:[reset_pin=reset] = (key=0, valid=0)
+  // MainPipe hands a miss to the miss queue. The serial master holds
+  // valid until completion, but the pending miss no longer reads SRAM.
+  reg waiting:line.Query:[reset_pin=reset] = line.idle
+  const key0   = mem.address#[6..+58]
+  const parked = waiting.valid != 0 and waiting.key == key0
+  // AtomicsUnit holds subsequent LRs through the registered backoff.
+  wire blocked:U1 = nil
+  const admitted = serial & U1(mem.command != cmd.lr or blocked == 0)
+  // A merged refill uses the shared L2 store port on the following edge.
+  reg mergedWrite:line.Block:[reset_pin=reset] = line.empty
+  const attempt = admitted & U1(!parked and mergedWrite.valid == 0)
+  mut incoming = fill
+  if install.valid != 0 {
+    incoming.bits = fill.bits ^ ((fill.bits ^ install.bits) & install.mask)
+  }
+  mut port:[p]line.Read = nil
+  port[0] = (address=mem.address, age=0, covered=0, size=mem.size, valid=attempt)
+  for i in 0..<C.loads {
+    port[i + 1] = reads[i]
+  }
+  mut read:[count]line.Query         = nil
+  mut row:[p]Unsigned(bits=C.dBanks) = nil
+  mut bad:Unsigned(bits=p)           = 0
+  mut access:Unsigned(bits=p)        = 0
+  wire acceptedHint:U1 = nil
+  mut train:line.Query                       = line.idle
+  mut setsRead:[p]Unsigned(bits=C.indexBits) = 0
+  mut masks:[count]U64                       = 0
+  mut full:Unsigned(bits=p)                  = 0
+  for i in 0..<p {
+    const addr = port[i].address
+    const size = port[i].size
+    setsRead[i] = l1.index<C>(va=addr#[0..<C.vaBits])
+    row[i]      = line.banks<N=C.dBanks>(offset=addr#[0..+6], size=size)
+    // VLoad0 and VLoad1 can read independent 128-bit sectors
+    // in the same row. Both must win their physical data banks.
+    if (i == 1 or i == 2) and checkPair != 0 {
+      row[i] |= line.banks<N=C.dBanks>(offset=addr#[0..+6] ^ 16, size=3)
+    }
+    mut response = run & port[i].valid
+    if i == 0 {
+      // Keep tracking the held address while a miss is parked. Only
+      // the SRAM access stops. The returning line already paid S0-S2.
+      const stageOut = line.Lookup<cycles=C.dCycles>(clock, reset, valid=run & admitted, address=addr)
+      response = stageOut.ready & attempt
+      // A committed write updates a full coherence line.
+      if mem.store != 0 {
+        row[i] = (1 << C.dBanks) - 1
+      }
+    }
+    // NewLoadUnit needs no cache response when the SQ and buffer
+    // collectively supply every requested byte.
+    const need = ((1 << (1 << size)) - 1)#[0..+8]
+    full#[i] = U1((port[i].covered & need) == need)
+    if full#[i] != 0 {
+      row[i] = 0
+    }
+    // A split probe covers bytes outside this beat in the load pipe.
+    const outside = ((need & (port[i].covered ^ 255)) << addr#[0..+3])#[8..+8]
+    bad#[i] = U1((addr - C.resetVector)#[0..+64] >= 8*words or outside != 0)
+    const stale = snoop.valid != 0 and snoop.key == addr#[6..+58]
+    access#[i] = U1(response != 0 and probe == 0 and !stale)
+  }
+  // The load queue has already converted circular indices to ROB
+  // distances. A zero wrap bit preserves their full 16-bit order.
+  mut rows:Unsigned(bits=C.loads*C.indexBits)      = 0
+  mut requestsMask:Unsigned(bits=C.loads*C.dBanks) = 0
+  mut ages:Unsigned(bits=C.loads*17)               = 0
+  for i in 0..<C.loads {
+    rows#[i*C.indexBits..+C.indexBits]   = setsRead[i + 1]
+    requestsMask#[i*C.dBanks..+C.dBanks] = row[i + 1]
+    ages#[i*17..+17]                     = port[i + 1].age
+  }
+  const active = access & (bad ^ ((1 << p) - 1))
+  const retry  = banks.arbitrate<A=17, B=C.dBanks, P=C.loads, S=C.indexBits>(
+    valid=active#[1..+C.loads],
+    sets=rows,
+    masks=requestsMask,
+    ages,
+    lineSet=setsRead[0],
+    lineMask=row[0],
+    lineValid=active#[0],
+  ).retry
+  // A bank conflict prevents a data read. Independent tag ports
+  // still send misses to queryMQ, even when several need one bank.
+  bankRetry = 0
+  for i in 0..<p {
+    const addr = port[i].address
+    const key  = addr#[6..+58]
+    read[i]  = (key=key, valid=access#[i] & (bad#[i] ^ 1) & (full#[i] ^ 1))
+    masks[i] = row[i]
+    if i > 0 and read[i].valid != 0 and train.valid == 0 {
+      train = read[i]
+    }
+  }
+  mut want:line.Query = line.idle
+  if C.prefetch and reserve > 0 {
+    const prediction = stream<C>(clock, reset, train)
+    // One speculative tag port. Queue both lines in increasing issue
+    // order and keep the oldest candidate until its lookup completes.
+    reg candidates:[4]line.Key       = nil
+    reg head:U2:[reset_pin=reset]    = 0
+    reg tail:U2:[reset_pin=reset]    = 0
+    reg countPf:U3:[reset_pin=reset] = 0
+    const key    = candidates[head]
+    const inside = (key - (C.resetVector >> 6))#[0..+58] < words/8
+    want = (key=key, valid=U1(countPf != 0 and inside))
+    const advance = U1(countPf != 0 and (!inside or acceptedHint != 0))
+    mut size     = countPf - advance
+    mut position = tail
+    for i in 0..<3 {
+      const entry = if i == 0 { prediction.first } elif i == 1 { prediction.second } else { stride }
+      if entry.valid != 0 and size < 4 {
+        candidates[position] = entry.key
+        wrap position += 1
+        size += 1
+      }
+    }
+    wrap head += advance
+    countPf = size#[0..+3]
+    tail    = position
+  }
+  read[p] = want
+  wire put:line.Block = nil
+  comptime const sets = 1 << C.indexBits
+  // Port zero reads the serial request, or all banks of a returning
+  // line. A one-beat or retried grant must also wait for the victim.
+  reg reservedLine:line.Query:[reset_pin=reset] = (key=0, valid=0)
+  const primed       = reservedLine.valid != 0 and reservedLine.key == fill.key
+  const reservedPort = offer & (snoop.valid ^ 1) & U1(primed)
+  reservedLine = upcoming
+  mut early:[count]line.Read = nil
+  early[0] = port[0]
+  if upcoming.valid != 0 {
+    early[0] = (address=upcoming.key << 6, age=0, covered=0, size=3, valid=1)
+  }
+  for i in 0..<C.loads {
+    early[i + 1] = sample[i]
+    const needed = ((1 << (1 << sample[i].size)) - 1)#[0..+8]
+    if (needed & sample[i].covered) == needed {
+      early[i + 1].valid = 0
+    }
+  }
+  early[p] = (address=want.key << 6, age=0, covered=0, size=3, valid=want.valid)
+  wire installed:U1 = nil
+  const tags = directory<C=C, P=count, S=sets, W=C.ways, hashed=true>(
+    clock,
+    reset,
+    read,
+    masks,
+    early,
+    samplePair,
+    invalidateNext=drop,
+    exclusive=upcoming.valid | (attempt & mem.store),
+    put,
+    hint=0,
+    refillHint=0,
+    reloading=reservedPort,
+    refillWay=0,
+    occupied=0,
+    dirty=(reservedPort ^ 1) | install.valid,
+    drop=snoop,
+  )
+  // Forward an accepted refill to a returning S2 load. A same-cycle
+  // store, probe, or rejected fill must not expose a speculative payload.
+
+  mut misses:[p]line.Query = nil
+  second = 0
+  mut responses:[p]line.Reply = nil
+  for i in 0..<p {
+    mut hit = tags.result[i]
+    if i > 0 {
+      if read[i].valid != 0 and installed != 0 and read[i].key == fill.key and hit.valid == 0 {
+        hit = incoming
+      }
+    }
+    // An installing refill owns the shared data ports. A load can
+    // consume that beat directly or bypass completely from the stores.
+    const contention = (tags.displaced#[i] | (retry << 1)#[i]) & tags.result[i].valid
+    if i > 0 {
+      bankRetry#[i - 1] = contention
+    }
+    const collision = contention != 0 or (
+        reservedPort != 0 and (i == 0 or fill.key != read[i].key or installed == 0) and hit.valid != 0 and full#[i] == 0
+      )
+    const ready     = U1(!collision and access#[i] != 0 and enable != 0 and (full#[i] != 0 or bad#[i] != 0 or hit.valid != 0))
+    const data      = (hit.bits >> (port[i].address#[0..+6] << 3))#[0..+64]
+    if i == 1 or i == 2 {
+      second#[64*(i - 1)..+64] = (hit.bits >> ((port[i].address#[0..+6] ^ 16) << 3))#[0..+64]
+    }
+    responses[i] = (ready=ready, bad=bad#[i] | injectFault | hit.corrupt, data=data)
+    misses[i]    = (key=read[i].key, valid=read[i].valid & tags.accepted#[i] & (hit.valid ^ 1))
+  }
+  for i in 0..<C.loads {
+    reply[i] = responses[i + 1]
+  }
+  conflict = U1(retry != 0)
+  const sc         = mem.command == cmd.sc
+  const done       = responses[0].ready
+  const fault      = responses[0].bad
+  const success    = access#[0] != 0 and tags.displaced#[0] == 0 and enable != 0 and tags.result[0].valid != 0 and fault == 0
+  const finishedSC = done & U1(sc)
+  const lock       = monitor<C>(
+    clock,
+    reset,
+    block=key0,
+    lr=U1(done != 0 and success and mem.command == cmd.lr),
+    sc=finishedSC,
+    invalidate=0,
+    probe=drop.valid,
+    drop=drop.key,
+    victim=tags.victim.key,
+    evict=tags.victim.valid,
+  )
+  reserved = lock.active
+  locked   = lock.locked
+  blocked  = lock.blocked
+  const owns  = lock.hit != 0
+  const prior = responses[0].data
+  commit = (bad=fault, data=if sc { U1(!owns) } else { prior }, ready=done)
+  const changed = lsu.modify(mem, prior)
+  const modify  = success and mem.store != 0 and (!sc or owns) and changed.allow
+  const mask    = line.mask(size=mem.size)
+  const shift   = mem.address#[0..+6] << 3
+  const old     = tags.result[0].bits
+  const direct  = (old ^ ((old ^ (changed.value << shift)) & (mask << shift)))#[0..+512]
+  const bits    = if update.valid != 0 { old ^ ((old ^ update.bits) & update.mask) } else { direct }
+  write = if mergedWrite.valid != 0 { mergedWrite } else { (corrupt=0, valid=U1(modify), key=mem.address#[6..+58], bits=bits) }
+  // The refill pipeline enqueues the victim after the returning beat.
+  // Keep the incoming transfer blocked through the enqueue register too.
+  reg replacing:line.Block:[reset_pin=reset] = (bits=0, corrupt=0, key=0, valid=0)
+  reg victim:line.Block:[reset_pin=reset]    = (bits=0, corrupt=0, key=0, valid=0)
+  reg dirty:U2                               = nil
+  wire responsesC:[C.channels]wbq.Ack<C> = nil
+  wire readyC:Unsigned(bits=C.channels)  = nil
+  const wb = wbq.WritebackQueue<C=C, P=p>(
+    clock,
+    reset,
+    reserved=replacing.valid,
+    release=victim,
+    dirty=dirty#[1],
+    request=misses,
+    ready=readyC,
+    ack=responsesC,
+  )
+  // A GrantData uses the D port ahead of a returning ReleaseAck.
+  const occupied = if offer != 0 { (1 << (fill.key%C.channels))#[0..<C.channels] } else { 0 }
+  const path     = wbq.ReleasePath<C>(clock, reset, send=wb.send, busy=occupied)
+  readyC     = path.ready
+  responsesC = path.ack
+  mut sending = false
+  mut acked   = false
+  for j in 0..<C.channels {
+    sending = sending or (wb.send[j].valid != 0 and path.ready#[j] != 0)
+    acked   = acked or path.ack[j].valid != 0
+  }
+  wbKey   = victim.key
+  wbState = wb.accepted | (U1(sending) << 1) | (U1(acked) << 2) | (U1(wb.blocked != 0) << 3)
+  const room = wb.available != 0
+
+  grant     = U1((storeRoom != 0 or install.valid == 0) and room and fill.valid != 0 and reservedPort != 0 and drop.valid == 0 and snoop.valid == 0)
+  installed = grant
+  release   = (key=tags.victim.key, valid=tags.victim.valid)
+  mut requests = misses
+  for i in 0..<p {
+    const enqueue = victim.valid != 0 and misses[i].key == victim.key
+    const replace = replacing.valid != 0 and misses[i].key == replacing.key
+    if wb.blocked#[i] != 0 or enqueue or replace {
+      requests[i].valid = 0
+    }
+  }
+  dirty     = ((dirty << 1) | tags.modified)#[0..+2]
+  victim    = replacing
+  replacing = tags.victim
+  const fetched:line.Block = (bits=incoming.bits, corrupt=fill.corrupt, key=fill.key, valid=grant)
+  mergedWrite = (bits=incoming.bits, corrupt=fill.corrupt, key=fill.key, valid=grant & install.valid)
+  put         = if reservedPort != 0 { fetched } else { write }
+  const ack:line.Query  = (key=fill.key, valid=grant)
+  const hint:line.Query = (key=want.key, valid=want.valid & tags.accepted#[p] & (read[0].valid ^ 1) & (tags.result[p].valid ^ 1))
+  // MissTrack samples the address one edge before S2. Only a real
+  // tag miss that won allocation can use its speculative fabric slot.
+  mut probes:[C.loads]mt.Query<C> = nil
+  mut bypass:Unsigned(bits=p)     = 0
+  for j in 0..<C.loads {
+    const h = tags.result[j + 1]
+    probes[j] = (hit=(va=(h.key << 6)#[0..<C.vaBits], valid=h.valid, way=1 << tags.readWays[j + 1]), va=sample[j].address#[0..<C.vaBits], valid=run)
+  }
+  const track = mt.MissTrack<C>(
+    clock,
+    reset,
+    loads=probes,
+    clear=0,
+    install=(va=(fill.key << 6)#[0..<C.vaBits], valid=grant, way=1 << tags.writeWay),
+    invalidate=(index=l1.index<C>(va=(snoop.key << 6)#[0..<C.vaBits]), way=tags.invalidated),
+  )
+  for j in 0..<C.loads {
+    reg sampledKey:line.Key = nil
+    bypass#[j + 1] = track.spec#[j] & U1(sampledKey == requests[j + 1].key)
+    sampledKey     = sample[j].address#[6..+58]
+  }
+  const overwrite = line.overwrite(store=update.valid, byteMask=update.mask).full
+  const mq        = file<N=C.misses, P=p, delay=2, pf=reserve, ports=C.channels>(clock, reset, overwrite, grant=ack, hint, miss=requests, bypass, dAccepted)
+  const released  = ack.valid != 0 and ack.key == key0
+  waiting      = (key=key0, valid=U1(serial != 0 and !released and (parked or mq.handled#[0] != 0)))
+  acceptedHint = tags.accepted#[p] & (tags.result[p].valid | mq.duplicateHint | mq.prefetched)
+  handled      = mq.handled#[1..+C.loads]
+  // A simultaneous grant already removed this MSHR. Recheck the tag
+  // after installation instead of allocating an orphan store.
+  commitMiss   = mq.handled#[0] & U1(!released)
+  commitReplay = requests[0].valid & (mq.handled#[0] ^ 1) & U1(!released)
+  permission   = mq.permission
+  hints        = mq.hints
+  request      = mq.issue
+  miss         = mq.allocated & (mq.prefetched ^ 1)
+  prefetch     = mq.prefetched
+  merged       = mq.merged
+  snoop        = drop
+}

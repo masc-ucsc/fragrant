@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2t-memory · Addressing and main memory</title>
+<link rel="stylesheet" href="../docs/guide.css">
+</head>
+<body>
+<nav aria-label="Project"><a class="brand" href="index.html">← Fragrant TODO</a>
+<a href="../docs/io.html">Address map</a><a href="../docs/jasmine.html">Jasmine</a></nav>
+<main>
+<h1><strong class="tag test">2t-memory</strong> Addressing and main memory</h1>
+<p class="lead">Carry a 48-bit physical address end to end. Give application software a 16 GiB memory model at <code>0x80000000</code> and exercise Sv48 translation on each supported CPU.</p>
+<h2>Depends on</h2>
+<p>None for the fabric and memory model. Smol page walks need the <a href="2t-smol.html#E">CPU interfaces</a>.</p>
+
+<h2>Subtasks — pending</h2>
+<ul class="subtasks">
+<li id="B"><strong>B — Preserve high bits.</strong>
+  <ul><li>Audit <a href="../jasmine/Link.prp">Jasmine packets</a>, <a href="../soc/Home.prp">Home</a>, line keys, cache tags, directory lookups, DMA and Sage accesses. Replace the current 32-bit packet limit and handle the Smol fixture’s 33-bit boundary explicitly.</li>
+  <li>Check the full transfer before narrowing any address. Fault unsupported ranges and accesses spanning protected windows. Keep the application and service reset maps separate.</li></ul></li>
+<li id="C"><strong>C — Model fixed latency.</strong>
+  <ul><li>Use sparse storage so an untouched 16 GiB range is cheap to simulate. Schedule a reply 50 ns after acceptance, or 100 cycles at 2 GHz. Hold it stable if the receiver stalls.</li>
+  <li>Keep the small test memories for short runs. Distinguish address coverage from cache capacity and report transport delay separately.</li></ul></li>
+<li id="D"><strong>D — Exercise Sv48.</strong>
+  <ul><li>Boot with translation off, build page tables, enable Sv48 and exercise a mapping above 4 GiB. Test permission faults, invalid entries, remapping and translation fences on each supported application core.</li></ul></li>
+</ul>
+
+<h2>Subtasks — landed</h2>
+<ul class="subtasks">
+<li id="A"><strong>A — Address isolation.</strong> <a href="../soc/AddressMap.prp">AddressMap</a> defines the service windows. <a href="../formal/SharedCache.verify.prp">SharedCache assertions</a> check Garden access to Sage-private memory.</li>
+</ul>
+<h2>Completion check</h2>
+<p>Write different values at <code>0x80000000</code> and <code>0x180000000</code> and verify both survive line eviction. Check the last doubleword at <code>0x47ffffff8</code>, reject the first byte beyond it and verify that bit 47 cannot alias low memory. Re-run <code>make Cache Bridge Network Sage formal</code>.</p>
+</main>
+</body>
+</html>

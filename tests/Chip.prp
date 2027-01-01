@@ -1,0 +1,70 @@
+const cfg = import("../lavender/performance/common/pyrope/XSConfig")
+const chip = import("../soc/Chip.Chip")
+const tl = import("../jasmine/Link")
+
+// Hart zero branches straight to its loop. Only hart one stores 42.
+// Minions in BOTH Gardens must load it through the L2 to jump out of
+// the window. The backing store contains 17 and never sees that write.
+pub mod BootChip(clock:Clock, reset:Reset, stall:U1) -> (
+  cores:U2@[], tapped:U16@[], retired:U16@[], escaped:U16@[], failed:U1@[],
+) {
+  reg sending:U1 = 0
+  reg request:tl.Packet = nil
+  reg loops:U2 = 0
+  reg taps:U16 = 0
+  reg progress:U16 = 0
+  reg jumps:U16 = 0
+  reg errors:U1 = 0
+  mut response:tl.Packet = tl.idle
+  response.origin = 31
+  response.target = request.origin
+  response.ch = tl.D
+  response.opcode = 1
+  response.size = request.size
+  response.tl_source = request.tl_source
+  response.data = if request.addr == 0x80000000 { 0x00050c63f1402573 }
+                  elif request.addr == 0x80000008 { 0x02a0011300000097 }
+                  elif request.addr == 0x80000010 { 0x0ff0000f1020b023 }
+                  elif request.addr == 0x80000018 { 0x0000006f0000006f }
+                  elif request.addr == 0x80010000 { 0x7f0317ffff0297 }
+                  elif request.addr == 0x80010008 { 0x1082b40302a00393 }
+                  elif request.addr == 0x80010010 { 0x6f00740463 }
+                  elif request.addr == 0x80010018 { 0x13ffc30067 }
+                  elif request.addr >= 0x80000000 and request.addr < 0x80020000 { 17 }
+                  else { 0x0000006f0000006f }
+  const ready = U1(sending == 0 and stall == 0)
+  const system = chip<gardens=2, C=cfg.small>(clock, reset, enable=if loops == 3 { 65535 } else { 0 },
+    reqReady=ready, rspValid=sending, rsp=response)
+  if ready != 0 and system.reqValid != 0 {
+    request = system.req
+    sending = 1
+    if system.req.target != 31 or system.req.ch != tl.A or system.req.opcode != 4 or system.req.size != 3 {
+      errors = 1
+    }
+  } elif sending != 0 and system.rspReady != 0 { sending = 0 }
+  for i in 0..<2 {
+    if system.commit#[i] != 0 and system.pc#[64*i..+64] == 0x8000001c - 4*i { loops#[i] = 1 }
+  }
+  taps |= system.tapped
+  progress |= system.retired
+  jumps |= system.grant#[1..+8] | (system.grant#[10..+8] << 8)
+  if system.fault != 0 or system.trap != 0 or system.exception != 0 { errors = 1 }
+  cores = loops
+  tapped = taps
+  retired = progress
+  escaped = jumps
+  failed = errors
+}
+
+test chip.sharing {
+  mut dut = BootChip
+  tick 2400 {
+    dut.reset = clock < 8
+    dut.stall = U1(clock%7 == 3)
+    step
+  }
+  assert(dut.cores == 3, "each hart reached its own loop")
+  assert(dut.tapped == 65535 and dut.retired == 65535, "all sixteen Minions ran")
+  assert(dut.escaped == 65535, "both Gardens read hart one's store through the shared L2")
+  assert(dut.failed == 0, "unexpected transfer, trap or exception")
+}

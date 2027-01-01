@@ -1,0 +1,151 @@
+const tile = import("../sage/pyrope/RocketTile.RocketTile")
+const params = import("../sage/pyrope/RocketConfig.params")
+const map = import("../soc/AddressMap")
+const mmio = import("../soc/MMIO")
+const cause = import("../soc/ResetCause")
+
+pub type Access = (valid:U1, write:U1, address:U32, data:U64)
+
+const cfg = params(xLen=64, mulEarlyOut=true, useDataScratchpad=true,
+  dcacheSets=map.mcuSRAMBytes/64, scratchBase=map.mcuSRAM, resetPC=map.mcuSRAM)
+
+// One chip-wide application MCU. The scratchpad slave stays alive while
+// the first instruction refill is held. Sage owns it only before release
+// or after the debug ROM has parked the CPU. No Garden bus is needed.
+pub mod MCU(clock:Clock, reset:Reset, run:U1, halt:U1, resume:U1, resetHalt:U1,
+    host:Access, deviceReply:mmio.Reply=mmio.absent, workIRQ:U1=0) -> (reply:mmio.Reply@[], device:mmio.Request@[],
+    halted:U1@[], dpc:U64@[], pc:U64@[], retired:U1@[], fault:U1@[]) {
+  cassert(map.mcuSRAM >= map.sageROM + map.sageROMBytes and map.mcuSRAM + map.mcuSRAMBytes <= map.dramBase)
+  comptime const idle = 0
+  comptime const issue = 1
+  comptime const waitWord = 2
+  comptime const respond = 3
+  comptime const complete = 4
+  comptime const deviceWait = 5
+  reg phase:U3:[ordering="old"] = idle
+  reg prior:U1:[ordering="old"] = 0
+  reg armed:U1 = 0
+  reg parked:U1 = 0
+  reg bad:U1 = 0
+  reg loader:U1 = 0
+  reg store:U1 = 0
+  reg address:U32 = 0
+  reg data:U64:[ordering="old"] = 0
+  reg half:U1:[ordering="old"] = 0
+  reg beat:U3:[ordering="old"] = 0
+  reg source:U1 = 0
+  reg size:U4 = 0
+  reg mask:U8 = 0
+  reg denied:U1 = 0
+  const restart = prior != 0 and run == 0
+  prior = run
+  if run == 0 { armed = resetHalt }
+  elif parked != 0 { armed = 0 }
+
+  const running = run != 0 and parked == 0
+  const valid = host.valid != 0 and (phase == idle or running) and !restart and !reset
+  const allowed = !running and host.address >= map.mcuSRAM and
+    host.address < map.mcuSRAM + map.mcuSRAMBytes and host.address#[0..+3] == 0
+  const slice = address | (beat << 3) | (half << 2)
+  const cpu = tile<cfg>(
+    clock, reset=reset or restart, resetCause=cause.sageStart, inspect=0, auto_hartid_in=48,
+    auto_int_local_in_0_0=(halt | armed) & run, auto_int_local_in_1_0=0,
+    auto_int_local_in_1_1=0, auto_int_local_in_2_0=workIRQ,
+    auto_buffer_in_a_valid=U1(phase == issue), auto_buffer_in_a_bits_address=slice,
+    auto_buffer_in_a_bits_corrupt=0, auto_buffer_in_a_bits_source=0, auto_buffer_in_a_bits_param=0,
+    auto_buffer_in_a_bits_data=data#[(half << 5)..+32], auto_buffer_in_a_bits_size=2,
+    auto_buffer_in_a_bits_mask=15, auto_buffer_in_a_bits_opcode=if store != 0 { 0 } else { 4 },
+    auto_buffer_in_d_ready=1, auto_buffer_out_a_ready=U1(running and phase == idle),
+    auto_buffer_out_d_valid=U1(phase == respond), auto_buffer_out_d_bits_source=source,
+    auto_buffer_out_d_bits_sink=0, auto_buffer_out_d_bits_data=data,
+    auto_buffer_out_d_bits_size=size, auto_buffer_out_d_bits_denied=denied,
+    auto_buffer_out_d_bits_corrupt=denied & (store ^ 1), auto_buffer_out_d_bits_opcode=store ^ 1,
+    auto_buffer_out_d_bits_param=0)
+  halted = parked & run
+  dpc = cpu.haltPC
+  retired = U1(run != 0 and cpu.auto_broadcast_out_insns_0_valid != 0 and cpu.auto_broadcast_out_insns_0_exception == 0)
+  pc = cpu.auto_broadcast_out_insns_0_iaddr
+  fault = bad
+  const reject = U1(valid and !allowed)
+  reply = (ready=U1(phase == complete) | reject, denied=reject, data=if phase == complete { data } else { 0 })
+  // One outstanding access. The device commits only on valid and ready.
+  device = if phase == deviceWait and !reset and !restart {
+    (valid=1, write=store, address=address, mask=mask, data=data)
+  } else { mmio.idle }
+
+  const addr = cpu.auto_buffer_out_a_bits_address
+  const read = cpu.auto_buffer_out_a_bits_opcode == 4
+  const width = cpu.auto_buffer_out_a_bits_size
+  const aligned = (width == 3 and addr#[0..+3] == 0) or (width == 2 and addr#[0..+2] == 0) or
+                  (width == 1 and addr#[0] == 0) or width == 0
+  if restart {
+    phase = idle
+    parked = 0
+    bad = 0
+  } elif phase == idle {
+    beat = 0
+    half = 0
+    if valid and allowed {
+      loader = 1
+      address = host.address
+      store = host.write
+      data = host.data
+      phase = issue
+    } elif parked != 0 and resume != 0 {
+      parked = 0
+      data = 0
+      store = 0
+      phase = respond
+    } elif running and cpu.auto_buffer_out_a_valid != 0 {
+      loader = 0
+      address = addr
+      source = cpu.auto_buffer_out_a_bits_source
+      size = cpu.auto_buffer_out_a_bits_size
+      store = U1(!read)
+      denied = 0
+      data = 0
+      if read and cpu.auto_buffer_out_a_bits_source == 0 and cpu.auto_buffer_out_a_bits_size == 6 and
+         addr >= map.mcuSRAM and addr < map.mcuSRAM + map.mcuSRAMBytes {
+        phase = issue
+      } elif cpu.debugging != 0 and read and addr == 0x800 and cpu.auto_buffer_out_a_bits_source == 0 {
+        // Block on the debug load, fence.i, then dret on resume.
+        data = 0x0000100f40003003
+        phase = respond
+      } elif cpu.debugging != 0 and read and addr == 0x400 and cpu.auto_buffer_out_a_bits_source != 0 {
+        parked = 1
+      } elif cpu.auto_buffer_out_a_bits_source != 0 and aligned and
+          (read or cpu.auto_buffer_out_a_bits_opcode <= 1) and
+          addr >= map.mcuIO and addr < map.mcuIO + map.mcuIOBytes {
+        mask = cpu.auto_buffer_out_a_bits_mask
+        data = cpu.auto_buffer_out_a_bits_data
+        phase = deviceWait
+      } else {
+        // No outgoing access to Sage registers, private storage or DMI.
+        bad = 1
+        denied = 1
+        phase = respond
+      }
+    }
+  } elif phase == deviceWait and deviceReply.ready != 0 {
+    denied = deviceReply.denied
+    if deviceReply.denied != 0 { bad = 1 }
+    data = if deviceReply.denied == 0 { deviceReply.data } else { 0 }
+    phase = respond
+  } elif phase == issue and cpu.auto_buffer_in_a_ready != 0 {
+    phase = waitWord
+  } elif phase == waitWord and cpu.auto_buffer_in_d_valid != 0 {
+    if store == 0 { data#[(half << 5)..+32] = cpu.auto_buffer_in_d_bits_data }
+    phase = if half == 0 { issue } elif loader != 0 { complete } else { respond }
+    half ^= 1
+  } elif phase == complete {
+    phase = idle
+  } elif phase == respond and cpu.auto_buffer_out_d_ready != 0 {
+    if source != 0 or beat == 7 { phase = idle }
+    else {
+      wrap beat += 1
+      if denied == 0 and address == 0x800 {
+        data = if beat == 0 { 0x0000006f7b200073 } else { 0x0000006f0000006f }
+      } elif denied == 0 { phase = issue }
+    }
+  }
+}

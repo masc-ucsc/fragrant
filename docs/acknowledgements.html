@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Acknowledgements · Fragrant</title>
+<link rel="stylesheet" href="guide.css">
+</head>
+<body class="credits">
+<a class="skip" href="#content">Skip to content</a>
+<nav aria-label="Guide">
+<a class="brand" href="architecture.html"><svg width="25" height="25" viewBox="0 0 28 28" aria-hidden="true" fill="currentColor"><path d="M13 13C4 13 2 9 2 2c7 0 11 2 11 11Zm2 0C15 4 19 2 26 2c0 7-2 11-11 11ZM13 15c0 9-4 11-11 11 0-7 2-11 11-11Z"/><path opacity=".56" d="M15 15c9 0 11 4 11 11-7 0-11-2-11-11Z"/></svg>Fragrant</a>
+<a href="architecture.html">Architecture</a>
+<a href="#people">People</a>
+<a href="#code">Code</a>
+<a href="#tools">Tools</a>
+<a href="#papers">Papers</a>
+<a href="#references">Manuals &amp; standards</a>
+<a href="#licenses">Licenses</a>
+</nav>
+<main id="content">
+<h1>Acknowledgements</h1>
+<p>Fragrant is a research SoC from the <a href="https://masc.soe.ucsc.edu">MASC group</a> at UC Santa Cruz. We thank the people who designed the processors, published their work, released RTL and firmware, ported designs to Pyrope, and built the tools that make these experiments possible.</p>
+<p class="note">This page distinguishes imported code, separately maintained components and sources of ideas. The <a href="../SOURCES.md">source ledger</a> records full revisions and local changes. Please include corrections and missing credits when adding a new component.</p>
+<h2 id="people">People and projects</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">People or project</th><th scope="col">Contribution to Fragrant</th></tr></thead>
+<tbody>
+<tr><td><a href="https://github.com/masc-ucsc">MASC, UC Santa Cruz</a></td><td>Pyrope and LiveHD, the processor ports, mixed-SoC work, tests and Fragrant integration.</td></tr>
+<tr><td><a href="https://github.com/OpenXiangShan">OpenXiangShan</a></td><td>The Institute of Computing Technology, Chinese Academy of Sciences, Peng Cheng Laboratory, Beijing Institute of Open Source Chip and the XiangShan community developed the processor and cache designs behind Lavender.</td></tr>
+<tr><td>Tommy Thorn</td><td>SmolRV64, the external Verilog application CPU and L1 caches used for efficient-core experiments.</td></tr>
+<tr><td>Esperanto Technologies, Ainekko and the OpenHW community</td><td>Original ET-Minion processor and vector unit, translated RTL and the public CORE-ET project.</td></tr>
+<tr><td>UC Berkeley, SiFive, CHIPS Alliance and Chipyard contributors</td><td>Rocket Chip, shared processor utilities and interconnect conventions. Berkeley HardFloat provides the basis for floating-point helpers.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="code">Code and source lineage</h2>
+<h3>Application cores</h3>
+<ul class="refs">
+<li><em>Lavender performance.</em> <a href="https://github.com/OpenXiangShan/XiangShan/tree/d42c05513be1dc1dee9e1541bbcc8bbf85ed3dc2">XiangShan Kunminghu v3</a> <a href="https://github.com/OpenXiangShan/XSCache/tree/823359466494eb56dce7d8ce1496d9f58c0c1da3/src/main/scala/coupledL2">XSCache coupled L2</a>
+<span class="use">The partial Pyrope port and native programs came from MASC’s <code>xs/</code> at <code>c7d45d56</code>. Fragrant adds the <a href="memory.html">shared L2 tap</a>, remote L1 path and Garden integration. See the <a href="../lavender/performance/README.md">cache changes</a>.</span></li>
+<li><em>Lavender efficient.</em> <a href="https://github.com/tommythorn/smolrv64">SmolRV64 upstream</a>
+<span class="use">Copyright 2025–2026 Tommy Thorn. The <a href="lavender-efficient.html#boundary">external build</a> reads the Verilog CPU and L1s from a sibling repository. The tested base was <code>31f1ab40</code> with local hart ID changes. Fragrant supplies the adapters, ownership checks and boot programs. The FPGA SoC and its L2 are excluded.</span></li>
+<li><em>Mimosa.</em> <a href="https://github.com/openhwfoundation/core-et">CORE-ET</a> <a href="https://github.com/openhwgroup/core-et/tree/erbium">Erbium RTL</a>
+<span class="use">The Minion port came through MASC’s maintained Pyrope sources at <code>942d4232</code>. Fragrant adds the eight-tile wrapper, the <a href="../mimosa/Memory.prp">memory bridge</a> and debug wiring. The <a href="../mimosa/pyrope/prim_rf_1r1w_diff_preview.prp">preview register file</a> uses a changed sampling edge that matters for timing comparisons.</span></li>
+</ul>
+<h3>Service processors and system integration</h3>
+<ul class="refs">
+<li><em>Sage and the application MCU.</em> <a href="https://github.com/chipsalliance/rocket-chip">Rocket Chip</a> <a href="https://github.com/ucb-bar/chipyard">Chipyard</a> <a href="https://www.jhauser.us/arithmetic/HardFloat.html">HardFloat</a>
+<span class="use">Sage carries the RocketTile dependency set from <code>lhdsuite/rocket/pyrope2</code> at <code>6ed11221</code>. Fragrant adapts the decoder, debug access and boot harness. The <a href="mcu.html">MCU</a> instantiates the same tile with its own firmware and SRAM. Shared Chipyard helpers came through MASC at <code>942d4232</code>.</span></li>
+<li><em>Jasmine and the Garden.</em> <a href="../jasmine/Link.prp">Packet format</a> <a href="../soc/Cluster.prp">Cluster</a>
+<span class="use">The packet adapts MASC’s mixed-SoC record and TileLink conventions. Fragrant’s switch, routing, memory protection, directory, mailbox, flash recovery and workload tests are local integration work.</span></li>
+</ul>
+<h2 id="tools">Tools and technology</h2>
+<ul class="refs">
+<li><em>LiveHD and Pyrope.</em> <a href="https://github.com/masc-ucsc/livehd">Source</a> <a href="https://masc-ucsc.github.io/docs/">Language documentation</a>
+<span class="use">LiveHD compiles, simulates, verifies and synthesizes Fragrant. Its <code>docs/acknowledgement.html</code> inspired this guide’s citation format. The repository also adapts LiveHD’s build settings and uses its synthetic lhdfake2n library.</span></li>
+<li><em>ASAP7.</em> <a href="https://github.com/The-OpenROAD-Project/asap7">Predictive technology</a> <a href="https://github.com/The-OpenROAD-Project/OpenROAD-flow-scripts/tree/master/flow/platforms/asap7">OpenROAD flow platform</a>
+<span class="use">Arizona State University and Arm developed the predictive technology. The optional comparison library uses the platform’s RVT fast-corner cells with HighTide exclusions.</span></li>
+<li><em>Additional comparisons.</em> <a href="https://verilator.org/">Verilator</a> <a href="https://github.com/berkeley-abc/abc">Berkeley ABC</a> <a href="https://lean-lang.org/">Lean 4</a>
+<span class="use">The repository includes optional emitted-RTL replay and mapper comparisons and a <a href="../formal/Jasmine.lean">separate arbitration specification</a>. The <a href="verification.html">reported HDL tests</a> use LiveHD.</span></li>
+</ul>
+<h2 id="papers">Papers and presentations</h2>
+<h3>Processors and design methods</h3>
+<ul class="refs">
+<li>Y. Xu et al. <em>Towards Developing High Performance RISC-V Processors Using Agile Methodology.</em> MICRO 2022. <a href="https://doi.org/10.1109/MICRO56248.2022.00080">doi</a> <a href="https://talks-pubs.xiangshan.cc/publications/micro2022-xiangshan.pdf">pdf</a>
+<span class="use">Background on the XiangShan project. We use the pinned <a href="lavender-perf.html#pipeline">v3 parameters</a> for configuration details.</span></li>
+<li>K. Asanović et al. <em>The Rocket Chip Generator.</em> UC Berkeley, UCB/EECS-2016-17, 2016. <a href="https://www2.eecs.berkeley.edu/Pubs/TechRpts/2016/EECS-2016-17.html">report</a>
+<span class="use">Rocket tile organization and configurable processor, cache and interconnect building blocks behind Sage and the MCU.</span></li>
+<li>A. Amid et al. <em>Chipyard: Integrated Design, Simulation, and Implementation Framework for Custom SoCs.</em> IEEE Micro 40(4), 2020. <a href="https://doi.org/10.1109/MM.2020.2996616">doi</a>
+<span class="use">Context for the Chipyard components shared across several Pyrope cores.</span></li>
+<li>D. Ditzel. <em>Accelerating ML Recommendation with over a Thousand RISC-V/Tensor Processors on Esperanto’s ET-SoC-1 Chip.</em> Hot Chips 33, 2021. <a href="https://www.esperanto.ai/wp-content/uploads/2021/08/HC2021.Esperanto.Ditzel.Final_.pdf">slides</a>
+<span class="use">System context for combining application processors and groups of Minions. Fragrant uses its own memory and management interfaces.</span></li>
+<li>A. Seznec and P. Michaud. <em>A Case for (Partially) Tagged Geometric History Length Branch Prediction.</em> JILP 8, 2006. <a href="https://jilp.org/vol8/v8paper1.pdf">pdf</a>
+<span class="use">Background for the tagged history tables in <a href="../lavender/performance/frontend/pyrope/Tage.prp">Tage.prp</a>. The implementation follows XiangShan.</span></li>
+<li>A. N. Eden and T. Mudge. <em>The YAGS Branch Prediction Scheme.</em> MICRO 1998. <a href="https://tnm.engin.umich.edu/wp-content/uploads/sites/353/2017/12/1998.12.YAGS-branch-predictor.pdf">pdf</a>
+<span class="use">Background for the tagged corrector in SmolRV64’s trace predictor, <code>core/ts_pred.v</code>.</span></li>
+<li>G. Z. Chrysos and J. S. Emer. <em>Memory Dependence Prediction Using Store Sets.</em> ISCA 1998. <a href="https://courses.grainger.illinois.edu/ece511/Fa2004/papers/Chrysos.1998.ISCA.pdf">pdf</a>
+<span class="use">Background for <a href="../lavender/performance/mem/pyrope/StoreSet.prp">StoreSet</a>, the store-set ID table and the last fetched store table in Lavender.</span></li>
+<li>S.-H. Wang, R. T. Possignolo, H. Skinner and J. Renau. <em>LiveHD: A Productive Live Hardware Development Flow.</em> IEEE Micro 40(4), 2020. <a href="https://doi.org/10.1109/MM.2020.2996508">doi</a>
+<span class="use">The hardware development flow used to iterate on Fragrant and run native Pyrope tests.</span></li>
+<li>L. T. Clark et al. <em>ASAP7: A 7-nm FinFET Predictive Process Design Kit.</em> Microelectronics Journal, 2016. <a href="https://www.sciencedirect.com/science/article/pii/S002626921630026X">article</a>
+<span class="use">Reference for the alternative synthesis technology used in comparison experiments.</span></li>
+</ul>
+<h3 id="intermittent">Intermittent computing</h3>
+<ul class="refs">
+<li>S. Umesh and S. Mittal. <em>A Survey of Techniques for Intermittent Computing.</em> Journal of Systems Architecture 112, 101859, 2021. <a href="https://doi.org/10.1016/j.sysarc.2020.101859">doi</a>
+<span class="use">Sections 2, 5 and 6 informed the <a href="../soc/INTERMITTENT.md">recovery requirements</a> for progress, consistency, input freshness and peripheral effects. Table 9 compares approaches. Fragrant’s two-slot protocol is a local design choice.</span></li>
+<li>K. Maeng, A. Colin and B. Lucia. <em>Alpaca: Intermittent Execution without Checkpoints.</em> arXiv:1909.06951, 2019. <a href="https://arxiv.org/abs/1909.06951">preprint</a>
+<span class="use">Task boundaries and publication of shared state motivate saving a small unit of completed work.</span></li>
+<li>H. Williams, S. Ahmad and M. Hicks. <em>A Difference World: High-performance, NVM-invariant, Software-only Intermittent Computation.</em> USENIX ATC 2024. <a href="https://www.usenix.org/conference/atc24/presentation/williams">paper</a>
+<span class="use">Camel separates temporary state from data carried between tasks. Fragrant uses this distinction in its <a href="power.html#flash">SPI progress example</a>.</span></li>
+</ul>
+<h2 id="references">Manuals and standards</h2>
+<ul class="refs">
+<li><em>ET-SoC-1 Programmer’s Reference Manual.</em> <a href="https://github.com/aifoundry-org/et-platform/tree/5c71387d8f209ba42daa43a4d9f5ecbcd34409d0">ET-Platform firmware</a>
+<span class="use">Pages 7–8, 244, 251, 255, 325–326 and 391–398 informed <a href="../soc/ET_SOC.md">hart identity, maintenance, startup diagnostics and service processor permissions</a>. The instruction tests use locally written programs.</span></li>
+<li>Espressif Systems. <em>ESP32-S31 Technical Reference Manual.</em> Pre-release v0.2. <a href="https://github.com/espressif/esp-idf/blob/master/components/soc/esp32s31/include/soc/reset_reasons.h">reset encodings</a>
+<span class="use">Pages 67–68, 89–92 and 431–434 informed independent low-power execution, wake races and mailbox ownership. <a href="../soc/ResetCause.prp">ResetCause</a> uses the raw cause values with two Fragrant extensions.</span></li>
+<li>Arduino. <em>Arduino UNO Q User Manual.</em> ABX00162–ABX00173. <a href="../soc/LOW_POWER.md">Design notes</a>
+<span class="use">Sections 6–7 informed the division between local I/O and application services. The <a href="mcu.html#work">work mailbox</a> is Fragrant’s own transport.</span></li>
+<li>RISC-V International. <em>Debug, platform management and supervisor interfaces.</em> <a href="https://docs.riscv.org/reference/debug/v1.0/debug_module.html">Debug Module</a> <a href="https://docs.riscv.org/reference/rpmi/service-groups.html">RPMI</a> <a href="https://docs.riscv.org/reference/sbi/v3.0/ext-hsm.html">SBI HSM</a>
+<span class="use">Sage implements selected debug operations and a suspend message over a local register transport. Full discovery, queue support and the Linux SBI path remain open.</span></li>
+</ul>
+<h2 id="licenses">Licenses and notices</h2>
+<p>Retain the component notices when reusing these sources. See <a href="../lavender/performance/LICENSE">XiangShan</a>, <a href="../licenses/CORE-ET-NOTICE.txt">CORE-ET</a>, <a href="../licenses/Apache-2.0.txt">Apache 2.0</a>, <a href="../licenses/Chipyard.txt">Chipyard</a>, <a href="../licenses/Rocket-Chip.txt">Rocket Chip</a>, <a href="../licenses/HardFloat.txt">HardFloat</a> and <a href="../licenses/LiveHD.txt">LiveHD</a>. SmolRV64 carries its own <a href="https://github.com/tommythorn/smolrv64/blob/main/NOTICE">NOTICE</a> and <a href="https://github.com/tommythorn/smolrv64/blob/main/LICENSE">license</a>.</p>
+<p class="note">The <a href="../SOURCES.md">repository ledger</a> records the origin of each component. No blanket license has been selected for new Fragrant contributions.</p>
+</main>
+<footer><div><a href="architecture.html">Fragrant architecture</a>
+<a href="../SOURCES.md">Source provenance and revisions</a></div></footer>
+</body>
+</html>

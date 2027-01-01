@@ -1,0 +1,122 @@
+const arbiter = import("../jasmine/Jasmine.Jasmine")
+const layout = import("AddressMap")
+const line = import("../lavender/performance/cache/pyrope/Line")
+
+// Local directory for the shared L2 window. Requesters are Lavender,
+// Smol 0, Smol 1 and a coherent uncached master (DMA or instruction fill).
+// The client holds its operation through completion, INCLUDING store hits.
+// Smol's back-side fill/writeback port must stay live during a probe.
+pub mod L1Directory<words=16384>(
+  clock:Clock, reset:Reset, advance:U1=1,
+  valid:U4, write:U4, keys:U232, complete:U4,
+  oxAck:U2, dropAck:U1, fault:U1=0,
+) -> (
+  grant:U4@[], denied:U4@[], oxReq:U2@[], oxKeep:U1@[], oxRel:U2@[],
+  address:U64@[], invalidate:U1@[], drop:line.Query@[],
+) {
+  comptime const lines = words/8
+  comptime const width = std.clog2(lines)
+  comptime const base = layout.dramBase >> 6
+  cassert(lines >= 2 and words == 8*(1 << width))
+  comptime const idle = 0
+  comptime const lookup = 1
+  comptime const decode = 5
+  comptime const lanes = if lines >= 32 { 16 } else { 1 }
+  comptime const rows = lines/lanes
+  comptime const snoop = 2
+  comptime const access = 3
+  comptime const unblock = 4
+
+  // One bit plane per Smol and one for a sole writer. Silent evictions
+  // leave conservative bits. A miss on a subsequent probe is safe.
+  // Pack 16 lines per SRAM row and reset only the row-valid bitmap.
+  // Keep the whole row through the transaction to preserve its neighbors.
+  reg entries:[rows]Unsigned(bits=3*lanes):[ordering="old"] = nil
+  reg present:Unsigned(bits=rows):[ordering="old"] = 0
+  reg saved:Unsigned(bits=3*lanes):[ordering="old"] = nil
+  reg phase:U3:[ordering="old"] = idle
+  reg client:U4:[ordering="old"] = 0
+  reg store:U1:[ordering="old"] = 0
+  reg key:line.Key:[ordering="old"] = 0
+  reg nextEntry:U3:[ordering="old"] = 0
+  reg pending:U2:[ordering="old"] = 0
+  reg blocked:U2:[ordering="old"] = 0
+  reg evict:U1:[ordering="old"] = 0
+  reg broadcast:U1:[ordering="old"] = 0
+  const index = (key - base)#[0..+width]
+  const row = index/lanes
+  const lane = index%lanes
+  const read = entries[row]
+  const raw = if lanes == 1 { read } else { saved }
+  const image = if present#[row] != 0 { raw } else { 0 }
+  mut current:U3 = 0
+  for bit in 0..<3 { current#[bit] = image#[bit*lanes + lane] }
+  const copies = current#[0..+2]
+  const local = client#[1..+2]
+  const other = copies & ~local
+  const clean = current#[2] != 0 and other != 0
+  const active = !reset and fault == 0
+  const edge = advance != 0 and active
+
+  // Strict priority for Lavender. Rotate among the other three clients.
+  const others = arbiter<N=3>(clock, reset, valid=valid#[1..+3],
+    accept=U1(phase == idle and active and valid#[0] == 0), rspValid=0, target=0, ready=0)
+  const chosen = (others.grant << 1) | valid#[0]
+  denied = 0
+  grant = if active and phase == access { client } else { 0 }
+  oxReq = if active and phase == snoop { pending } else { 0 }
+  oxKeep = store ^ 1
+  oxRel = if edge and phase == unblock { blocked } else { 0 }
+  address = key << 6
+  drop = (key=key, valid=U1(active and phase == snoop and evict != 0))
+  invalidate = U1(edge and phase == snoop and broadcast != 0)
+
+  if active and phase == idle {
+    for i in 0..<4 {
+      if chosen#[i] != 0 {
+        if keys#[58*i..+58] < base or keys#[58*i..+58] >= base + lines {
+          denied = chosen
+        } else {
+          client = chosen
+          key = keys#[58*i..+58]
+          store = write#[i]
+          phase = if lanes == 1 { decode } else { lookup }
+        }
+      }
+    }
+  } elif active and phase == lookup {
+    saved = read
+    phase = decode
+  } elif active and phase == decode {
+    // A reader may share a dirty line only AFTER its owner has cleaned
+    // the line into L2. A writer must invalidate all other copies.
+    pending = if store != 0 or clean { other } else { 0 }
+    blocked = if store != 0 { other } else { 0 }
+    evict = U1(store != 0 and local != 0)
+    broadcast = store
+    if store != 0 {
+      nextEntry = local | (U1(local != 0) << 2)
+    } elif clean {
+      nextEntry = local | copies
+    } else {
+      nextEntry = local | current
+    }
+    phase = if store != 0 or clean { snoop } else { access }
+  } elif active and phase == snoop {
+    const remaining = if edge { pending & ~oxAck } else { pending }
+    pending = remaining
+    if edge { broadcast = 0 }
+    if dropAck != 0 { evict = 0 }
+    if remaining == 0 and (evict == 0 or dropAck != 0) and (broadcast == 0 or edge) {
+      phase = access
+    }
+  } elif active and phase == access and (client & complete) != 0 {
+    mut updated:Unsigned(bits=3*lanes) = image
+    for bit in 0..<3 { updated#[bit*lanes + lane] = nextEntry#[bit] }
+    present#[row] = 1
+    entries[row] = updated
+    phase = if blocked != 0 { unblock } else { idle }
+  } elif phase == unblock and edge {
+    phase = idle
+  }
+}

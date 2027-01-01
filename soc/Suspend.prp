@@ -1,0 +1,74 @@
+// Always-on controller for a single clock gate. The core adapter owns
+// the image layout. It must freeze architectural state while saving,
+// then hold execution until restoration finishes. The image RAM has no
+// core reset. Only a complete image can reach the gated state.
+pub mod Suspend<words=256, minions=false>(
+  clock:Clock, reset:Reset, request:U1, resumePC:U48,
+  quiescent:U1, drained:U1, clean:U1, flushed:U8=0, wake:U1, debug:U1, debugTaken:U1,
+  saveValid:U1, saveData:U64, restoreReady:U1, restored:U1,
+) -> (
+  gated:Clock@[], stopped:U1@[], hold:U1@[], halt:U1@[], ready:U1@[],
+  index:Unsigned(bits=std.clog2(words))@[], saveReady:U1@[], restoreValid:U1@[],
+  restoreData:U64@[], vector:U48@[], resume:U1@[],
+) {
+  cassert(words >= 2)
+  comptime const idle = 0
+  comptime const freeze = 1
+  comptime const save = 2
+  comptime const drain = 3
+  comptime const sleep = 4
+  comptime const restore = 5
+  comptime const finish = 6
+  reg state:U3:[clock_pin=clock, ordering="old"] = idle
+  reg address:Unsigned(bits=std.clog2(words)):[clock_pin=clock, ordering="old"] = 0
+  reg image:[words]U64:[clock_pin=clock, ordering="old"] = nil
+  reg pc:U48:[clock_pin=clock] = 0
+  reg pending:U1:[clock_pin=clock, ordering="old"] = 0
+  reg returned:U1:[clock_pin=clock, ordering="old"] = 0
+  const interrupt = wake != 0 or debug != 0 or pending != 0
+  const safe = drained != 0 and clean != 0 and (!minions or flushed == 255)
+  if debug != 0 { pending = 1 }
+  elif debugTaken != 0 and state == idle { pending = 0 }
+  stopped = U1(state == sleep)
+  gated = Clock(clock_pin=clock, enable=state != sleep or reset)
+  hold = U1(state != idle)
+  halt = debug | pending
+  ready = U1(state == idle and !interrupt)
+  index = address
+  saveReady = U1(state == save and quiescent != 0 and !interrupt)
+  restoreValid = U1(state == restore)
+  restoreData = if state == restore { image[address] } else { 0 }
+  vector = pc
+  resume = returned
+  returned = 0
+  if state == idle {
+    if ready != 0 and request != 0 {
+      pc = resumePC
+      address = 0
+      state = freeze
+    }
+  } elif state == freeze {
+    if interrupt { state = idle }
+    elif quiescent != 0 { state = save }
+  } elif state == save {
+    if interrupt or quiescent == 0 { state = idle }
+    elif saveValid != 0 {
+      image[address] = saveData
+      if address == words - 1 {
+        address = 0
+        state = drain
+      } else { wrap address += 1 }
+    }
+  } elif state == drain {
+    if interrupt or quiescent == 0 { state = idle }
+    elif safe { state = sleep }
+  } elif state == sleep {
+    if interrupt { state = restore }
+  } elif state == restore and restoreReady != 0 {
+    if address == words - 1 { state = finish }
+    else { wrap address += 1 }
+  } elif state == finish and restored != 0 {
+    state = idle
+    returned = 1
+  }
+}

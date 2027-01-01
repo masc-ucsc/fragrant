@@ -1,0 +1,277 @@
+const tile = import("pyrope/RocketTile.RocketTile")
+const cfg = import("pyrope/RocketConfig.selected")
+const map = import("../soc/AddressMap")
+const dm = import("../soc/Debug")
+const spi = import("SpiNor.SpiNor")
+const mcu = import("../mcu/MCU")
+const bus = import("../soc/MMIO")
+const cause = import("../soc/ResetCause")
+const progress = import("../soc/Progress")
+const adapter = import("SpiProgress.SpiProgress")
+
+// Boot from the reset vector. The scan host can fill SRAM through Rocket's
+// slave port while the first instruction refill is held off.
+pub mod Service<divider=4, withMCU=false, direct=false, withProgress=false>(
+  clock:Clock, reset:Reset, hold:U1, scanSet:U1, scanValid:U1, scanPC:U48,
+  load:U1, index:U14, word:U32, miso:U1,
+  halt:U1, resume:U1, inspect:U5, dmiAccept:U1, dmiReply:dm.Response,
+  mailData:U64=0, mailError:U1=0, tileReset:U1=0,
+  smolRetired:U2=0, smolFault:U2=0, mcuReply:bus.Reply=bus.absent,
+  workReply:bus.Reply=bus.absent, workIRQ:U1=0,
+  chipCause:U5=cause.powerOn, tileCause:U5=cause.cpuSoftware, powerWarning:U1=0,
+) -> (
+  csn:U1@[], sck:U1@[], mosi:U1@[], loaded:U1@[],
+  halted:U1@[], dpc:U64@[], snapshot:U64@[], dmi:dm.Request@[], dmiReady:U1@[],
+  release:U1@[], minions:U8@[], smolRelease:U2@[], pc:U64@[], retired:U1@[], fault:U1@[],
+  mailValid:U1@[], mailWrite:U1@[], mailOffset:U12@[], mailValue:U64@[],
+  mcuRun:U1@[], mcuAccess:mcu.Access@[], workAccess:bus.Request@[],
+) {
+  cassert(cfg.xLen == 64 and cfg.icacheBlockBytes == 64 and cfg.useDebug)
+  cassert(map.sageControl == 0x60000000)
+  comptime const idle = 0
+  comptime const reply = 1
+  comptime const scratch = 2
+  comptime const scratchWait = 3
+  comptime const flash = 4
+  comptime const debug = 5
+  comptime const send = 6
+  comptime const waitDmi = 7
+  comptime const mcuWait = 8
+  comptime const progressWait = 9
+  reg phase:U4:[ordering="old"] = idle
+  reg override:U1 = 0
+  reg entry:U48 = 0
+  // Cold reset clears the whole word. A Sage tile reset leaves it intact.
+  reg control:U11:[ordering="old"] = 0
+  reg enableMCU:U1:[ordering="old"] = 0
+  reg bad:U1 = 0
+  reg denied:U1 = 0
+  reg source:U1 = 0
+  reg size:U4 = 0
+  reg write:U1 = 0
+  reg data:U64:[ordering="old"] = 0
+  reg line:U32:[ordering="old"] = 0
+  reg beat:U3:[ordering="old"] = 0
+  reg half:U1:[ordering="old"] = 0
+  reg waiting:U1:[ordering="old"] = 0
+  reg message:dm.Request = dm.idle
+  if hold != 0 and scanSet != 0 {
+    // Rocket currently implements 32-bit physical addressing. Reject
+    // invalid overrides instead of jumping to an alias after truncation.
+    if scanValid != 0 and (scanPC >> 32 != 0 or scanPC#[0] != 0) {
+      bad = 1
+      override = 0
+      entry = 0
+    } else {
+      override = scanValid
+      entry = scanPC
+    }
+  }
+  const loadNow = tileReset == 0 and hold != 0 and load != 0 and waiting == 0 and phase == idle
+  const running = tileReset == 0 and hold == 0 and waiting == 0 and phase == idle
+  const fetchAddr:U32 = line | (beat << 3) | (half << 2)
+  const sram = if loadNow { map.sageSRAM | (index << 2) } else { fetchAddr }
+  wire historySlot:U4 = nil
+  wire clearWarning:U1 = nil
+  const history = cause.History<direct=direct>(clock, reset, chipCause, tileReset, tileCause,
+    release=control#[0], smol=if control#[0] != 0 { control#[9..+2] } else { 0 },
+    minions=control#[1..+8], mcu=enableMCU, slot=historySlot, warning=powerWarning, acknowledge=clearWarning)
+  const cpu = tile<cfg>(
+    clock, reset=reset or tileReset != 0, resetCause=history.sage, inspect, auto_hartid_in=0,
+    auto_int_local_in_0_0=halt, auto_int_local_in_1_0=0, auto_int_local_in_1_1=0,
+    auto_int_local_in_2_0=workIRQ | history.pending,
+    auto_buffer_in_a_valid=U1(loadNow or phase == scratch), auto_buffer_in_a_bits_address=sram,
+    auto_buffer_in_a_bits_corrupt=0, auto_buffer_in_a_bits_source=0, auto_buffer_in_a_bits_param=0,
+    auto_buffer_in_a_bits_data=word, auto_buffer_in_a_bits_size=2, auto_buffer_in_a_bits_mask=15,
+    auto_buffer_in_a_bits_opcode=if loadNow { 0 } else { 4 }, auto_buffer_in_d_ready=1,
+    auto_buffer_out_a_ready=U1(running), auto_buffer_out_d_valid=U1(phase == reply),
+    auto_buffer_out_d_bits_source=source, auto_buffer_out_d_bits_sink=0,
+    auto_buffer_out_d_bits_data=data, auto_buffer_out_d_bits_size=size, auto_buffer_out_d_bits_denied=denied,
+    auto_buffer_out_d_bits_corrupt=denied & (write ^ 1), auto_buffer_out_d_bits_opcode=write ^ 1,
+    auto_buffer_out_d_bits_param=0)
+  if loadNow and cpu.auto_buffer_in_a_ready != 0 { waiting = 1 }
+  loaded = waiting & cpu.auto_buffer_in_d_valid & ~tileReset
+  if loaded != 0 { waiting = 0 }
+
+  // Only the selected MMIO operation or instruction refill owns SPI.
+  // The progress backend uses the serial engine's bounded BUSY polling.
+  mut progressResult:bus.Reply = bus.absent
+  mut serialValid:U1 = 0
+  mut serialCommand:U64 = 0
+  wire serialReply:bus.Reply = nil
+  if withProgress {
+    wire backend:bus.Reply = nil
+    const journal = progress.Progress<deviceTimed=true>(clock, reset=reset or tileReset != 0,
+      host=(valid=U1(phase == progressWait), write=write, address=line, mask=255, data=data),
+      inhibit=powerWarning | history.pending, device=backend)
+    const storage = adapter(clock, reset=reset or tileReset != 0, access=journal.access, rx=serialReply)
+    backend = storage.reply
+    serialValid = storage.valid
+    serialCommand = storage.command
+    progressResult = journal.reply
+  }
+  // Reading the result never repeats the command, even after a tile reset.
+  reg result:U64:[ordering="old"] = 1 << 63
+  const flashPort = spi<divider=divider>(clock, reset, valid=U1((phase == flash or serialValid != 0) and tileReset == 0),
+    fetch=U1(phase == flash and source == 0), address=fetchAddr#[0..+24],
+    request=if serialValid != 0 { serialCommand } else { data }, progress=serialValid,
+    inhibit=powerWarning | history.pending, miso)
+  serialReply = (ready=flashPort.ready, denied=flashPort.failed, data=flashPort.data)
+  csn = flashPort.csn
+  sck = flashPort.sck
+  mosi = flashPort.mosi
+  dmi = if tileReset == 0 and phase == send { message } else { dm.idle }
+  dmiReady = U1(phase == waitDmi or tileReset != 0)
+  halted = U1(phase == debug) & cpu.debugging
+  dpc = cpu.haltPC
+  snapshot = cpu.snapshot
+  pc = cpu.auto_broadcast_out_insns_0_iaddr
+  retired = cpu.auto_broadcast_out_insns_0_valid & ~cpu.auto_broadcast_out_insns_0_exception
+  release = control#[0]
+  minions = control#[1..+8]
+  // Firmware may prepare the CPU mask while the Garden is held in reset.
+  smolRelease = if control#[0] != 0 { control#[9..+2] } else { 0 }
+  mcuRun = enableMCU
+  mcuAccess = (valid=U1(phase == mcuWait and tileReset == 0), address=line, write=write, data=data)
+
+  // Capture one-cycle Garden events even while the Sage tile reboots.
+  // Each hart keeps its history until its own release is withdrawn.
+  reg started:U2:[ordering="old"] = 0
+  reg faults:U2:[ordering="old"] = 0
+  started = (started | smolRetired) & smolRelease
+  faults = (faults | smolFault) & smolRelease
+  fault = bad
+  const addr = cpu.auto_buffer_out_a_bits_address
+  const value = cpu.auto_buffer_out_a_bits_data
+  const store = cpu.auto_buffer_out_a_bits_opcode == 0
+  const read = cpu.auto_buffer_out_a_bits_opcode == 4
+  const instruction = cpu.auto_buffer_out_a_bits_source == 0
+  const access = cpu.auto_buffer_out_a_valid != 0 and running
+  const mmio = !instruction and addr#[0..+3] == 0 and cpu.auto_buffer_out_a_bits_size == 3 and (read or store)
+  historySlot = addr#[3..+4]
+  clearWarning = U1(access and mmio and store and addr == map.powerWarning) & value#[0]
+  const mail = mmio and addr >> 12 == (map.rpmi >> 12)
+  const work = withMCU and mmio and (addr == map.sageWork or addr == map.sageWork + 8)
+  workAccess = (valid=U1(access and work), write=U1(store), address=addr, mask=255, data=value)
+  mailValid = U1(access and mail)
+  mailWrite = U1(store)
+  mailOffset = addr#[0..+12]
+  mailValue = value
+  if tileReset != 0 {
+    phase = idle
+    waiting = 0
+    result = 1 << 63
+  } elif access {
+    source = cpu.auto_buffer_out_a_bits_source
+    size = cpu.auto_buffer_out_a_bits_size
+    write = U1(store)
+    beat = 0
+    half = 0
+    line = addr
+    phase = reply
+    denied = 0
+    data = 0
+    if instruction and read and cpu.auto_buffer_out_a_bits_size == 6 {
+      if addr == map.sageROM {
+        // lui t0,0x60000 / ld t1,0(t0) / jr t1
+        data = 0x0002b303600002b7
+      } elif addr == 0x800 {
+        // A nonblocking load to x0 can retire early. Fence.i waits for
+        // the resume reply before allowing dret to reach decode.
+        data = 0x0000100f40003003
+      } elif addr >= map.sageSRAM and addr < map.sageSRAM + map.sageSRAMBytes {
+        phase = scratch
+      } elif addr >> 24 == map.flash >> 24 {
+        phase = flash
+      } else {
+        denied = 1
+      }
+    } elif mmio and addr == 0x400 and read and cpu.debugging != 0 {
+      phase = debug
+    } elif mmio and addr == map.sageControl and read {
+      data = if override != 0 { entry } else { map.flash }
+    } elif mmio and addr == map.sageControl + 8 {
+      data = control
+      if store { control = value#[0..+11] }
+    } elif mmio and addr == map.smolStatus and read {
+      data = started | (faults << 8)
+    } elif mmio and addr == map.chipResetCause and read {
+      data = history.chip
+    } elif mmio and addr == map.powerWarning {
+      data = history.pending | (powerWarning << 1)
+    } elif mmio and addr == map.flashCommand {
+      if store {
+        data = value
+        phase = flash
+      } else { data = result }
+    } elif withProgress and mmio and addr >> 5 == map.progress >> 5 {
+      data = value
+      phase = progressWait
+    } elif mmio and read and addr >= map.resetHistory and addr < map.resetHistory + 13*8 {
+      data = history.record
+    } elif withMCU and mmio and addr == map.mcuControl {
+      data = enableMCU
+      if store { enableMCU = value#[0] }
+    } elif work {
+      data = workReply.data
+      denied = workReply.denied
+      if workReply.denied != 0 { bad = 1 }
+    } elif withMCU and mmio and addr >= map.mcuSRAM and addr < map.mcuSRAM + map.mcuSRAMBytes {
+      data = value
+      phase = mcuWait
+    } elif mmio and addr >> 10 == (map.sageDMI >> 10) {
+      message = (address=addr#[3..+7], data=value#[0..+32], op=if store { 2 } else { 1 })
+      phase = send
+    } elif mail {
+      data = mailData
+      denied = mailError
+    } else {
+      denied = 1
+      bad = 1
+    }
+  } elif phase == progressWait and progressResult.ready != 0 {
+    data = progressResult.data
+    denied = progressResult.denied
+    if progressResult.denied != 0 { bad = 1 }
+    phase = reply
+  } elif phase == mcuWait and mcuReply.ready != 0 {
+    data = mcuReply.data
+    denied = mcuReply.denied
+    if mcuReply.denied != 0 { bad = 1 }
+    phase = reply
+  } elif phase == scratch and cpu.auto_buffer_in_a_ready != 0 {
+    phase = scratchWait
+  } elif phase == scratchWait and cpu.auto_buffer_in_d_valid != 0 {
+    data#[(half << 5)..+32] = cpu.auto_buffer_in_d_bits_data
+    phase = if half == 0 { scratch } else { reply }
+    half ^= 1
+  } elif phase == flash and flashPort.ready != 0 {
+    if source == 0 {
+      data = flashPort.data
+      denied = flashPort.failed
+      if flashPort.failed != 0 { bad = 1 }
+    } else {
+      result = if flashPort.failed != 0 { 1 << 63 } else { flashPort.data }
+    }
+    phase = reply
+  } elif phase == debug and resume != 0 {
+    phase = reply
+  } elif phase == send and dmiAccept != 0 {
+    phase = waitDmi
+  } elif phase == waitDmi and dmiReply.valid != 0 {
+    data = dmiReply.data
+    denied = dmiReply.failed
+    phase = reply
+  } elif phase == reply and cpu.auto_buffer_out_d_ready != 0 {
+    if source != 0 or beat == 7 {
+      phase = idle
+    } else {
+      wrap beat += 1
+      if line >> 24 == map.flash >> 24 { phase = flash }
+      elif line >= map.sageSRAM and line < map.sageSRAM + map.sageSRAMBytes { phase = scratch }
+      elif line == 0x800 and beat == 0 { data = 0x0000006f7b200073 }
+      elif line == map.sageROM and beat == 0 { data = 0x0000006f00030067 }
+      else { data = 0x0000006f0000006f }
+    }
+  }
+}

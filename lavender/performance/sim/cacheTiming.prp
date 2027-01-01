@@ -1,0 +1,241 @@
+const cfg         = import("../common/pyrope/XSConfig")
+const line        = import("../cache/pyrope/Line")
+const instruction = import("../cache/pyrope/ICache.ICache")
+const data        = import("../cache/pyrope/DCache.DCache")
+const scalar      = import("../mem/pyrope/ScalarAccess")
+
+// Preinstall two lines. The requested word spans the instruction metadata
+// banks. The two data probes touch adjacent doublewords on distinct lines.
+mod warm<C>(clock:Clock, fenceI:U1=0, install:U1, reset:Reset, run:U1, second:U1) -> (conflict:U1@[], fetch:U1@[], load:U1@[], value:U32@[]) {
+  const fill:line.Block = (bits=if second != 0 { 0x5678 } else { 0x1234 << 496 }, corrupt=0, key=(C.resetVector >> 6) + second, valid=install)
+  mut predicted:[2]line.Query = nil
+  predicted[0] = line.idle
+  predicted[1] = line.idle
+  const i                  = instruction<C>(predicted, clock, reset, run, fenceI, cancel=fenceI, drop=line.idle, fill, pc=C.resetVector + 62)
+  const mem:scalar.Request = (address=C.resetVector + 16, command=0, compare=0, data=0, size=3, store=0)
+  mut reads:[2]line.Read = nil
+  reads[0] = (address=C.resetVector, age=0, covered=0, size=3, valid=run)
+  reads[1] = (address=C.resetVector + 72, age=1, covered=0, size=3, valid=run)
+  const d = data<C>(
+    clock,
+    reset,
+    run,
+    enable=1,
+    injectFault=0,
+    drop=line.idle,
+    fill,
+    offer=fill.valid,
+    sample=reads,
+    upcoming=(key=(C.resetVector >> 6) + install, valid=U1(run == 0 and second == 0)),
+    probe=0,
+    serial=run,
+    mem,
+    reads,
+    update=line.noUpdate,
+  )
+  fetch    = i.ready
+  load     = d.commit.ready
+  conflict = d.conflict
+  value    = i.packet#[0..+32]
+}
+pub mod cacheTiming(
+  clock:Clock,
+  fenceI:U1=0,
+  reset:Reset,
+  install:U1,
+  second:U1,
+  run:U1,
+) -> (conflict:U2@[], fast:U2@[], slow:U2@[], x:U32@[], y:U32@[]) {
+  const fastC = cfg.params(iSets=8, sets=8, loadPipelineWidth=2, prefetch=false)
+  const slowC = cfg.params(iSets=8, sets=8, loadPipelineWidth=2, prefetch=false, iCycles=3, dCycles=4, iMetaBanks=4, iBanks=4, dBanks=4)
+  const a     = warm<C=fastC>(clock, fenceI, install, reset, run, second)
+  const b     = warm<C=slowC>(clock, fenceI, install, reset, run, second)
+  fast     = (a.load << 1) | a.fetch
+  slow     = (b.load << 1) | b.fetch
+  conflict = (b.conflict << 1) | a.conflict
+  x        = a.value
+  y        = b.value
+}
+test cacheTiming.stages {
+  mut d = cacheTiming
+  tick 9 {
+    d.reset   = clock == 0
+    d.install = U1(clock == 2 or clock == 3)
+    d.second  = U1(clock == 3)
+    d.run     = U1(clock >= 4)
+    step
+    if clock == 4 {
+      assert(d.fast == 1 and d.x == 0x56781234 and d.slow == 0)
+    }
+    if clock >= 5 {
+      assert(d.fast == 3 and d.x == 0x56781234 and d.conflict == 2)
+    }
+    if clock == 5 {
+      assert(d.slow == 0)
+    }
+    if clock == 6 {
+      assert(d.slow == 1 and d.y == 0x56781234)
+    }
+    if clock >= 7 {
+      assert(d.slow == 3)
+    }
+  }
+}
+
+// A preview at +24 only reads bytes 64..87 from line one. A redirect
+// to +64 needs all eight banks even when both line tags are hits.
+pub mod previewWindow(clock:Clock, reset:Reset, run:U1, install:U1, second:U1, redirect:U1, align:U1) -> (bytes:U7@[], last:U16@[], ready:U1@[]) {
+  const C               = cfg.params(iSets=8, prefetch=false)
+  const fill:line.Block = (bits=if second != 0 { 0xabcd << 496 } else { 0x1234 << 496 }, corrupt=0, key=(C.resetVector >> 6) + second, valid=install)
+  mut predicted:[2]line.Query = nil
+  predicted[0] = line.idle
+  predicted[1] = line.idle
+  const pc = C.resetVector + if redirect != 0 { 64 } else { 24 }
+  const i  = instruction<C>(predicted, clock, reset, run, drop=line.idle, fill, pc, preview=if align != 0 { pc } else { C.resetVector + 24 }, lookahead=1)
+  ready = i.ready
+  bytes = i.available
+  last  = i.packet#[496..+16]
+}
+
+test previewWindow.redirect {
+  mut d = previewWindow
+  tick 9 {
+    d.reset    = clock == 0
+    d.install  = U1(clock == 2 or clock == 3)
+    d.second   = U1(clock == 3)
+    d.run      = U1(clock >= 4)
+    d.redirect = U1(clock >= 6)
+    d.align    = U1(clock >= 7)
+    step
+    if clock == 5 {
+      assert(d.ready == 1 and d.bytes == 40)
+    }
+    if clock == 6 {
+      assert(d.ready == 0)
+    }
+    if clock == 7 {
+      assert(d.ready == 1 and d.bytes == 64 and d.last == 0xabcd)
+    }
+  }
+}
+
+pub mod hintPipe(clock:Clock, reset:Reset, offer:U1, cancel:U1, block:U1, index:U4) -> (accept:U1@[], allocated:U1@[]) {
+  const C = cfg.params(iSets=8, prefetch=true)
+  mut predicted:[2]line.Query = nil
+  predicted[0] = (key=(C.resetVector >> 6) + index, valid=offer)
+  predicted[1] = line.idle
+  const drop:line.Query = (key=1, valid=block)
+  const fill:line.Block = (bits=0, corrupt=0, key=0, valid=0)
+  const i               = instruction<C>(predicted, clock, reset, cancel, run=1, drop, fill, pc=C.resetVector, fetchValid=0)
+  reg sampled:U2 = nil
+  allocated = sampled#[0]
+  accept    = sampled#[1]
+  sampled   = (i.pfReady << 1) | i.prefetch
+}
+
+test hintPipe.backpressure {
+  mut d = hintPipe
+  tick 13 {
+    d.reset  = clock == 0
+    d.cancel = U1(clock == 3 or clock == 11)
+    d.offer  = U1(clock == 1 or clock == 2 or clock == 4 or clock == 5 or clock == 9)
+    d.block  = U1(clock == 6 or clock == 7)
+    d.index  = clock
+    step
+    if clock > 0 {
+      assert(d.allocated == U1(clock == 8 or clock == 9))
+      assert(d.accept == U1(clock != 3 and clock != 6 and clock != 7 and clock != 11))
+    }
+  }
+}
+
+// Replay the first two cold widealu demands. Only the return order
+// differs. All fills use the three-cycle spacing observed at io_resp.
+pub mod coldFill(clock:Clock, reset:Reset, install:U1, index:U4, second:U1) -> (hit:U1@[], low:U4@[]) {
+  const C               = cfg.standard
+  const fill:line.Block = (bits=index, corrupt=0, key=(C.resetVector >> 6) + index, valid=install)
+  mut predicted:[2]line.Query = nil
+  predicted[0] = line.idle
+  predicted[1] = line.idle
+  const i = instruction<C>(predicted, clock, reset, run=1, drop=line.idle, fill, pc=C.resetVector + second*64)
+  reg sample:U5 = nil
+  hit    = sample#[4]
+  low    = sample#[0..+4]
+  sample = (i.ready << 4) | i.packet#[0..+4]
+}
+
+test coldFill.ordering {
+  mut d = coldFill
+  // In-order control followed by the native victim refill sequence
+  // 0, 5, 6, 7, 4, 1. Cycle 6 is four clocks before first decode.
+  tick 48 {
+    const t = clock%24
+    d.reset   = t == 0
+    d.second  = U1(t >= 8)
+    d.install = U1(t >= 6 and t%3 == 0)
+    const n = (if t < 6 { 0 } else { (t - 6)/3 })#[0..+3]
+    d.index = if clock < 24 or n == 0 { n } elif n == 5 { 1 } elif n == 4 { 4 } else { n + 4 }
+    step
+    if t > 1 and t <= 7 {
+      assert(d.hit == U1(t == 7))
+    }
+    const ready = if clock < 24 { 10 } else { 22 }
+    if t >= 9 and t <= ready {
+      assert(d.hit == U1(t == ready))
+      if t == ready {
+        assert(d.low == 1)
+      }
+    }
+  }
+}
+
+test cacheTiming.fenceI {
+  mut d = cacheTiming
+  tick 18 {
+    d.reset   = clock == 0
+    d.install = U1(clock == 2 or clock == 3 or clock == 11 or clock == 12)
+    d.second  = U1(clock == 3 or clock == 12)
+    d.run     = U1(clock >= 4)
+    d.fenceI  = U1(clock == 7)
+    step
+    if clock == 6 or clock == 17 {
+      assert(d.fast#[0] == 1 and d.slow#[0] == 1)
+      assert(d.x == 0x56781234 and d.y == d.x)
+    }
+    if clock >= 8 and clock < 11 {
+      assert(d.fast#[0] == 0 and d.slow#[0] == 0)
+    }
+  }
+}
+
+// Odd set followed by an even set at the next physical metadata row.
+// Snoop the second set while the first is a retained way hit.
+pub mod oddWindow(clock:Clock, reset:Reset, run:U1, install:U1, second:U1, snoop:U1) -> (bits:U32@[], ready:U1@[]) {
+  const C               = cfg.standard
+  const key             = (C.resetVector >> 6) + 1
+  const fill:line.Block = (bits=if second != 0 { 0x5678 } else { 0x1234 << 496 }, corrupt=0, key=key + second, valid=install)
+  mut predicted:[2]line.Query = nil
+  predicted[0] = line.idle
+  predicted[1] = line.idle
+  const i = instruction<C>(clock, reset, run, predicted, drop=(key=key + 1, valid=snoop), fill, pc=C.resetVector + 126)
+  ready = i.ready
+  bits  = i.packet#[0..+32]
+}
+
+test oddWindow.invalidate {
+  mut d = oddWindow
+  tick 13 {
+    d.reset   = clock == 0
+    d.install = U1(clock == 2 or clock == 3)
+    d.second  = U1(clock == 3)
+    d.run     = U1(clock >= 4)
+    d.snoop   = U1(clock == 8)
+    step
+    if clock == 6 or clock == 7 {
+      assert(d.ready == 1 and d.bits == 0x56781234)
+    }
+    if clock >= 8 {
+      assert(d.ready == 0)
+    }
+  }
+}

@@ -1,0 +1,115 @@
+const line   = import("Line")
+const encode = import("DataECC.encode")
+
+// Pack four SECDED-protected words per D-cache row. I-cache ways
+// are separate arrays with parity and configurable high padding.
+comb protect<width, packed, ecc, codeBits>(payload:Unsigned(bits=width)) -> (code:Unsigned(bits=codeBits)) {
+  if !ecc {
+    code = payload
+  } elif packed {
+    comptime const h = std.clog2(width) + 1
+    code = encode<H=h, N=width>(data=payload)
+  } else {
+    code = (payload#^[..] << width) | payload
+  }
+}
+
+mod Bank<S, W, width, extra, packed, ecc, codeBits>(
+  clock:Clock,
+  address:Unsigned(bits=std.clog2(S)),
+  other:Unsigned(bits=std.clog2(S)),
+  dst:Unsigned(bits=std.clog2(S)),
+  write:Unsigned(bits=W),
+  value:Unsigned(bits=width),
+) -> (errors:Unsigned(bits=W)@[], more:Unsigned(bits=W)@[], next:Unsigned(bits=W*width)@[], q:Unsigned(bits=W*width)@[]) {
+  // XiangShan's packed data SRAM has a bit write mask. The controller
+  // drives each codeword as a group, including its ECC bits.
+  comptime const lanes = if packed { W*codeBits } else { 1 }
+  reg rows:[S]Unsigned(bits=W*codeBits):[wensize=lanes] = nil
+  const prior = rows[address]
+  next = 0
+  more = 0
+  const incoming = protect<codeBits=codeBits, ecc=ecc, packed=packed, width=width>(payload=value)
+  for w in 0..<W {
+    const bits = prior#[w*codeBits..+codeBits]
+    const data = bits#[0..<width]
+    q#[w*width..+width] = data
+    errors#[w]          = U1(bits != protect<codeBits=codeBits, ecc=ecc, packed=packed, width=width>(payload=data))
+    if write#[w] != 0 {
+      rows[dst]#[w*codeBits..+codeBits] = incoming
+    }
+  }
+  if extra {
+    reg second:Unsigned(bits=std.clog2(S)) = nil
+    const bits = rows[second]
+    second = other
+    next   = bits#[0..<width]
+    more   = U1(bits != protect<codeBits=codeBits, ecc=ecc, packed=packed, width=width>(payload=next))
+  }
+}
+
+pub mod L1Data<S, W, P, banks, packed, extra, ecc, padding>(
+  clock:Clock,
+  rows:[P]Unsigned(bits=std.clog2(S)),
+  early:[P]line.Read,
+  samplePair:U1=0,
+  exclusive:U1,
+  split:U6,
+  valid:Unsigned(bits=P),
+  dst:Unsigned(bits=std.clog2(S)),
+  write:Unsigned(bits=W),
+  data:U512,
+) -> (
+  selected:[banks]Unsigned(bits=std.clog2(S))@[],
+  bad:Unsigned(bits=W*banks)@[],
+  lines:Unsigned(bits=W*512)@[],
+  more:Unsigned(bits=W*banks)@[],
+  second:Unsigned(bits=W*512)@[],
+) {
+  comptime const width    = 512/banks
+  comptime const group    = if packed { W } else { 1 }
+  comptime const check    = if !ecc { 0 } elif packed { std.clog2(width) + 2 } else { 1 }
+  comptime const codeBits = width + check + padding
+  lines  = 0
+  second = 0
+  mut masks:[P]Unsigned(bits=banks) = 0
+  for j in 0..<P {
+    masks[j] = line.banks<N=banks>(offset=early[j].address#[0..+6], size=early[j].size)
+    if packed and (j == 1 or j == 2) and samplePair != 0 {
+      masks[j] |= line.banks<N=banks>(offset=early[j].address#[0..+6] ^ 16, size=3)
+    }
+  }
+  // One address register per physical bank. A refill or full-line
+  // update wins, otherwise use the oldest request touching the bank.
+  for i in 0..<banks {
+    reg request:Unsigned(bits=std.clog2(S)) = nil
+    selected[i] = request
+    mut age:U17                             = if valid#[0] != 0 and masks[0]#[i] != 0 { 0 } else { 65536 }
+    mut address:Unsigned(bits=std.clog2(S)) = rows[0]
+    for j in 1..<(P - 1) {
+      const wins = exclusive == 0 and masks[j]#[i] != 0 and early[j].age < age
+      if !extra and valid#[j] != 0 and (if packed { wins } else { i < split }) {
+        age     = early[j].age
+        address = rows[j]
+      }
+    }
+    for k in 0..<(W/group) {
+      const ram = Bank<S=S, W=group, codeBits=codeBits, ecc=ecc, extra=extra, packed=packed, width=width>(
+        address=request,
+        clock,
+        dst,
+        other=rows[1],
+        value=data#[i*width..+width],
+        write=write#[k*group..+group],
+      )
+      for w in 0..<group {
+        bad#[(k*group + w)*banks + i]  = ram.errors#[w]
+        more#[(k*group + w)*banks + i] = ram.more#[w]
+        comptime const start = (k*group + w)*512 + i*width
+        lines#[start..+width]  = ram.q#[w*width..+width]
+        second#[start..+width] = ram.next#[w*width..+width]
+      }
+    }
+    request = address
+  }
+}

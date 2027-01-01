@@ -1,0 +1,163 @@
+const dm = import("../soc/Debug")
+const control = import("../soc/Controller.Controller")
+const tap = import("../lavender/performance/cache/pyrope/L2Tap")
+
+// Exercise the serial TAP pins against Rocket's actual debug trap and dret.
+// Each TCK uses four low and four high cycles of the service clock.
+pub mod Probe(clock:Clock, reset:Reset, enable:U1) -> (
+  status:U32@[], savedPC:U64@[], halted:U1@[], booted:U1@[], error:U1@[], owned:U1@[],
+) {
+  reg elapsed:U13:[ordering="old"] = 0
+  wrap elapsed += 1
+  const n = elapsed >> 3
+  const frame = if n >= 32 { (n - 32)/48 } else { 0 }
+  const bit = if n >= 32 { (n - 32)%48 } else { 0 }
+  const address:[8]U7 = (0x10,0x10,0x11,0x17,4,5,0x10,0)
+  const payload:[8]U32 = (1,9,0,0x003207b1,0,0,0x40000005,0)
+  const op:[8]U2 = (2,2,1,2,1,1,2,0)
+  const f = frame#[0..+3]
+  const tx:U41 = (address[f] << 34) | (payload[f] << 2) | op[f]
+  const header = n < 32
+  const tms = if header { U1(n < 6 or n == 7 or n == 8 or n == 15 or n == 16) }
+              else { U1(frame >= 8 or bit == 0 or bit == 43 or bit == 44) }
+  const shifting = !header and bit >= 3 and bit <= 43
+  const pos = (bit - 3)#[0..+6]
+  const tdi = if header { U1(n == 11 or n == 15) } elif shifting { tx#[pos] } else { 0 }
+  mut pcs:[11]U64 = nil
+  for i in 0..<11 { pcs[i] = 0 }
+  const sys = control(clock, reset, sageReset=U1(frame < 2), hold=0, scanSet=0, scanValid=0,
+    scanPC=0, load=0, index=0, word=0, miso=0, externalEnable=enable,
+    tck=elapsed#[2], tms, tdi, present=0, available=0, stopped=0, resetting=0, pcValid=0, pc=pcs)
+  reg rx:U41:[ordering="old"] = 0
+  reg flags:U32 = 0
+  reg pc:U64 = 0
+  reg stopped:U1 = 0
+  reg ran:U1 = 0
+  reg bad:U1 = 0
+  if shifting and elapsed#[0..+3] == 4 and enable != 0 and frame < 8 {
+    if sys.drive == 0 { bad = 1 }
+    rx#[pos] = sys.tdo
+  }
+  if !header and bit == 44 and frame < 8 {
+    if rx#[0..+2] != 0 { bad = 1 }
+    if frame == 3 { flags = rx#[2..+32] }
+    if frame == 5 { pc#[0..+32] = rx#[2..+32] }
+    if frame == 6 { pc#[32..+32] = rx#[2..+32] }
+  }
+  if sys.sageHalted != 0 { stopped = 1 }
+  if sys.sageRetired != 0 and sys.sagePC == 0x70010000 {
+    if frame < 6 and enable != 0 { bad = 1 }
+    ran = 1
+  }
+  if enable == 0 and (sys.owned | sys.drive | sys.sageHalted) != 0 { bad = 1 }
+  status = flags
+  savedPC = pc
+  halted = stopped
+  booted = ran
+  error = bad
+  owned = sys.owned
+}
+
+test debug.jtag {
+  mut d = Probe
+  tick 3430 {
+    d.reset = clock < 6
+    d.enable = 1
+    step
+  }
+  assert(d.halted != 0 and (d.status & 0x300) == 0x300, "JTAG halt on reset")
+  assert(d.savedPC == 0x70010000 and d.booted != 0, "read dpc then resume Sage")
+  assert(d.error == 0 and d.owned == 0, "clean DMI replies and TAP reset release")
+}
+
+test debug.locked {
+  mut d = Probe
+  tick 3430 {
+    d.reset = clock < 6
+    d.enable = 0
+    step
+  }
+  assert(d.error == 0 and d.booted != 0 and d.savedPC == 0)
+}
+
+pub mod Arbiter(clock:Clock, reset:Reset, claim:U1, op:U2, addr:U7, value:U32, ack:U1,
+                success:U1, externalEnable:U1, running:U1) -> (
+  ext:U1@[], intAck:U1@[], extAck:U1@[], sv:U1@[], jv:U1@[], sd:U32@[], jd:U32@[],
+  stop:U12@[], wake:U12@[], go:U12@[], timeout:U12@[], req:U1@[], write:U1@[], key:U58@[], mask:U64@[], data:U64@[],
+) {
+  mut pcs:[12]U64 = nil
+  for i in 0..<12 { pcs[i] = i + 128 }
+  const cmd:dm.Request = (op=op, address=addr, data=value)
+  const d = dm.Debug<timeout=8>(clock, reset, externalEnable, claim, external=cmd, externalReady=1,
+    internal=cmd, internalReady=ack, present=0xff3, available=0xff3, resetting=0,
+    halted=if running != 0 { 0 } else { 16 }, pcValid=16, dpc=pcs,
+    memory=(ready=success, bad=0, bits=0xabcd123456781234))
+  ext = d.owned
+  intAck = d.takeInternal
+  extAck = d.takeExternal
+  sv = d.internalReply.valid
+  sd = d.internalReply.data
+  jv = d.externalReply.valid
+  jd = d.externalReply.data
+  stop = d.halt
+  go = d.resume
+  wake = d.wake
+  timeout = d.timedOut
+  req = d.request.valid
+  write = d.request.write
+  key = d.request.key
+  mask = d.request.mask
+  data = d.request.bits#[32..+64]
+}
+
+test debug.priority {
+  mut d = Arbiter
+  tick 34 {
+    d.reset = clock < 2
+    d.externalEnable = U1(clock < 26)
+    d.claim = U1(clock >= 6)
+    d.ack = U1(clock < 5 or clock >= 12)
+    d.success = 0
+    d.running = U1(clock != 15 and clock != 16)
+    d.op = if clock == 4 or clock == 8 or clock == 14 { 1 }
+           elif clock == 2 or clock == 6 or clock == 10 or clock == 16 or clock == 18 { 2 } else { 0 }
+    d.addr = if clock == 4 { 0x11 } else { 0x10 }
+    d.value = if clock == 6 { 0x80040001 } elif clock == 10 { 0x00020001 }
+              elif clock == 16 { 0x40040001 } elif clock == 18 { 0x800b0001 } else { 1 }
+    step
+    if clock >= 6 and clock <= 11 { assert(d.sv == 1 and d.sd != 0, "preserve unread Sage response") }
+    if clock >= 6 and clock < 26 { assert(d.intAck == 0 and d.ext == 1) }
+    if clock == 8 { assert(d.stop == 16 and d.jv == 1 and d.jd == 0x40001, "select first Minion") }
+    if clock == 14 { assert(d.jd == 0x20001, "reserved Smol slot") }
+    if clock == 16 { assert(d.go == 16 and d.stop == 0) }
+    if clock == 19 { assert(d.stop == 0x800) }
+    if clock >= 27 { assert(d.ext == 0 and d.stop == 0 and (d.timeout & 0x800) != 0) }
+  }
+}
+
+test debug.sba {
+  mut d = Arbiter
+  tick 25 {
+    d.reset = clock < 2
+    d.externalEnable = 1
+    d.claim = 1
+    d.ack = 1
+    d.running = 1
+    d.success = U1(clock == 9 or clock == 15)
+    d.op = if clock == 17 or clock == 21 { 1 }
+           elif (clock >= 2 and clock%2 == 0 and clock <= 12 and clock != 8) or clock == 19 { 2 } else { 0 }
+    d.addr = if clock == 2 { 0x10 } elif clock == 4 or clock == 12 or clock == 19 { 0x39 }
+             elif clock == 6 or clock == 17 { 0x3c } else { 0x38 }
+    d.value = if clock == 2 { 1 } elif clock == 4 { 0x80000004 } elif clock == 6 { 0xdeadbeef }
+              elif clock == 10 { 0x140000 } elif clock == 12 { 0x80000000 }
+              elif clock == 19 { 0x70000000 } else { 0 }
+    step
+    if clock >= 6 and clock < 9 {
+      assert(d.req == 1 and d.write == 1 and d.key == 0x2000000 and d.mask == 0xf0 and d.data == 0xdeadbeef)
+    }
+    if clock == 14 { assert(d.req == 1 and d.write == 0) }
+    if clock == 17 { assert(d.jd == 0x56781234) }
+    if clock >= 19 { assert(d.req == 0, "Sage private addresses never reach L2") }
+    if clock == 21 { assert(((d.jd >> 12) & 7) == 2, "SBA address error") }
+  }
+}

@@ -1,0 +1,341 @@
+const cfg    = import("../common/pyrope/XSConfig")
+const line   = import("../cache/pyrope/Line")
+const scalar = import("../mem/pyrope/ScalarAccess")
+const buffer = import("../mem/pyrope/StoreBuffer.StoreBuffer")
+
+pub mod buffered(
+  clock:Clock,
+  reset:Reset,
+  push:U1,
+  pair:U1,
+  tail:U64,
+  pause:U1,
+  done:U1,
+  draining:U1,
+  address:U64,
+  value:U64,
+  size:U2,
+) -> (bad:U1@[], busy:U1@[], empty:U1@[], mask:U64@[], oldest:U64@[], ready:U1@[], result:U64@[]) {
+  const mem:scalar.Request = (compare=0, address=address, store=1, size=size, data=value, command=1)
+  mut reads:[2]line.Read  = nil
+  mut reply:[2]line.Reply = nil
+  mut lookup:[2]U61       = nil
+  for j in 0..<2 {
+    lookup[j] = (0x80000400 >> 3) + j
+    reads[j]  = (address=0x80000400 + 8*j, age=j, covered=0, size=3, valid=1)
+    reply[j]  = (bad=0, data=0x12345678, ready=1)
+  }
+  const sb = buffer<C=cfg.small>(
+    clock,
+    reset,
+    run=1,
+    tailLine=(key=tail#[6..+58], valid=U1(tail != 0)),
+    enable=pause ^ 1,
+    fault=0,
+    drainAll=done | draining,
+    valid=push,
+    mem,
+    fragment=line.noFragment,
+    secondStore=(bits=0xaabbccdd0000, mask=0x3c, valid=pair),
+    done,
+    lookup,
+    reads,
+    reply,
+  )
+  busy   = sb.tailBusy
+  bad    = sb.accept.bad
+  ready  = sb.accept.ready
+  empty  = sb.empty
+  result = sb.result[0].data
+  mask   = sb.update.mask#[0..+64]
+  oldest = sb.drain.address
+}
+test buffered.masked {
+  mut d = buffered
+  d.pair  = 0
+  d.tail  = 0
+  d.pause = 0
+  tick 10 {
+    d.reset    = clock == 0
+    d.draining = 0
+    d.push     = U1(clock >= 1 and clock <= 7)
+    d.done     = U1(clock >= 8)
+    d.address  = if clock == 1 { 0x80000402 } elif clock == 2 { 0x80000403 } elif clock == 3 { 0 } else { 0x80000440 + (clock - 4)*64 }
+    d.value    = if clock == 1 { 0xabcd } else { 0xff }
+    d.size     = U2(clock == 1)
+    step
+    if clock == 1 {
+      assert(d.result == 0x12345678)
+    } elif clock == 2 {
+      assert(d.result == 0xabcd5678)
+    }
+    if clock >= 3 and clock <= 7 {
+      assert(d.result == 0xffcd5678 and d.mask == 0xffff0000 and d.oldest == 0x80000400)
+    }
+    if clock == 3 {
+      assert(d.bad == 1)
+    }
+    if clock == 7 {
+      assert(d.ready == 0)
+    }
+    if clock == 8 {
+      assert(d.oldest == 0x80000440)
+    }
+  }
+}
+
+// A younger line can accept bytes while the earlier drain is stalled.
+// The lookup samples both masks, including on the acknowledgement edge.
+test buffered.inflight {
+  mut d = buffered
+  d.pair  = 0
+  d.tail  = 0
+  d.pause = 0
+  tick 8 {
+    d.reset    = clock == 0
+    d.push     = U1(clock == 1 or clock == 3)
+    d.draining = U1(clock == 2)
+    d.done     = U1(clock == 5)
+    d.address  = if clock == 3 { 0x80000403 } else { 0x80000402 }
+    d.value    = if clock == 1 { 0xabcd } else { 0xfe }
+    d.size     = U2(clock == 1)
+    step
+    if clock == 2 or clock == 3 {
+      assert(d.result == 0xabcd5678)
+    } elif clock == 4 or clock == 5 {
+      assert(d.result == 0xfecd5678)
+    } elif clock >= 6 {
+      assert(d.result == 0xfe345678)
+    }
+  }
+}
+
+pub mod taggedStores(
+  clock:Clock,
+  reset:Reset,
+  push:U1,
+  addr:U64,
+  done:U1,
+  completed:U2,
+  grant:U1,
+  replay:U1,
+) -> (address:U64@[], empty:U1@[], pending:U4@[], sent:U1@[], slot:U2@[]) {
+  const mem:scalar.Request = (address=addr, command=1, compare=0, data=1, size=3, store=1)
+  const lookup:[2]U61      = 0
+  mut reads:[2]line.Read  = nil
+  mut reply:[2]line.Reply = nil
+  for j in 0..<2 {
+    reads[j] = (address=addr, age=j, covered=0, size=3, valid=0)
+    reply[j] = (bad=0, data=0, ready=1)
+  }
+  const q = buffer<C=cfg.small, tagged=true>(
+    clock,
+    reset,
+    done,
+    completed,
+    replay,
+    rejected=0,
+    grant,
+    mem,
+    enable=1,
+    valid=push,
+    run=1,
+    drainAll=1,
+    fault=0,
+    fragment=line.noFragment,
+    lookup,
+    reads,
+    reply,
+  )
+  sent    = q.draining
+  slot    = q.victim
+  pending = q.outstanding
+  address = q.drain.address
+  empty   = q.empty
+}
+
+// Send A then B. A later update to A has to wait for the delayed
+// response even when B completes first.
+test taggedStores.overlap {
+  mut d = taggedStores
+  tick 11 {
+    d.reset     = clock == 0
+    d.push      = U1(clock >= 1 and clock <= 3)
+    d.addr      = if clock == 2 { 0x80000440 } else { 0x80000400 }
+    d.grant     = U1(clock != 2)
+    d.done      = U1(clock == 5 or clock == 6 or clock == 9)
+    d.completed = if clock == 5 { 1 } elif clock == 6 { 0 } else { 2 }
+    d.replay    = 0
+    step
+    if clock == 1 or clock == 2 {
+      assert(d.sent == 1 and d.slot == 0 and d.address == 0x80000400)
+    }
+    if clock == 3 {
+      assert(d.sent == 1 and d.slot == 1 and d.pending == 1)
+    }
+    if clock == 4 {
+      assert(d.pending == 3)
+    }
+    if clock >= 4 and clock < 7 {
+      assert(d.sent == 0)
+    }
+    if clock == 7 {
+      assert(d.sent == 1 and d.slot == 2)
+    }
+    if clock == 10 {
+      assert(d.empty == 1)
+    }
+  }
+}
+
+test taggedStores.missReplay {
+  mut d = taggedStores
+  tick 24 {
+    d.reset     = clock == 0
+    d.addr      = 0x80000400
+    d.push      = U1(clock == 1)
+    d.grant     = 1
+    d.done      = U1(clock == 22)
+    d.completed = 0
+    d.replay    = U1(clock == 3)
+    step
+    if clock > 0 {
+      assert(d.sent == U1(clock == 1 or clock == 19))
+    }
+    if clock >= 2 and clock <= 21 {
+      assert(d.pending == 1)
+    }
+    if clock == 23 {
+      assert(d.empty == 1)
+    }
+  }
+}
+
+// A store at byte 61 retires once, then the suffix owns the port.
+// Probe only the second line while changing the external request.
+test buffered.split {
+  mut d = buffered
+  d.pair  = 0
+  d.tail  = 0
+  d.pause = 0
+  tick 6 {
+    d.reset    = clock == 0
+    d.push     = U1(clock >= 1 and clock <= 3)
+    d.address  = if clock == 1 { 0x800003fd } else { 0x80000408 }
+    d.value    = if clock == 1 { 0x8877665544332211 } else { 0x1234 }
+    d.size     = 3
+    d.draining = 0
+    d.done     = 0
+    step
+    if clock == 2 or clock == 3 {
+      assert(d.ready == 1 and d.bad == 0)
+    } elif clock == 1 {
+      assert(d.ready == 0 and d.empty == 0)
+    }
+    if clock >= 2 {
+      assert(d.result == 0x8877665544, "suffix remains forwardable through second-line allocation")
+    }
+  }
+}
+
+const splitAccess = import("../mem/pyrope/SplitAccess.SplitAccess")
+pub mod protectedStore(
+  clock:Clock,
+  reset:Reset,
+  active:U1,
+  cause:U6,
+  ready:U1,
+  physical:U64,
+) -> (addr:U64@[], issue:U1@[], next:U58@[], second:U1@[], virtual:U64@[], width:U2@[]) {
+  const p = splitAccess(
+    clock,
+    reset,
+    active,
+    cause,
+    ready,
+    physical,
+    buffered=1,
+    address=0x2ffc,
+    size=3,
+    data=0x1122334455667788,
+    fault=0,
+    translated=1,
+    read=0,
+  )
+  addr    = p.addr
+  next    = p.tailLine.key
+  second  = p.tailLine.valid
+  width   = p.width
+  issue   = p.issue
+  virtual = p.virtual
+}
+test protectedStore.crossing {
+  mut d = protectedStore
+  tick 8 {
+    d.reset    = clock == 0
+    d.active   = U1(clock >= 1)
+    d.physical = if clock == 1 or clock == 3 { 0x80009ffc } else { 0x80002000 }
+    d.cause    = if clock == 2 { 15 } else { 0 }
+    d.ready    = U1(clock >= 6)
+    step
+    if clock == 1 or clock == 3 {
+      assert(d.virtual == 0x3000 and d.issue == 0)
+    } elif clock == 2 {
+      assert(d.issue == 0 and d.second == 0 and d.virtual == 0x2ffc)
+    } elif clock == 4 or clock == 5 {
+      assert(d.issue == 1 and d.second == 1 and d.width == 3)
+      assert(d.addr == 0x80009ffc and d.next == 0x80002000 >> 6)
+    } elif clock == 6 {
+      assert(d.issue == 0 and d.second == 0)
+    }
+  }
+}
+
+// The physical page following the split need not be adjacent. Reject an
+// invalid suffix before writing the prefix, then stall a valid second beat.
+test buffered.translated {
+  mut d = buffered
+  d.pair = 0
+  tick 7 {
+    d.reset    = clock == 0
+    d.done     = 0
+    d.draining = 0
+    d.push     = U1(clock == 1 or clock == 2)
+    d.pause    = U1(clock == 3)
+    d.address  = 0x80000ffc
+    d.size     = 3
+    d.value    = 0x1122334455667788
+    d.tail     = if clock == 1 { 0x80001000 } elif clock == 2 { 0x80000400 } else { 0 }
+    step
+    if clock == 1 {
+      assert(d.bad == 1 and d.empty == 1 and d.busy == 0)
+    } elif clock == 2 or clock == 3 {
+      assert(d.busy == 1 and d.ready == 0)
+    } elif clock >= 5 {
+      assert(d.busy == 0 and d.result == 0x11223344)
+    }
+  }
+}
+
+test buffered.youngerBytes {
+  mut d = buffered
+  tick 6 {
+    d.reset    = clock == 0
+    d.push     = U1(clock == 1 or clock == 2)
+    d.pair     = d.push
+    d.pause    = U1(clock == 1)
+    d.draining = 0
+    d.done     = 0
+    d.tail     = 0
+    d.address  = 0x80000400
+    d.value    = 0x1122334455667788
+    d.size     = 3
+    step
+    if clock == 2 {
+      assert(d.result == 0x12345678)
+    }
+    if clock >= 3 {
+      assert(d.result == 0x1122aabbccdd7788)
+    }
+  }
+}

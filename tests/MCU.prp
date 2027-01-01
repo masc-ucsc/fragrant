@@ -1,0 +1,302 @@
+const controller = import("../soc/Controller.Controller")
+const app = import("../mcu/MCU.MCU")
+const io = import("../soc/MMIO")
+const work = import("../soc/Work.Work")
+
+// Sage copies three doublewords from its own SRAM, verifies each, then
+// runs the application MCU with the entire Garden held in reset.
+pub mod Pair(clock:Clock, reset:Reset, warm:U1, illegal:U2, liveRead:U1) -> (
+  running:U1@[], halted:U1@[], mcuPC:U64@[], active:U1@[], sagePC:U64@[],
+  finished:U1@[], bad:U1@[], denied:U1@[],
+) {
+  // Negative cases store to Sage control or load just outside either SRAM edge.
+  const base = if illegal == 1 { 0x600002b7 } elif illegal == 3 { 0x710002b7 } else { 0x710102b7 }
+  const access = if illegal == 1 { 0x0062b423 } elif illegal == 2 { 0x0002b503 }
+                 elif illegal == 3 { 0xff82b503 } else { 0xfe62bc23 }
+  const image:[64]U32 = (
+    // t0 = control, t2 = DMI, s0 = Sage SRAM, s1 = MCU SRAM.
+    0x600002b7, 0x600013b7, 0x70000437, 0x710004b7,
+    0x0c043303, 0x0064b023, 0x0004b503, 0x00a31063,
+    0x0c843303, 0x0064b423, 0x0084b503, 0x00a31063,
+    0x0d043303, 0x0064b823, 0x0104b503, 0x00a31063,
+    // Enable DM and release only the MCU. Wait for its loop.
+    0x00100313, 0x0863b023, 0x0062bc23, 0x0182b503, 0x00a31063,
+    0x07800313, 0xfff30313, 0xfe031ee3,
+    // Halt hart index 12 and poll allhalted.
+    0x800c0337, 0x00130313, 0x0863b023, 0x0883b303, 0x20037313, 0xfe030ce3,
+    // Read DPC. Only a successful local load reaches 0x71000014.
+    0x00320337, 0x7b130313, 0x0a63bc23, 0x0203b303, 0x01448513, 0x00a31063,
+    // Inspect the last SRAM word. The MCU stored its architectural ID.
+    0x71010537, 0xff853303, 0x03000513, 0x00a31063,
+    // Resume, then spin at byte 172.
+    0x400c0337, 0x00130313, 0x0863b023, 0x0000006f, 0,0,0,0,
+    // MCU reads its own store via ld a0,-8(t0). A mismatch spins at byte 16.
+    base, 0xf1402373, access, 0xff82b503, 0x00a31063, 0x0000006f,
+    0,0,0,0,0,0,0,0,0,0)
+  reg n:U7:[ordering="old"] = 0
+  const load = U1(n < 64)
+  // Replace the delay with an illegal live inspection via ld a0,0(s1).
+  const word = if liveRead != 0 and n == 21 { 0x0004b503 } else { image[n#[0..+6]] }
+  mut pcs:[11]U64 = nil
+  for i in 0..<11 { pcs[i] = 0 }
+  const c = controller<withMCU=true, sba=false>(clock, reset, sageReset=warm,
+    hold=load, scanSet=load, scanValid=1, scanPC=0x70000000, load,
+    index=n, word, miso=0, externalEnable=0, tck=0, tms=1, tdi=0,
+    present=0, available=0, stopped=0, resetting=0, pcValid=0, pc=pcs)
+  if c.loaded != 0 { wrap n += 1 }
+  running = c.mcuRun
+  halted = c.mcuHalted
+  active = c.mcuRetired
+  mcuPC = c.mcuPC
+  sagePC = c.sagePC
+  finished = U1(c.sageRetired != 0 and c.sagePC == 0x700000ac)
+  bad = c.fault | c.release | U1(c.timedOut != 0 or c.minions != 0 or c.smolRelease != 0)
+  denied = c.mcuFault
+}
+
+test mcu.boot {
+  mut d = Pair
+  mut started:U1 = 0
+  mut parked:U1 = 0
+  mut done:U1 = 0
+  mut resumed:U1 = 0
+  mut warmCycles:U5 = 0
+  tick 5000 {
+    d.reset = clock < 8
+    d.warm = resumed
+    d.illegal = 0
+    d.liveRead = 0
+    step
+    if clock >= 8 {
+      assert(d.bad == 0 and d.denied == 0, "MCU boot or debug fault")
+      if d.running == 0 { assert(d.active == 0 and started == 0, "MCU release is independent of Sage reset") }
+      if d.active != 0 and started == 0 {
+        assert(d.mcuPC == 0x71000000, "first MCU retirement in local SRAM")
+        started = 1
+      }
+      if d.halted != 0 { parked = 1 }
+      if d.finished != 0 { done = 1 }
+      if done != 0 and parked != 0 and d.halted == 0 and d.active != 0 and d.mcuPC == 0x71000014 {
+        if warmCycles >= 12 { break }
+        resumed = 1
+      }
+      if d.warm != 0 { wrap warmCycles += 1 }
+    }
+  }
+  assert(started != 0 and warmCycles >= 12 and d.active != 0, "Sage verified DPC and MCU SRAM and resumed the worker")
+}
+
+test mcu.isolation {
+  mut d = Pair
+  mut rejected:U1 = 0
+  tick 6144 {
+    d.reset = clock%2048 < 8
+    d.warm = 0
+    d.illegal = if clock < 2048 { 1 } elif clock < 4096 { 2 } else { 3 }
+    d.liveRead = 0
+    step
+    if clock%2048 < 8 { rejected = 0 }
+    elif rejected == 0 {
+      assert(d.bad == 0, "the MCU must not change Sage control")
+      if d.running != 0 and d.denied != 0 { rejected = 1 }
+    }
+    if clock%2048 == 2047 { assert(rejected != 0, "forbid Sage control and both sides of MCU SRAM") }
+  }
+}
+
+test mcu.busy {
+  mut d = Pair
+  tick 2500 {
+    d.reset = clock < 8
+    d.warm = 0
+    d.illegal = 0
+    d.liveRead = 1
+    step
+    if clock >= 8 and d.bad != 0 { break }
+  }
+  assert(d.running != 0 and d.halted == 0 and d.bad != 0 and d.denied == 0, "deny live inspection by Sage")
+}
+
+// Preload once, halt on release, resume, reset only the MCU and boot
+// the same image again. A reset must discard the old instruction stream.
+pub mod Restart(clock:Clock, reset:Reset, run:U1, arm:U1, resume:U1) ->
+    (loaded:U1@[], parked:U1@[], active:U1@[], pc:U64@[], bad:U1@[]) {
+  // csrr t0,mcause / li t1,30 / bne t0,t1,. / j .
+  reg n:U2:[ordering="old"] = 0
+  const a = app(clock, reset, run, halt=0, resume, resetHalt=arm,
+    host=(valid=U1(n < 2), write=1, address=0x71000000 + 8*n,
+      data=if n == 0 { 0x01e00313342022f3 } else { 0x0000006f00629063 }))
+  if a.reply.ready != 0 { wrap n += 1 }
+  loaded = U1(n == 2)
+  parked = a.halted
+  active = U1(a.retired != 0 and a.pc >= 0x71000000)
+  pc = if a.halted != 0 { a.dpc } else { a.pc }
+  bad = a.reply.denied | a.fault
+}
+
+test mcu.reset_halt {
+  mut a = Restart
+  mut entry:U2 = 0
+  mut checked:U2 = 0
+  tick 1000 {
+    a.reset = clock < 6
+    a.run = U1((clock >= 80 and clock < 500) or clock >= 520)
+    a.arm = U1(clock < 80)
+    a.resume = U1(clock >= 260 and clock < 300)
+    step
+    if clock >= 80 {
+      assert(a.loaded == 1 and a.bad == 0, "restart must preserve local SRAM")
+      if clock < 260 { assert(a.active == 0, "halt before MCU firmware") }
+      if clock == 250 { assert(a.parked == 1 and a.pc == 0x71000000, "halt on release at MCU entry") }
+      if a.active != 0 and a.pc == 0x71000000 { wrap entry += 1 }
+      if a.active != 0 and a.pc == 0x7100000c { checked |= if clock < 500 { 1 } else { 2 } }
+      if clock >= 500 and clock < 520 { assert(a.active == 0 and a.parked == 0) }
+    }
+  }
+  assert(entry == 2 and a.parked == 0, "both launches must execute the entry instruction once")
+  assert(checked == 3, "Sage launch cause must survive debug and reload on MCU restart")
+}
+
+// The next device page uses a delayed response. Check that the MCU holds
+// both requests until completion and that a rejected load never writes.
+pub mod DeviceBoot(clock:Clock, reset:Reset, absent:U1) ->
+    (count:U2@[], done:U1@[], denied:U1@[], mismatch:U1@[]) {
+  // lui t0,0x61002 / ld t1,0(t0) / sd t1,8(t0) / j .
+  const image:[2]U64 = (0x0002b303610022b7, 0x0000006f0062b423)
+  reg n:U2:[ordering="old"] = 0
+  reg seen:U2:[ordering="old"] = 0
+  reg delay:U3:[ordering="old"] = 0
+  reg error:U1 = 0
+  const ready = U1(delay == 5 or absent != 0)
+  const pattern = 0x1234abcd4321fedc
+  const a = app(clock, reset, run=U1(n == 2), halt=0, resume=0, resetHalt=0,
+    host=(valid=U1(n < 2), write=1, address=0x71000000 + n*8, data=image[n#[0]]),
+    deviceReply=(ready=ready, denied=absent, data=pattern))
+  if a.reply.ready != 0 { wrap n += 1 }
+  const r = a.device
+  if r.valid != 0 {
+    if r.address != 0x61002000 + 8*seen or r.mask != 255 or r.write != seen or
+       (r.write != 0 and r.data != pattern) { error = 1 }
+    if ready != 0 {
+      wrap seen += 1
+      delay = 0
+    } else { wrap delay += 1 }
+  } elif delay != 0 { error = 1 }
+  count = seen
+  done = U1(a.retired != 0 and a.pc == 0x7100000c)
+  denied = a.fault
+  mismatch = error | a.reply.denied
+}
+
+test mcu.mmio {
+  mut a = DeviceBoot
+  mut success:U1 = 0
+  tick 1200 {
+    a.reset = clock%600 < 6
+    a.absent = U1(clock >= 600)
+    step
+    if clock%600 >= 6 {
+      assert(a.mismatch == 0, "MMIO payload, mask and address held through device stalls")
+      if a.absent == 0 {
+        assert(a.denied == 0, "valid peripheral transfer")
+        if a.done != 0 { success = 1 }
+      } elif a.denied != 0 { break }
+    }
+    if clock == 599 { assert(success == 1 and a.count == 2, "one device read followed by one write") }
+  }
+  assert(a.denied == 1 and a.count == 1, "unmapped device access denied")
+}
+
+pub mod Pins(clock:Clock, reset:Reset, address:U32, write:U1, mask:U8) ->
+    (forward:U1@[], denied:U1@[], out:U32@[], enable:U32@[], value:U64@[]) {
+  const g = io.GPIO(clock, reset, pins=0x1234,
+    request=(valid=1, write=write, address=address, mask=mask, data=0x1234567887654321))
+  forward = g.forward.valid
+  denied = g.reply.denied
+  value = g.reply.data
+  out = g.out
+  enable = g.enable
+}
+
+test mcu.gpio {
+  mut p = Pins
+  tick 10 {
+    p.reset = clock < 2
+    p.address = if clock == 3 or clock == 4 { 0x61000004 }
+                elif clock == 5 or clock == 6 { 0x61000008 }
+                elif clock == 7 { 0x6100000c } elif clock == 9 { 0x61001000 }
+                else { 0x61000000 }
+    p.write = U1(clock != 4 and clock != 8 and clock != 9)
+    p.mask = if clock == 3 or clock == 4 { 240 } elif clock == 5 { 255 } else { 15 }
+    step
+    if clock >= 2 {
+      assert(p.forward == U1(clock == 9), "keep the GPIO page local")
+      assert(p.denied == U1(clock == 2 or clock == 5 or clock == 7 or clock == 9),
+        "deny writes to inputs, wide stores, unknown registers and absent devices")
+    }
+    if clock == 4 { assert(p.value == 0x1234567800000000 and p.out == 0x12345678) }
+    if clock == 5 { assert(p.enable == 0, "bad width cannot change direction") }
+    if clock == 8 { assert(p.value == 0x1234 and p.enable == 0x87654321) }
+  }
+}
+
+// Capture the access result on the accepting edge, before the mailbox
+// advances to its next state. IRQs reflect the new state after that edge.
+pub mod Messages(clock:Clock, reset:Reset, run:U1, address:U32, write:U1,
+    mask:U8, data:U64, answer:U1, value:U64, poll:U1) ->
+    (appDenied:U1@[], sageDenied:U1@[], appData:U64@[], sageData:U64@[],
+     forwarded:U1@[], sageIRQ:U1@[], appIRQ:U1@[]) {
+  const w = work(clock, reset, run,
+    app=(valid=1, write=write, mask=mask, data=data, address=address),
+    sage=(valid=1, write=answer, mask=255, data=value, address=if poll != 0 { 0x60000020 } else { 0x60000028 }),
+    downstream=(ready=1, denied=0, data=0xfeed))
+  reg a:io.Reply:[ordering="old"] = io.absent
+  reg s:io.Reply:[ordering="old"] = io.absent
+  a = w.appReply
+  s = w.sageReply
+  appDenied = a.denied
+  sageDenied = s.denied
+  appData = a.data
+  sageData = s.data
+  forwarded = w.forward.valid
+  sageIRQ = w.sageIRQ
+  appIRQ = w.appIRQ
+}
+
+test mcu.work {
+  mut m = Messages
+  tick 21 {
+    m.reset = clock < 2
+    m.run = U1(clock != 14 and clock != 19)
+    m.address = if clock == 2 { 0x61001010 } elif clock == 20 { 0x61002000 }
+                elif clock == 7 or clock == 10 or clock == 11 or clock == 12 { 0x61001000 }
+                else { 0x61001008 }
+    m.mask = if clock == 3 { 15 } else { 255 }
+    m.write = U1(clock != 7 and clock != 9 and clock != 12 and clock != 18 and clock != 20)
+    m.data = if clock == 4 { 0x100000101 } elif clock == 5 { 0xabcdef01 }
+             elif clock == 10 { 0x100000000 } elif clock == 11 { 0x100000002 }
+             else { 0x101 }
+    m.poll = U1(clock == 7 or clock == 10 or clock == 12)
+    m.answer = U1(clock == 5 or clock == 8 or clock == 9 or clock == 14 or clock == 16 or clock == 17)
+    m.value = if clock == 14 or clock == 16 { 0x200000001 }
+              elif clock == 17 { 0x300000003 } else { 0x100000002 }
+    step
+    if clock >= 2 {
+      assert(m.forwarded == U1(clock == 20), "only the next device page is forwarded")
+      assert(m.sageIRQ == U1((clock >= 5 and clock < 8) or clock == 13 or clock == 15 or clock == 16))
+      assert(m.appIRQ == U1((clock >= 8 and clock < 11) or clock == 17 or clock == 18))
+      assert(m.appDenied == U1(clock < 5 or clock == 6 or clock == 8 or clock == 10 or
+        clock == 14 or clock == 16 or clock == 17 or clock == 19), "full, malformed or stale operation")
+    }
+    if clock == 5 { assert(m.sageDenied == 1, "no reply to a simultaneous submission") }
+    if clock == 6 { assert(m.sageData == 0x1abcdef01, "another submission cannot replace the pending request") }
+    if clock == 7 { assert(m.appData == 1 and m.sageData == 1, "both endpoints see pending") }
+    if clock == 8 { assert(m.sageDenied == 0, "Sage reply wins over a second submission") }
+    if clock == 9 { assert(m.appData == 0x100000002 and m.sageDenied == 1, "no duplicate response") }
+    if clock == 10 { assert(m.sageData == 2, "incorrect consume leaves reply intact") }
+    if clock == 12 { assert(m.appData == 0 and m.sageData == 0, "slot reusable after exact consume") }
+    if clock == 14 or clock == 16 { assert(m.sageDenied == 1, "MCU restart invalidates old replies") }
+    if clock == 18 { assert(m.appData == 0x300000003, "sequence advances across restart") }
+    if clock == 20 { assert(m.appData == 0xfeed, "external response goes back to the requester") }
+  }
+}

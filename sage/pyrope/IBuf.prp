@@ -1,0 +1,82 @@
+const expand = import("../../lavender/chipyard/pyrope/RVCExpander.RVCExpander")
+const defaultConfig = import("RocketConfig.selected")
+
+// A fetch supplies one aligned word. With C, a 32-bit instruction can
+// span two fetches. Save its first halfword and the fault from that fetch.
+pub mod IBuf<C=defaultConfig>(branchSlot:U1, clk:Clock, fetchData:U32, fetchFault:U3, fetchPC:Unsigned(bits=C.xLen), fetchReplay:Bool, fetchValid:Bool, index:Unsigned(bits=C.bhtIndexBits)=0, kill:Bool, ready:Bool, rst:Reset, taken:Bool) -> (fetchReady:Bool@[], firstFault:U3@[], inst:U32@[], pc:Unsigned(bits=C.xLen)@[], predictedTaken:Bool@[], prediction:Unsigned(bits=C.bhtIndexBits)@[], raw:U32@[], replay:Bool@[], rvc:Bool@[], secondFault:U3@[], valid:Bool@[])
+  ensures(true, "closed")  // no claim of the core depends on what is inside
+{
+  predictedTaken = taken
+  prediction = index
+  if C.useCompressed {
+    reg held:Bool = false
+    reg savedPC:Unsigned(bits=C.xLen) = nil
+    reg savedHalf:U16 = nil
+    reg savedFault:U3 = nil
+    reg savedReplay:Bool = nil
+
+    const slot = fetchPC#[1]
+    const high = fetchData#[16..<32]
+    const first = if slot != 0 { high } else { fetchData#[0..<16] }
+    raw = if held { (first << 16) | savedHalf } else { (high << 16) | first }
+    const expanded = expand<C>(x=raw)
+    inst = expanded.bits
+    rvc = expanded.compressed
+    pc = if held { savedPC } else { fetchPC }
+    firstFault = if held { savedFault } else { fetchFault }
+    secondFault = if rvc { 0 } else { fetchFault }
+
+    const endSlot = if taken { branchSlot + 1 } else { 2 }
+    const fetched = endSlot - slot
+    const available = U1(held) + (if fetchValid { fetched } else { 0 })
+    const retryFirst = held and savedReplay
+    const complete = rvc or available >= 2 or retryFirst
+    valid = available != 0 and complete
+    replay = retryFirst or (fetchReplay and ((!held and available != 0) or (!rvc and available >= 2)))
+
+    const consumed = if complete { if rvc { 1 } else { 2 } } else { 0 }
+    const drained = consumed >= U1(held)
+    const fromFetch = consumed - U1(held)
+    const capacity = fromFetch + 1
+    fetchReady = ready and drained and fetched <= capacity
+    const save = fetchValid and drained and fetched == capacity
+    if C.nPerfCounters > 0 and C.btbEntries > 0 {
+      reg heldTaken:Bool = nil
+      const lastSlot = if held or rvc { slot } else { 1 }
+      predictedTaken = if held and rvc { heldTaken } else { taken and branchSlot == lastSlot }
+      if ready and save {
+        heldTaken = taken and branchSlot == slot + fromFetch
+      }
+    }
+    if C.bhtEntries > 0 {
+      reg savedIndex:Unsigned(bits=C.bhtIndexBits) = nil
+      if held and rvc {
+        prediction = savedIndex
+      }
+      if ready and save {
+        savedIndex = index
+      }
+    }
+    if kill {
+      held = false
+    } elif ready and drained {
+      held = save
+    }
+    if ready and save {
+      savedHalf = if slot + fromFetch == 0 { fetchData#[0..<16] } else { high }
+      savedPC = (fetchPC#[2..<C.xLen] << 2) | (fetchPC + (fromFetch << 1))#[0..<2]
+      savedFault = fetchFault
+      savedReplay = fetchReplay
+    }
+  } else {
+    fetchReady = ready
+    valid = fetchValid
+    pc = fetchPC
+    raw = fetchData
+    inst = fetchData
+    rvc = false
+    firstFault = fetchFault
+    secondFault = 0
+    replay = fetchReplay and fetchValid
+  }
+}

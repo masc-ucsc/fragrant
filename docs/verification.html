@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Verification · Fragrant</title>
+<link rel="stylesheet" href="guide.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<nav aria-label="Guide">
+<a class="brand" href="architecture.html"><svg width="25" height="25" viewBox="0 0 28 28" aria-hidden="true" fill="currentColor"><path d="M13 13C4 13 2 9 2 2c7 0 11 2 11 11Zm2 0C15 4 19 2 26 2c0 7-2 11-11 11ZM13 15c0 9-4 11-11 11 0-7 2-11 11-11Z"/><path opacity=".56" d="M15 15c9 0 11 4 11 11-7 0-11-2-11-11Z"/></svg>Fragrant</a>
+<a href="architecture.html">Architecture</a>
+<a href="architecture.html#processors">Processors</a>
+<a href="memory.html">Memory</a>
+<a href="jasmine.html">Jasmine</a>
+<a href="io.html">I/O</a>
+<a href="power.html">Power</a>
+<a href="verification.html" aria-current="page">Verification</a>
+<a href="acknowledgements.html">Acknowledgements</a>
+</nav>
+<main id="content">
+<p class="kicker">Engineering  /  LiveHD</p>
+<h1>Verification</h1>
+<p class="lead">The managed Garden and the external Smol CPUs pass separate workloads. A combined run with Lavender, both Smol CPUs, all eight Minions and coherent DMA remains the key integration test.</p>
+<div class="toc" role="navigation" aria-label="On this page">
+<a href="#results">Regression snapshot</a>
+<a href="#formal">Formal coverage</a>
+<a href="#smol">Smol test cases</a>
+<a href="#lavender">Standalone Lavender</a>
+<a href="#outages">Power interruption tests</a>
+<a href="#next">Next integration checks</a>
+</div>
+<h2 id="results">Regression snapshot</h2>
+<p>On 31 December 2026, <strong>83 LiveHD simulation cases passed</strong> across the targets below. The managed firmware sweep and the two-Garden comparison select <code>cfg.small</code> explicitly. Standalone Lavender results are counted separately.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Make target</th><th scope="col">Cases</th><th scope="col">What the run established</th></tr></thead>
+<tbody>
+<tr><td><code>check</code></td><td>71</td><td>Unit and subsystem simulations, including Sage, MCU, flash, power, Minion ISA, network and ownership. Also runs the formal suites below.</td></tr>
+<tr><td><a href="../tests/Managed.prp"><code>managed-boot</code></a></td><td>2</td><td>Sage firmware releases nine workers, halts and resumes a Minion, and services MCU requests under different power limits.</td></tr>
+<tr><td><a href="../tests/SmolBoot.prp.in"><code>smol-boot</code></a></td><td>5</td><td>Real external CPUs, retirement, hart IDs, release order, startup failure and data sharing.</td></tr>
+<tr><td><a href="../tests/SmolCaches.prp.in"><code>smol-caches</code></a></td><td>2</td><td>Dirty ownership, instruction invalidation and 30 CPU and simulated DMA operations.</td></tr>
+<tr><td><a href="../tests/Kunminghu.prp"><code>garden-boot</code></a> and <a href="../tests/Garden.prp"><code>garden-boot-small</code></a></td><td>2</td><td>All eight Minions observe the performance core’s store using both the standard and debug configurations.</td></tr>
+<tr><td><a href="../tests/Chip.prp"><code>chip-boot</code></a></td><td>1</td><td>Two performance cores and sixteen Minions execute with a single shared L2.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Run from the repository root with the sibling LiveHD executable and matching simulator runtime. Smol targets require the <a href="lavender-efficient.html#boundary">external Verilog tree and hart ID changes</a>.</p>
+<pre><code>make check
+make managed-boot garden-boot garden-boot-small chip-boot
+make smol-caches smol-boot SMOL=../smolrv64
+make compile-all</code></pre>
+<p>All 16 local design tops compiled, including Managed and the 1-, 2-, 4- and 16-Garden variants using the standard profile. The four- and sixteen-Garden checks cover compilation and network traffic. Only the one- and two-Garden workloads run complete CPU clusters.</p>
+<p class="note">Compilation still produces warnings, including unused fields and deferred assertions. Smol imports also report ignored simulation tasks and shift ranges. These runs use LiveHD.</p>
+<h2 id="formal">Formal coverage</h2>
+<p>All six LiveHD suites passed. Of 41 obligations, 34 were proven without a depth bound under their reset assumptions. Seven local directory checks cover six steps after reset.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Property set</th><th scope="col">Unbounded</th><th scope="col">Bounded</th></tr></thead>
+<tbody>
+<tr><td><a href="../formal/Jasmine.verify.prp">Jasmine arbitration</a></td><td>11</td><td>0</td></tr>
+<tr><td><a href="../formal/SharedCache.verify.prp">Private memory isolation</a></td><td>1</td><td>0</td></tr>
+<tr><td><a href="../lavender/performance/verif/L2Tap.verify.prp">L2 priority</a></td><td>11</td><td>0</td></tr>
+<tr><td><a href="../formal/L1Directory.verify.prp">Local L1 directory</a></td><td>1</td><td>7</td></tr>
+<tr><td><a href="../formal/Work.verify.prp">Work mailbox</a></td><td>5</td><td>0</td></tr>
+<tr><td><a href="../formal/Progress.verify.prp">Task publication</a></td><td>5</td><td>0</td></tr>
+</tbody>
+</table>
+</div>
+<p>Run <code>make formal</code> and inspect each <code>formal_report.json</code> under <code>build/formal/</code>. The checks cover specific properties of individual blocks. Whole-core equivalence and system-wide coherence remain unproven.</p>
+<h2 id="smol">Smol test cases</h2>
+<ul>
+<li><code>smol.boot</code> checks a single CPU reading a peer’s dirty 41 and storing 42.</li>
+<li><code>smol.pair</code> runs two CPUs in order. DMA reads 42 after two increments of 40.</li>
+<li><code>smol.hartid</code> checks a 64-bit CSR value and a trapped write.</li>
+<li><code>smol.release</code> has Sage start slot 1 before slot 0 and observe both through status and memory.</li>
+<li><code>smol.status</code> injects a failed instruction fill and checks that Sage sees a fault before retirement.</li>
+</ul>
+<h2 id="lavender">Standalone Lavender</h2>
+<p><strong>597 simulation cases passed</strong> in the full native Lavender suite, including 61 programs on each of <code>ooo</code> and <code>oooSmall</code>. Its 223 jobs comprised 132 compile checks and 91 simulation runs. These results overlap some subsystem tests above and should be reported separately.</p>
+<p>The <a href="../lavender/performance/sim/check.sh">standalone runner</a> assembles the guest benchmarks in the work directory using RISC-V Clang, LLD and llvm-objcopy. LiveHD runs the simulations. <a href="../lavender/performance/common/pyrope/XSConfig.prp">XSConfig</a> is independent of the SoC. An elaboration check in <a href="../soc/Performance.prp">Performance</a> verifies that both profiles use the platform’s reset vector.</p>
+<pre><code>make performance-suite JOBS=6</code></pre>
+<h2 id="outages">Power interruption tests</h2>
+<p><a href="../tests/Progress.prp">Progress</a> verifies that a four-step job with sample 7 produces 34 continuously and across six boots. Tests inject interrupted erase, payload and publication writes at a pin-level NOR model. They also cover rejected writes and warnings. Further validation needs real flash measurements and application-specific recovery of device side effects.</p>
+<h2 id="next">Next integration checks</h2>
+<p>The <a href="../todo/index.html">open tasks</a> list the source files and completion checks for each integration step.</p>
+<ol>
+<li>Release all eleven Garden workers through Sage. Check first retirement separately from firmware readiness.</li>
+<li>Force a dirty Smol line to compete with a speculative Lavender load, an eviction, an atomic operation and a DMA update. Verify ordering, data and eventual completion under controlled traffic.</li>
+<li>Add explicit Minion handoffs and then quiesce a real worker through save, clock stop, reset and restore. Measure time to first instruction, readiness and completion separately.</li>
+</ol>
+<p>The 4 GHz target remains open. A prior standalone <a href="../soc/MANAGED.md">L1 fabric estimate</a> on lhdfake2n reported 267.3 ps against 250 ps. That estimate excludes CPU and cache timing.</p>
+<h2 id="sources">Source files</h2>
+<div class="related">
+<a href="../Makefile">Makefile</a>
+<a href="../tests/Managed.prp">Managed.prp</a>
+<a href="../tests/Power.prp">Power.prp</a>
+<a href="../tests/Shutdown.prp">Shutdown.prp</a>
+<a href="../tests/Progress.prp">Progress.prp</a>
+<a href="../tools/smol.py">smol.py</a>
+</div>
+</main>
+<footer><div><a href="architecture.html">Fragrant architecture</a>
+<a href="acknowledgements.html">Acknowledgements →</a></div></footer>
+</body>
+</html>

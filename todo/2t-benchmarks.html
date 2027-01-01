@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2t-benchmarks · Workloads across cores</title>
+<link rel="stylesheet" href="../docs/guide.css">
+</head>
+<body>
+<nav aria-label="Project"><a class="brand" href="index.html">← Fragrant TODO</a>
+<a href="../docs/verification.html">Verification</a><a href="../docs/lavender-perf.html">Profiles</a></nav>
+<main>
+<h1><strong class="tag test">2t-benchmarks</strong> Workloads across cores</h1>
+<p class="lead">Run one workload and correctness check on either application CPU. Separate time spent waking a worker, preparing the service and doing useful work.</p>
+<h2>Depends on</h2>
+<ul>
+<li><a href="2t-smol.html#D">Managed CPU selection</a> gives both CPU families the same boot environment.</li>
+<li><a href="2t-virtio.html#C">Block I/O</a> is needed for the device workload. A compute-only comparison can run first.</li>
+</ul>
+<h2>Subtasks — pending</h2>
+<ul class="subtasks">
+<li id="B"><strong>B — Define the common guest interface.</strong>
+  <ul><li>Select a shared RV64 instruction subset and reserve memory for inputs, output signature, ready and done flags. Use the same image and data where supported. List required extensions for specialized tests.</li>
+  <li>Start with a small deterministic kernel. Add a Minion version using explicit cache maintenance and compare its result with the application CPU result.</li></ul></li>
+<li id="C"><strong>C — Compare runs in LiveHD.</strong>
+  <ul><li>Record core selection, profile, image identity, clock enables, retired instructions, local cycles, elapsed SoC time and the final signature. Include cold and warm runs. Label <code>cfg.small</code> debug results separately.</li>
+  <li>Reuse useful Smol benchmark and pipeline trace conventions through adapters. Keep the main runner independent of the Smol platform and any external simulator.</li></ul></li>
+<li id="D"><strong>D — Include shared devices.</strong>
+  <ul><li>Run a block read followed by a checksum on either CPU. Report bytes completed and time waiting for DMA. Detect a missing interrupt or timeout separately from a wrong result.</li></ul></li>
+</ul>
+<h2>Subtasks — landed</h2>
+<ul class="subtasks">
+<li id="A"><strong>A — Standalone references.</strong> <a href="../lavender/performance/sim/programs.py">Lavender guest checks</a> compare signatures. <a href="../tests/GardenWorkload.prp">GardenWorkload</a> runs one program on both Lavender profiles.</li>
+</ul>
+<h2>Completion check</h2>
+<p>A single runner selects Lavender or either Smol slot and produces comparable records for the same inputs. Intentionally change one expected word and confirm the run fails. Keep images, traces and measurements under <code>build/</code>.</p>
+</main>
+</body>
+</html>

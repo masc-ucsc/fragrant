@@ -1,0 +1,173 @@
+const rank = import("DispatchRank.rank")
+const cfg  = import("../../common/pyrope/XSConfig")
+const u    = import("IntUop")
+const iq   = import("IntIssueQueue.IntIssueQueue")
+
+// Integer dispatch. Each block accepts two operations. Branch units share
+// the first queues, multipliers occupy the last queues and DIV uses ALU1.
+// Retain unrouted operations when a specialized queue is full.
+pub mod IntScheduler<C=cfg.standard>(
+  block:Unsigned(bits=C.alus),
+  busy:Unsigned(bits=C.intPregs),
+  clock:Clock,
+  cut:u.Cut<C>=(head=0, slot=0, valid=0),
+  divBusy:U1=0,
+  fire:Unsigned(bits=C.renameWidth),
+  flush:U1,
+  granted:Unsigned(bits=C.exus),
+  ops:[C.renameWidth]u.Op<C>,
+  reserve:Unsigned(bits=C.alus),
+  reset:Reset,
+  revoke:Unsigned(bits=C.exus)=0,
+  tentative:Unsigned(bits=C.exus)=0,
+) -> (accept:U1@[], divRetry:U1@[], issue:[C.exus]u.Issue<C>@[]) {
+  comptime const w       = C.renameWidth
+  comptime const banks   = C.alus
+  comptime const divPort = if banks == 1 { 0 } else { 1 }
+  comptime const slots   = if C.issueEntries > C.branchEntries { C.issueEntries } else { C.branchEntries }
+  reg pending:Unsigned(bits=w):[reset_pin=reset] = 0
+  reg batch:[w]u.Op<C>                           = nil
+  wire ports:[2*banks]u.Issue<C> = nil
+  mut room:[banks]U2 = nil
+  comptime const bits = std.clog2(slots + 3)
+  mut load:[banks]Unsigned(bits=bits)            = nil
+  mut branchLoad:[C.branches]Unsigned(bits=bits) = nil
+  mut arrivingAlu:[banks]U2                      = 0
+  mut arrivingBju:[C.branches]U2                 = 0
+  for i in 0..<banks {
+    comptime const depth = if i < C.branches { C.branchEntries } else { C.issueEntries }
+    mut pair:[2]u.Issue<C> = nil
+    // Reserve both enqueue ports during the transfer from dispatch
+    // to the issue bank. Already resident entries still wake on bypass.
+    reg arrival:[2]u.Op<C>            = nil
+    reg arriving:U2:[reset_pin=reset] = 0
+    const held = arriving
+    mut branches:U2 = 0
+    for j in 0..<2 {
+      pair[j]  = (op=arrival[j], valid=held#[j])
+      branches += held#[j] & U1(arrival[j].unit == u.branch and arrival[j].dst == 0)
+    }
+    for j in 0..<2 {
+      const transfer = ports[2*i + j]
+      arriving#[j] = transfer.valid & (flush ^ 1)
+      if transfer.valid != 0 {
+        arrival[j] = transfer.op
+      }
+    }
+    const grant = (if i < C.branches { granted#[banks + i%C.branches] << 1 } else { 0 }) | granted#[i]
+    comptime const k = banks + i%C.branches
+    const attempt = (if i < C.branches { tentative#[k] << 1 } else { 0 }) | tentative#[i]
+    const cancel  = (if i < C.branches { revoke#[k] << 1 } else { 0 }) | revoke#[i]
+    const q       = iq<C=C, N=depth>(
+      clock,
+      reset,
+      cut,
+      flush,
+      busy,
+      grant,
+      divBusy=if i == divPort { divBusy } else { 0 },
+      tentative=attempt,
+      revoke=cancel,
+      block=block#[i],
+      reserve=reserve#[i],
+      enq=pair,
+    )
+    const used    = q.occupancy + held#[0] + held#[1]
+    room[i] = if used >= depth { 0 } elif used + 1 == depth { 1 } else { 2 }
+    // IQSort uses the previous load sample. IQSortUpdate sees the
+    // two incoming slots before they join the resident entries.
+    reg prior:Unsigned(bits=bits):[reset_pin=reset] = 0
+    load[i]        = prior
+    arrivingAlu[i] = (held#[0] + held#[1] - branches)#[0..+2]
+    prior          = if flush != 0 { 0 } else { (used - q.controls - branches)#[0..+bits] }
+    if i == divPort {
+      divRetry = q.rejected
+    }
+    issue[i] = q.issue[0]
+    if i < C.branches {
+      arrivingBju[i] = branches
+      reg previous:Unsigned(bits=bits):[reset_pin=reset] = 0
+      branchLoad[i]    = previous
+      previous         = if flush != 0 { 0 } else { (q.controls + branches)#[0..+bits] }
+      issue[banks + i] = q.issue[1]
+    }
+  }
+  const alu = rank<B=bits, N=banks>(load, arriving=arrivingAlu)
+  const bju = rank<B=bits, N=C.branches>(load=branchLoad, arriving=arrivingBju)
+  mut mulLoad:[C.muls]Unsigned(bits=bits) = nil
+  mut mulAdd:[C.muls]U2                   = nil
+  for i in 0..<C.muls {
+    mulLoad[i] = load[banks - C.muls + i]
+    mulAdd[i]  = arrivingAlu[banks - C.muls + i]
+  }
+  const mul = rank<B=bits, N=C.muls>(load=mulLoad, arriving=mulAdd)
+  mut arithmetic:Unsigned(bits=std.clog2(w + 1))        = 0
+  mut branches:Unsigned(bits=std.clog2(w + 1))          = 0
+  mut products:Unsigned(bits=std.clog2(w + 1))          = 0
+  mut count:[banks]U2                                   = 0
+  mut selected:[2*banks]Unsigned(bits=std.clog2(w + 1)) = 0
+  mut left                                              = pending
+  for j in 0..<w {
+    const unit = if batch[j].unit >= u.luiAdd { u.alu } else { batch[j].unit }
+    // AUIPC uses the link unit on ALU0. Eliminated moves never
+    // enter the per-function prefix counts (CtrlBlock.renameIn).
+    const link = batch[j].unit == u.alu and batch[j].inst.x#[0..+7] == 0x17
+    mut target:Unsigned(bits=std.clog2(banks + 1)) = banks
+    for i in 0..<banks {
+      const supports = (link and i == 0)
+        or (unit == u.alu and !link and alu.position[i] == arithmetic%banks)
+        or (unit == u.i2f and i == 2%banks)
+        or (unit == u.branch and i < C.branches and bju.position[i%C.branches] == branches%C.branches)
+        or (unit == u.multiply and i + C.muls >= banks and mul.position[(i + C.muls - banks%C.muls)%C.muls] == products%C.muls)
+        or (unit == u.divide and i == divPort)
+      if supports and count[i] < room[i] {
+        target = i
+      }
+    }
+    if pending#[j] != 0 {
+      arithmetic += U1(unit == u.alu and !link)
+      branches   += U1(unit == u.branch)
+      products   += U1(unit == u.multiply)
+    }
+    if u.squash<C>(cut, slot=batch[j].slot).kill != 0 {
+      left#[j] = 0
+    } elif pending#[j] != 0 and target != banks {
+      left#[j] = 0
+      for i in 0..<banks {
+        if target == i {
+          if count[i] == 0 {
+            selected[2*i] = j + 1
+          } else {
+            selected[2*i + 1] = j + 1
+          }
+          count[i] = if count[i] == 0 { 1 } else { 2 }
+        }
+      }
+    }
+  }
+  mut routed:[2*banks]u.Issue<C> = nil
+  for i in 0..<(2*banks) {
+    const sel = selected[i]
+    routed[i] = (op=batch[(sel + w - 1)%w], valid=U1(sel != 0))
+  }
+  ports  = routed
+  accept = U1(left == 0)
+  mut next:Unsigned(bits=w) = 0
+  for j in 0..<w {
+    next#[j] = fire#[j] & U1(!u.move(inst=ops[j].inst)) & U1(ops[j].unit < u.ordered or ops[j].unit == u.i2f or ops[j].unit >= u.luiAdd)
+  }
+  if flush != 0 {
+    pending = 0
+  } elif left == 0 {
+    pending = next
+    mut payload:[w]u.Op<C> = ops
+    for j in 1..<w {
+      if ops[j].unit >= u.luiAdd {
+        payload[j].inst.x = (ops[j - 1].inst.x & 0xfffff000) | ops[j].inst.x#[20..+12]
+      }
+    }
+    batch = payload
+  } else {
+    pending = left
+  }
+}

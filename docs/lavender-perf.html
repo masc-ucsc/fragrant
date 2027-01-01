@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lavender performance · Fragrant</title>
+<link rel="stylesheet" href="guide.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<nav aria-label="Guide">
+<a class="brand" href="architecture.html"><svg width="25" height="25" viewBox="0 0 28 28" aria-hidden="true" fill="currentColor"><path d="M13 13C4 13 2 9 2 2c7 0 11 2 11 11Zm2 0C15 4 19 2 26 2c0 7-2 11-11 11ZM13 15c0 9-4 11-11 11 0-7 2-11 11-11Z"/><path opacity=".56" d="M15 15c9 0 11 4 11 11-7 0-11-2-11-11Z"/></svg>Fragrant</a>
+<a href="architecture.html">Architecture</a>
+<a href="architecture.html#processors">Processors</a>
+<a href="memory.html">Memory</a>
+<a href="jasmine.html">Jasmine</a>
+<a href="io.html">I/O</a>
+<a href="power.html">Power</a>
+<a href="verification.html">Verification</a>
+<a href="acknowledgements.html">Acknowledgements</a>
+</nav>
+<main id="content">
+<p class="kicker">Garden  /  Performance CPU</p>
+<h1>Lavender performance</h1>
+<p class="lead">One Lavender core hosts the Garden’s L2. The design defaults to the Kunminghu v3 profile of the XiangShan Pyrope port. A compact configuration keeps fast debug runs practical.</p>
+<div class="toc" role="navigation" aria-label="On this page">
+<a href="#pipeline">Key parameters</a>
+<a href="#memory">Load speculation and sharing</a>
+<a href="#scope">What runs today</a>
+<a href="#tests">Run the checks</a>
+</div>
+<h2 id="pipeline">Key parameters</h2>
+<p><a href="../soc/Performance.prp">Performance</a> wraps <a href="../lavender/performance/core/pyrope/WideSystem.prp">WideSystem</a>, which connects WideCore to its split instruction and data caches. A core starts at <code>0x80000000</code>. Its architectural hart ID is the zero-based Garden index. Sage releases Garden 0 with bit 0 of the control register.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Parameter</th><th scope="col">Standard · design default</th><th scope="col">Small · debug only</th></tr></thead>
+<tbody>
+<tr><td>Decode / rename / commit width</td><td>8 / 8 / 8</td><td>2 / 2 / 2</td></tr>
+<tr><td>ROB entries / integer physical registers</td><td>160 / 224</td><td>12 / 48</td></tr>
+<tr><td>Integer ALUs / branch units</td><td>6 / 3</td><td>2 / 1</td></tr>
+<tr><td>Load pipelines · load / store queue entries</td><td>3 · 120 / 64</td><td>2 · 8 / 8</td></tr>
+<tr><td>Fetch block / instruction buffer</td><td>64 bytes / 48 entries</td><td>16 bytes / 12 entries</td></tr>
+<tr><td>Micro / ahead / main BTB entries</td><td>32 / 1,024 / 8,192</td><td>32 / 64 / 128</td></tr>
+<tr><td>TAGE tables × entries per table</td><td>8 × 4,096</td><td>8 × 64</td></tr>
+<tr><td>Indirect TAGE entries by table</td><td>256, 256, 512, 512, 512</td><td>16, 16, 32, 32, 32</td></tr>
+<tr><td>L1 instruction / data capacity</td><td>64 KiB / 64 KiB</td><td>16 KiB / 16 KiB</td></tr>
+<tr><td>L2 banks × sets per bank × ways</td><td>4 × 1,024 × 8 · 2 MiB</td><td>1 × 256 × 8 · 128 KiB</td></tr>
+<tr><td>XLEN / VLEN</td><td>64 / 128 bits</td><td>64 / 128 bits</td></tr>
+<tr><td>Virtual memory mode / hypervisor support</td><td>Sv48 / enabled</td><td>Sv39 / disabled</td></tr>
+</tbody>
+</table>
+</div>
+<p>Both profiles enable the TAGE family, the statistical corrector and a return stack with 16 committed entries and a 32-entry speculative queue. The standard geometry follows the pinned <a href="https://raw.githubusercontent.com/OpenXiangShan/XiangShan/d42c05513be1dc1dee9e1541bbcc8bbf85ed3dc2/src/main/scala/xiangshan/Parameters.scala">core parameters</a>, <a href="https://raw.githubusercontent.com/OpenXiangShan/XiangShan/d42c05513be1dc1dee9e1541bbcc8bbf85ed3dc2/src/main/scala/xiangshan/frontend/bpu/tage/Parameters.scala">TAGE tables</a> and <a href="https://raw.githubusercontent.com/OpenXiangShan/XiangShan/d42c05513be1dc1dee9e1541bbcc8bbf85ed3dc2/src/main/scala/top/Configs.scala">default cache configuration</a>. These model parameters do not establish full upstream equivalence.</p>
+<p>The 2 MiB L2 capacity and the 128 KiB Garden test address window describe different things. The window bounds the addresses reachable in the current fixture. The standard core supports Sv48 while the platform still has a 32-bit Jasmine port.</p>
+<h3>Choosing a profile</h3>
+<p>Omit <code>C</code> for <code>cfg.standard</code>. For fast debugging pass <code>C=cfg.small</code> to Garden, Managed, Chip or a fixed-size Chip top. The configuration propagates through Cluster, Performance and WideSystem. A custom build can pass a tuple returned by <code>cfg.params(...)</code>.</p>
+<pre><code>make garden-boot          # standard
+make garden-boot-small    # fast debug</code></pre>
+<p>Pipeline widths describe capacity. Dependencies, misses and backpressure determine retired instructions per cycle. The standalone <code>performance</code> top selects WideCore directly. Use the Garden tops to measure integration costs.</p>
+<h2 id="memory">Load speculation and sharing</h2>
+<p>Scheduling dependent operations early makes load-hit timing important. The <a href="memory.html#priority">L2 tap</a> lets other clients use the cache while protecting core traffic. The host L1D writes through to L2. A peer can observe a committed store once it has drained from the store buffer.</p>
+<p>On a tap write, the hierarchy drops matching host instruction and data copies. A conflicting reservation delays the write. Keeping Smol’s dirty data visible to speculative Lavender loads still requires connecting the permission checks to the actual pipeline.</p>
+<h2 id="scope">What runs today</h2>
+<ul>
+<li><a href="../tests/GardenWorkload.prp">Direct boot</a> checks that Lavender commits, its L2 fills through Jasmine and all eight Minions read its store.</li>
+<li><a href="../tests/Managed.prp">Managed boot</a> checks firmware release and retirement alongside the MCU and Minions. The backing store supplies loop instructions.</li>
+<li>In the <a href="jasmine.html#scale">two-Garden test</a>, the second Lavender forwards its L1 traffic to Garden 0’s L2. Remote L1s receive no coherence probes on that path.</li>
+</ul>
+<p class="callout">The current debug module reports Lavender present but unavailable. Privileged mailbox injection, CPU context save and restoration, and the 4 GHz timing target remain open.</p>
+<h2 id="tests">Run the checks</h2>
+<pre><code>make Performance Shared garden-boot
+make compile DESIGN=performance</code></pre>
+<p>The <a href="verification.html#lavender">standalone program suite</a> also exercises instruction behavior, traps, floating-point and vector operations. See <a href="acknowledgements.html#code">source lineage</a> for the port and local changes.</p>
+<h2 id="sources">Source files</h2>
+<div class="related">
+<a href="../soc/Performance.prp">Performance.prp</a>
+<a href="../lavender/performance/core/pyrope/WideCore.prp">WideCore.prp</a>
+<a href="../lavender/performance/common/pyrope/XSConfig.prp">XSConfig.prp</a>
+<a href="../lavender/performance/cache/pyrope/L2Tap.prp">L2Tap.prp</a>
+<a href="../lavender/performance/README.md">README.md</a>
+</div>
+</main>
+<footer><div><a href="architecture.html">Fragrant architecture</a>
+<a href="lavender-efficient.html">Lavender efficient →</a></div></footer>
+</body>
+</html>

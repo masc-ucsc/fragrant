@@ -1,0 +1,120 @@
+const cfg   = import("../../common/pyrope/XSConfig")
+const u     = import("../../backend/pyrope/IntUop")
+const order = import("Order")
+
+// Keep only loads that executed past an older unresolved store. Clear the
+// store bit on address resolution, before that SQ slot can be reused.
+// Retire older work, then restart at the oldest poisoned ROB slot.
+pub mod LoadQueueRAW<C=cfg.standard>(
+  clock:Clock,
+  cut:u.Cut<C>=(head=0, slot=0, valid=0),
+  flush:U1,
+  head:u.Index<C>=0,
+  reset:Reset,
+  resolved:[C.storePipes]order.Address<C>,
+  truncate:U1=0,
+  watch:[C.loads]order.Watch<C>,
+) -> (
+  poison:Unsigned(bits=C.opSlots)@[],
+  resolving:Unsigned(bits=C.storeQueue)@[],
+  space:Unsigned(bits=C.loads)@[],
+  train:order.Train<C>@[],
+  violation:U1@[],
+) {
+  comptime const n = C.rawEntries
+  cassert(n >= C.loads)
+  reg live:Unsigned(bits=n):[reset_pin=reset]           = 0
+  reg failed:Unsigned(bits=C.opSlots):[reset_pin=reset] = 0
+  mut seen:Unsigned(bits=C.storeQueue) = 0
+  for j in 0..<C.storePipes {
+    if resolved[j].valid != 0 {
+      seen#[resolved[j].idx] = 1
+    }
+  }
+  resolving = seen
+  mut next                         = live
+  mut found:Unsigned(bits=C.loads) = 0
+  poison = failed
+  mut bad                       = failed
+  mut matches:[n]order.Train<C> = nil
+  mut conflict:U1               = 0
+  const retained = order.prefix<C>(cut).mask
+  for i in 0..<n {
+    // All CAM cells compare in parallel, each with its own write enable.
+    reg entry:order.Match<C>                     = nil
+    reg dependencies:Unsigned(bits=C.storeQueue) = nil
+    comptime const lane = i%C.loads
+    const slot = entry.slot
+    mut candidate:order.Train<C> = (ld=slot, st=0, valid=0)
+    if live#[i] != 0 {
+      const ld      = entry
+      const pending = dependencies
+      for j in 0..<C.storePipes {
+        const st = resolved[j]
+        if st.valid != 0 and pending#[st.idx] != 0 and order.violation<C>(st=st.entry, ld).hit and u.squash<C>(cut, slot).kill == 0 {
+          candidate = (valid=1, ld=ld.slot, st=st.entry.slot)
+          conflict  = 1
+        }
+      }
+      const remaining = pending & (seen ^ ((1 << C.storeQueue) - 1))
+      dependencies = remaining
+      next#[i]     = U1(remaining != 0)
+    } elif found#[lane] == 0 {
+      found#[lane] = 1
+      if watch[lane].valid != 0 {
+        entry        = watch[lane].entry
+        dependencies = watch[lane].pending
+        next#[i]     = 1
+      }
+    }
+    if truncate != 0 {
+      next#[i] &= retained#[entry.slot]
+    }
+    // Register the S1 match before the CAM row can be recycled.
+    // Immediate poison protects commit during the rollback selection.
+    reg captured:order.Train<C>:[reset_pin=reset] = 0
+    matches[i] = captured
+    captured   = candidate
+    if flush != 0 or (truncate != 0 and retained#[candidate.ld] == 0) {
+      captured.valid = 0
+    }
+    bad |= if candidate.valid != 0 { (1 << slot)#[0..<C.opSlots] } else { 0 }
+  }
+  // Each group contributes its oldest load to the next registered level.
+  comptime const bits = std.clog2(C.rollbackGroupSize)
+  // Use the same rounded fan-in as the depth calculation. Otherwise
+  // a non-power-of-two setting can drop the final partial group.
+  comptime const fanIn  = 1 << bits
+  comptime const levels = (std.clog2(n) + bits - 1)/bits
+  for level in 0..<levels {
+    comptime const stride = 1 << (level*bits)
+    comptime const width  = (n + stride - 1)/stride
+    for i in 0..<((width + fanIn - 1)/fanIn) {
+      mut best:order.Train<C>             = (ld=0, st=0, valid=0)
+      mut age:Unsigned(bits=C.opBits + 1) = C.opSlots
+      for j in 0..<fanIn {
+        comptime const index = i*fanIn + j
+        if index < width {
+          const pair = matches[index%width]
+          const rank = order.distance<C>(head, slot=pair.ld)
+          if pair.valid != 0 and rank < age {
+            best = pair
+            age  = rank
+          }
+        }
+      }
+      reg winner:order.Train<C>:[reset_pin=reset] = 0
+      matches[i] = winner
+      winner     = best
+      if flush != 0 or (truncate != 0 and retained#[best.ld] == 0) {
+        winner.valid = 0
+      }
+    }
+  }
+  train       = matches[0]
+  train.valid = matches[0].valid & (u.squash<C>(cut, slot=matches[0].ld).kill ^ 1)
+  live        = if flush != 0 { 0 } else { next }
+  failed      = if flush != 0 { 0 } elif truncate != 0 { bad & retained } else { bad }
+  space       = found
+  violation   = conflict
+}

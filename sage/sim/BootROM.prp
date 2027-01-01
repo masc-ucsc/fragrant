@@ -1,0 +1,235 @@
+const tile = import("../pyrope/RocketTile.RocketTile")
+const addr = import("../../soc/AddressMap")
+
+// Back a 16 KiB coherent test RAM with the configured line size. The manager grants
+// the requested permission and stores dirty releases for subsequent refills.
+mod TestRAM<W, BLOCK>(aSource:U5, acquire:Bool, address:U32, cSource:U5, clk:Clock, corrupt:Bool, dReady:Bool, data:Unsigned(bits=W), grantAck:Bool, grow:U2, opcode:U3, release:Bool, releaseAddress:U32, rst:Reset) -> (bad:Bool@[], cReady:Bool@[], cap:U2@[], checked:Bool@[], dOpcode:U3@[], eReady:Bool@[], readData:Unsigned(bits=W)@[], ready:Bool@[], source:U5@[], valid:Bool@[]) {
+  comptime const beats = BLOCK*8/W
+  reg ram:[16384/(W/8)]Unsigned(bits=W):[ordering="old"] = 0
+  reg busy:Bool = false
+  reg owner:U5 = nil
+  source = owner
+  reg releaseAck:Bool = false
+  reg line:Unsigned(bits=14 - std.clog2(BLOCK)) = 0
+  reg beat:Unsigned(max=beats - 1) = 0
+  reg permission:U2 = 0
+  reg phase:U2:[ordering="old"] = 0
+  reg writes:Bool:[ordering="old"] = false
+  reg acks:U8:[ordering="old"] = 0
+  wrap phase += 1
+  ready = !busy and phase != 0
+  cReady = !busy and phase != 2
+  eReady = phase != 1
+  valid = busy
+  dOpcode = if releaseAck { 6 } else { 5 }
+  cap = permission
+  readData = ram[line*beats + beat]
+  bad = false
+  if acquire and ready {
+    owner = aSource
+    line = address#[std.clog2(BLOCK)..<14]
+    permission = if grow == 0 { 1 } else { 0 }
+    bad = address >> 14 != addr.dramBase >> 14 or address#[0..<std.clog2(BLOCK)] != 0
+    busy = true
+    releaseAck = false
+  } elif release and cReady {
+    bad = releaseAddress >> 14 != addr.dramBase >> 14 or corrupt or (opcode != 6 and opcode != 7)
+    if opcode == 7 {
+      ram[releaseAddress#[std.clog2(BLOCK)..<14]*beats + beat] = data
+    }
+    if opcode == 6 or beat == beats - 1 {
+      beat = 0
+      owner = cSource
+      releaseAck = true
+      busy = true
+      if opcode == 7 {
+        writes = true
+      }
+    } else {
+      wrap beat += 1
+    }
+  } elif valid and dReady {
+    if releaseAck or beat == beats - 1 {
+      beat = 0
+      busy = false
+    } else {
+      wrap beat += 1
+    }
+  }
+  if grantAck and eReady and acks < 255 {
+    wrap acks += 1
+  }
+  checked = writes and acks >= 3
+}
+
+// Serve configured TileLink instruction refills. The last DEBUG_WORDS, when present, start at 0x800.
+pub mod Image<C, WORDS, DEBUG_WORDS=0, ATOMIC_DEVICE=false, REVERSE_GRANTS=false>(accAddress:U32=0, accData:Unsigned(bits=C.dLen)=0, accPrivilege:U2=0, accSize:U2=0, accValid:Bool=false, accWrite:Bool=false, clk:Clock, debugIRQ:U1=0, localInterrupts:Unsigned(bits=C.localIRQBits)=0, program:[WORDS]U32, roccBusy:Bool=false, roccData:Unsigned(bits=C.xLen)=0, roccIRQ:U1=0, roccRd:U5=0, roccReady:Bool=false, roccResp:Bool=false, rst:Reset, seip:U1=0, successPC:Unsigned(bits=C.xLen), timer:U1=0, vectorBusy:Bool=false, vectorCSRRead:Unsigned(bits=C.xLen)=0, vectorCause:U6=0, vectorData:Unsigned(bits=C.xLen)=0, vectorDecode:U4=0, vectorFault:Bool=false, vectorRd:U5=0, vectorReady:Bool=false, vectorResp:Bool=false, vectorTval:Unsigned(bits=C.xLen)=0) -> (accReady:Bool@[], accDone:Bool@[], accError:Bool@[], accResult:Unsigned(bits=C.dLen)@[], hinted:Bool@[], ext:(rocc:Bool, vector:Bool, instruction:U32, pc:Unsigned(bits=C.xLen), rs1:Unsigned(bits=C.xLen), rs2:Unsigned(bits=C.xLen), privilege:U2, dprv:U2, exception:Bool, decodeInst:U32, roccRespReady:Bool, vectorRespReady:Bool, csrAddress:U12, csrWrite:Bool, csrData:Unsigned(bits=C.xLen))@[], success:Bool@[], trap:U1@[], badFetch:Bool@[], tracePC:Unsigned(bits=C.xLen)@[], traceValid:Bool@[], trapValue:Unsigned(bits=C.xLen)@[], privilege:U3@[], cause:Unsigned(bits=C.xLen)@[], traceTime:Unsigned(bits=C.xLen)@[], ingress:(iretire:U1, iaddr:Unsigned(bits=C.xLen), itype:U4, ilastsize:U1, priv:U4, ctx:Unsigned(bits=C.xLen), tval:Unsigned(bits=C.xLen), cause:Unsigned(bits=C.xLen), time:Unsigned(bits=C.xLen))@[], memoryChecked:Bool@[], watchValid:Unsigned(bits=C.triggerSlots)@[], watchAction:Unsigned(bits=3*C.triggerSlots)@[]) {
+  reg busy:Bool:[ordering="old"] = false
+  reg index:Unsigned(max=C.icacheBlockBytes/4 - 1) = 0
+  cassert(WORDS >= 16 and WORDS%16 == 0)
+  cassert(DEBUG_WORDS >= 0 and DEBUG_WORDS < WORDS and DEBUG_WORDS%16 == 0)
+  cassert(4*(WORDS - DEBUG_WORDS) <= addr.sageROMBytes)
+  reg base:U32 = 0
+  const slot = (base + index)#[0..<32]%WORDS
+  const low = program[slot]
+  mut beat:Unsigned(bits=C.dLen) = low
+  if C.dLen == 64 {
+    const high = program[(slot + 1)%WORDS]
+    beat = (high << 32) | low
+  }
+  reg hintReply:Bool = false
+  reg deviceReply:Bool = false
+  reg storeAck:Bool = false
+  wire responseData:Unsigned(bits=C.dLen) = nil
+  wire ar:Bool = nil
+  wire cr:Bool = nil
+  wire dv:Bool = nil
+  wire er:Bool = nil
+  wire dop:U3 = nil
+  wire source:U5 = nil
+  wire cap:U2 = nil
+  wire rd:Unsigned(bits=C.dLen) = nil
+  mut badRAM = false
+  const core = tile<C>(accValid=accValid, accWrite=accWrite, accAddress=accAddress, accSize=accSize, accPrivilege=accPrivilege, accData=accData, roccReady=roccReady, roccBusy=roccBusy, roccIRQ=roccIRQ, roccResp=roccResp, roccRd=roccRd, roccData=roccData, vectorReady=vectorReady, vectorBusy=vectorBusy, vectorDecode=vectorDecode, vectorResp=vectorResp, vectorRd=vectorRd, vectorData=vectorData, vectorFault=vectorFault, vectorCause=vectorCause, vectorTval=vectorTval, vectorCSRRead=vectorCSRRead, memAReady=ar, memCReady=cr, memDValid=dv, memDOpcode=dop, memDParam=cap, memDSource=source, memDSink=1, memDData=rd, memEReady=er, clock=clk, reset=rst, auto_buffer_in_a_valid=0, auto_buffer_in_a_bits_opcode=0, auto_buffer_in_a_bits_param=0, auto_buffer_in_a_bits_size=0, auto_buffer_in_a_bits_source=0, auto_buffer_in_a_bits_address=0, auto_buffer_in_a_bits_mask=0, auto_buffer_in_a_bits_data=0, auto_buffer_in_a_bits_corrupt=0, auto_buffer_in_d_ready=1, auto_buffer_out_a_ready=U1(!busy), auto_buffer_out_d_valid=U1(busy), auto_buffer_out_d_bits_opcode=(if hintReply {
+        2
+      } elif storeAck {
+        0
+      } else {
+        1
+      }), auto_buffer_out_d_bits_param=0, auto_buffer_out_d_bits_size=(if deviceReply { std.clog2(C.xLen/8) }
+        else { std.clog2(C.icacheBlockBytes) }), auto_buffer_out_d_bits_source=(if C.icachePrefetch and hintReply { 2 }
+        else { U1(deviceReply) }), auto_buffer_out_d_bits_sink=0, auto_buffer_out_d_bits_denied=0, auto_buffer_out_d_bits_data=responseData, auto_buffer_out_d_bits_corrupt=0, auto_int_local_in_2_0=0, auto_int_local_in_1_0=0, auto_int_local_in_1_1=timer, auto_int_local_in_0_0=debugIRQ, auto_hartid_in=0, supervisorExternalInterrupt=seip, localInterrupts=localInterrupts)
+
+  if REVERSE_GRANTS {
+    // Withhold D until the processor issues both independent loads.
+    comptime const beats = C.dcacheBlockBytes*8/C.dLen
+    reg count:U2:[ordering="old"] = 0
+    reg returned:U2:[ordering="old"] = 0
+    reg owners:[2]U5:[ordering="old"] = nil
+    reg grantBeat:Unsigned(max=beats - 1):[ordering="old"] = 0
+    ar = count < 2
+    cr = true
+    er = true
+    if core.memAValid and ar {
+      badRAM = core.memAAddress != addr.dramBase + count*C.dcacheBlockBytes or core.memAParam != 0
+      owners[count#[0]] = core.memASource
+      wrap count += 1
+    }
+    dv = count == 2 and returned < 2
+    source = owners[1 - returned#[0]]
+    dop = 5
+    cap = 1
+    rd = if returned == 0 { 37 } else { 19 }
+    if dv and core.memDReady {
+      wrap grantBeat += 1
+      if grantBeat == beats - 1 {
+        wrap returned += 1
+      }
+    }
+    memoryChecked = returned == 2
+  } elif !C.useDataScratchpad {
+    const ram = TestRAM<BLOCK=C.dcacheBlockBytes, W=C.dLen>(aSource=core.memASource, acquire=core.memAValid, address=core.memAAddress, cSource=core.memCSource, clk, corrupt=core.memCCorrupt, dReady=core.memDReady, data=core.memCData, grantAck=core.memEValid, grow=core.memAParam, opcode=core.memCOpcode, release=core.memCValid, releaseAddress=core.memCAddress, rst)
+    source = ram.source
+    ar = ram.ready
+    cr = ram.cReady
+    dv = ram.valid
+    dop = ram.dOpcode
+    cap = ram.cap
+    rd = ram.readData
+    er = ram.eReady
+    memoryChecked = ram.checked
+    badRAM = ram.bad or core.memASize != std.clog2(C.dcacheBlockBytes) or core.memCSize != std.clog2(C.dcacheBlockBytes) or (core.memAValid and (core.memASource < 1 or core.memASource > (if C.nMSHRs > 0 { C.nMSHRs } else { 1 }))) or (core.memCValid and (core.memCSource < 1 or core.memCSource > (if C.nMSHRs > 0 { C.nMSHRs } else { 1 }))) or (core.memEValid and core.memESink != 1)
+  } else {
+    source = 0
+    ar = false
+    cr = false
+    dv = false
+    dop = 0
+    cap = 0
+    rd = 0
+    er = false
+    memoryChecked = false
+  }
+  const address = core.auto_buffer_out_a_bits_address
+  const device = ATOMIC_DEVICE and core.auto_buffer_out_a_bits_source == 1 and address == 0x02000000
+  const add = core.auto_buffer_out_a_bits_opcode == 2 and core.auto_buffer_out_a_bits_param == 4
+  const logical = core.auto_buffer_out_a_bits_opcode == 3 and core.auto_buffer_out_a_bits_param == 0
+  const fullWord = core.auto_buffer_out_a_bits_size == std.clog2(C.xLen/8) and core.auto_buffer_out_a_bits_mask == (1 << (C.xLen/8)) - 1
+  const validDevice = device and (add or logical) and fullWord
+  // A single external word with the same SRAM index exercises uncached Get and PutFullData.
+  const put = core.auto_buffer_out_a_bits_opcode == 0
+  const dramWord = C.useDataScratchpad and !ATOMIC_DEVICE and address == addr.dramBase and
+                   core.auto_buffer_out_a_bits_source == 1 and fullWord and (put or core.auto_buffer_out_a_bits_opcode == 4)
+  if ATOMIC_DEVICE {
+    reg value:Unsigned(bits=C.dLen) = 5
+    reg prior:Unsigned(bits=C.dLen):[ordering="old"] = nil
+    if device and !busy and core.auto_buffer_out_a_valid != 0 {
+      prior = value
+      if add {
+        wrap value += core.auto_buffer_out_a_bits_data
+      } else {
+        value ^= core.auto_buffer_out_a_bits_data
+      }
+    }
+    responseData = if deviceReply { prior } else { beat }
+  } elif C.useDataScratchpad {
+    reg word:Unsigned(bits=C.dLen):[ordering="old"] = 0
+    if dramWord and put and !busy and core.auto_buffer_out_a_valid != 0 {
+      word = core.auto_buffer_out_a_bits_data
+    }
+    responseData = if deviceReply { word } else { beat }
+  } else {
+    responseData = beat
+  }
+  const hint = C.icachePrefetch and core.auto_buffer_out_a_bits_source == 2 and core.auto_buffer_out_a_bits_opcode == 5 and core.auto_buffer_out_a_bits_size == std.clog2(C.icacheBlockBytes)
+  hinted = hint and !busy and core.auto_buffer_out_a_valid != 0
+  const bootLine = address >= addr.sageROM and address < addr.sageROM + 4*(WORDS - DEBUG_WORDS)
+  const debugLine = DEBUG_WORDS > 0 and address >= 0x800 and address < 0x800 + 4*DEBUG_WORDS
+  if rst {
+    busy = false
+    index = 0
+  } elif !busy and core.auto_buffer_out_a_valid != 0 {
+    index = 0
+    base = if debugLine { WORDS - DEBUG_WORDS + ((address - 0x800)#[0..<32] >> 2) } else { ((address - addr.sageROM)#[0..<32] >> 2) }
+    busy = true
+    hintReply = hint
+    deviceReply = device or dramWord
+    storeAck = dramWord and put
+  } elif busy and core.auto_buffer_out_d_ready != 0 {
+    if hintReply or deviceReply or index == C.icacheBlockBytes/4 - (C.dLen/32) {
+      busy = false
+      deviceReply = false
+    }
+    wrap index += C.dLen/32
+  }
+  traceTime = core.auto_broadcast_out_time#[0..<C.xLen]
+  accReady = core.accReady
+  accDone = core.accDone
+  accError = core.accError
+  accResult = core.accResult
+  ext = core.ext
+  ingress = core.ingress
+  success = core.auto_broadcast_out_insns_0_valid != 0 and core.auto_broadcast_out_insns_0_iaddr == successPC
+  privilege = core.auto_broadcast_out_insns_0_priv
+  trapValue = core.auto_broadcast_out_insns_0_tval
+  watchValid = core.watchValid
+  watchAction = core.watchAction
+  traceValid = core.auto_broadcast_out_insns_0_valid != 0
+  tracePC = core.auto_broadcast_out_insns_0_iaddr
+  cause = core.auto_broadcast_out_insns_0_cause
+  trap = core.auto_broadcast_out_insns_0_exception
+  const getLine = core.auto_buffer_out_a_bits_source == 0 and core.auto_buffer_out_a_bits_size == std.clog2(C.icacheBlockBytes) and core.auto_buffer_out_a_bits_opcode == 4
+  badFetch = badRAM or (!busy and core.auto_buffer_out_a_valid != 0 and !validDevice and !dramWord and !hint and (!getLine or !(bootLine or debugLine)))
+}
+
+pub mod BootROM<C>(clk:Clock, program:[16]U32, rst:Reset, successPC:Unsigned(bits=C.xLen)) -> (badFetch:Bool@[], cause:Unsigned(bits=C.xLen)@[], privilege:U3@[], success:Bool@[], tracePC:Unsigned(bits=C.xLen)@[], traceValid:Bool@[], trap:U1@[], trapValue:Unsigned(bits=C.xLen)@[]) {
+  const rom = Image<C=C, WORDS=16>(clk, program, rst, successPC)
+  success = rom.success
+  privilege = rom.privilege
+  trapValue = rom.trapValue
+  traceValid = rom.traceValid
+  tracePC = rom.tracePC
+  trap = rom.trap
+  cause = rom.cause
+  badFetch = rom.badFetch
+}

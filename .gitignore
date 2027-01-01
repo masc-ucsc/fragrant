@@ -1,0 +1,52 @@
+# Bazel outputs and local compiler selection
+/bazel-*
+/.bazelrc.local
+/.bazelrc.toolchain
+/.bazelrc.toolchain.*
+/MODULE.bazel.lock
+/compile_commands.json
+
+# LiveHD, simulators and experiment outputs
+build/
+/tmp*/
+tmp/
+/cov/
+coverage/
+/lgdb*
+/lg[0-9]*/
+/abc.history
+/diag*.jsonl
+/color_stats.json
+/lefRWarning.log
+obj_dir/
+*.log
+*.ckpt
+*.lnast.txt
+*.lnast.raw.txt
+*.vcd
+*.fst
+*.o
+*.dSYM/
+perf.data*
+coverage*.info
+
+# RV64 benchmark images assembled from the guest sources
+/lavender/performance/sim/programs/**/*.hex
+
+# Local reference manuals and papers
+/etdoc.pdf
+/esp32s31.pdf
+/unoq.pdf
+/intermitent.pdf
+
+# Host tools and editors
+__pycache__/
+*.pyc
+.venv/
+.ruff_cache/
+.pytest_cache/
+.cache/
+.DS_Store
+*.sw[opn]
+*.tmp
+*~

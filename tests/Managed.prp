@@ -1,0 +1,240 @@
+const cfg = import("../lavender/performance/common/pyrope/XSConfig")
+const managed = import("../soc/Managed.Managed")
+const tl = import("../jasmine/Link")
+
+// Real Sage firmware. A failed comparison branches to itself and the
+// final resume never happens. No test-side DMI or release overrides.
+pub mod Boot(clock:Clock, reset:Reset, stall:U1) -> (
+  released:U1@[], halted:U8@[], retired:U8@[], commit:U1@[],
+  failed:U1@[], acknowledged:U1@[], mcuActive:U1@[],
+) {
+  const image:[64]U32 = (
+    // Copy the MCU GPIO program from offset 0xe0, then release the MCU.
+    0x600002b7, 0x710004b7, 0x70000437,
+    0x0e043303, 0x0064b023, 0x0e843303, 0x0064b423, 0x0f043303, 0x0064b823,
+    0x00100313, 0x0062bc23,
+    // Release Lavender and all Minions.
+    0x1ff00313, 0x0062b423,
+    // Enable DM through t2.
+    0x600013b7, 0x00100313, 0x0863b023,
+    // 32-bit SBA read on address, Minion reset vector.
+    0x00140337, 0x1c63b023, 0x80010337, 0x1c63b423,
+    // Wait for sbbusy to clear.
+    0x1c03b303, 0x01535313, 0x00137313, 0xfe031ae3,
+    // Require the loop instruction.
+    0x1e03b303, 0x06f00413, 0x00831063,
+    // Halt DM hart 4.
+    0x80040337, 0x00130313, 0x0863b023,
+    // Poll allhalted.
+    0x0883b303, 0x20037313, 0xfe030ce3,
+    // Access Register, RV64 dpc.
+    0x00320337, 0x7b130313, 0x0a63bc23,
+    // Require dpc == 0x80010000.
+    0x0203b303, 0x80010437, 0x02041413, 0x02045413, 0x00831063,
+    // Resume hart 4. Read the mailbox header and reply with the token
+    // in bits 63..48 and a success status in bits 31..0.
+    0x40040337, 0x00130313, 0x0863b023,
+    0x600103b7, 0x0003b303, 0x03035313, 0x03031313, 0x0063bc23, 0x0000006f,
+    0,0,0,0,0,0,
+    // MCU reads input pins, writes and reads the output latch, then
+    // copies the readback into output enable. All MMIO uses lw/sw.
+    0x610002b7, 0x0002a303, 0x0062a223, 0x0042a383, 0x0072a423, 0x0000006f, 0,0)
+  reg n:U7:[ordering="old"] = 0
+  reg busy:U1 = 0
+  reg packet:tl.Packet = nil
+  const load = U1(n < 64)
+  const accept = U1(busy == 0 and stall == 0)
+  mut response:tl.Packet = tl.idle
+  response.origin = 31
+  response.target = packet.origin
+  response.ch = tl.D
+  response.opcode = 1
+  response.size = packet.size
+  response.tl_source = packet.tl_source
+  response.data = 0x0000006f0000006f
+  // Trusted machine-mode source fixture, independent of Sage.
+  // Check the current read data before advancing to the next MMIO word.
+  reg state:U3:[ordering="old"] = 0
+  reg mismatch:U1 = 0
+  reg success:U1 = 0
+  const offset = if state == 4 { 0 } elif state == 5 { 8 } elif state < 3 { state << 3 } else { 24 }
+  const value = if state == 0 { 0xabcd001000080005 } elif state == 1 { 0x8000000000000000 }
+                elif state == 2 { 0x80001000 } else { 0 }
+  const chip = managed<C=cfg.small, sba=true, withMCU=true>(
+    clock, reset, sageReset=0, hold=load, scanSet=load, scanValid=1, scanPC=0x70000000,
+    load, index=n, word=image[n#[0..+6]], miso=0, pins=0x8000cafe,
+    client=(valid=U1(state < 7 and load == 0), source=0, mode=3, write=U1(state < 3 or state == 6),
+      address=0x60010000 + offset, value=value),
+    externalEnable=0, tck=0, tms=1, tdi=0, reqReady=accept, rspValid=busy, rsp=response)
+  if load == 0 and state < 7 {
+    if state != 3 or chip.clientData == 4 { wrap state += 1 }
+    if state == 4 and chip.clientData != 0xabcd000402080005 { mismatch = 1 }
+    if state == 5 and chip.clientData != 0 { mismatch = 1 }
+  }
+  if chip.suspend != 0 and chip.resumePC == 0x80001000 { success = 1 }
+  acknowledged = success
+  if chip.loaded != 0 { wrap n += 1 }
+  if chip.reqValid != 0 and accept != 0 {
+    busy = 1
+    packet = chip.req
+  } elif chip.rspReady != 0 and busy != 0 { busy = 0 }
+  released = chip.running
+  halted = chip.halted
+  retired = chip.retired
+  commit = chip.commit
+  mcuActive = U1(chip.mcuRun != 0 and chip.mcuRetired != 0 and chip.mcuPC == 0x71000014 and
+    chip.gpioOut == 0x8000cafe and chip.gpioEnable == 0x8000cafe)
+  // Entering Debug Mode emits a Minion trace exception on the halt edge.
+  failed = U1(chip.mcuFault != 0 or chip.mcuHalted != 0 or chip.mcuDevice.valid != 0 or chip.smolRelease != 0 or
+    mismatch != 0 or chip.clientDenied != 0 or chip.fault != 0 or chip.trap != 0 or
+    (chip.exception & ~chip.halted) != 0 or chip.timedOut != 0 or
+    (chip.running == 0 and (chip.commit != 0 or chip.retired != 0 or chip.reqValid != 0)))
+}
+
+test managed.boot {
+  mut dut = Boot
+  mut seen:U8 = 0
+  mut cpu:U1 = 0
+  mut stop:U1 = 0
+  mut peers:U8 = 0
+  mut mcu:U1 = 0
+  mut resumed:U1 = 0
+  tick 3000 {
+    dut.reset = clock < 8
+    dut.stall = U1(clock%7 == 3)
+    step
+    assert(dut.failed == 0, "fault, exception or early boot")
+    seen |= dut.retired
+    cpu |= dut.commit
+    if dut.halted != 0 {
+      assert(dut.halted == 1, "only Minion 0 may stop")
+      peers |= dut.retired
+      mcu |= dut.mcuActive
+      stop = 1
+    } elif stop != 0 and (dut.retired & 1) != 0 { resumed = 1 }
+    if resumed != 0 and cpu != 0 and seen == 255 and dut.acknowledged != 0 { break }
+  }
+  assert(dut.released != 0 and cpu != 0 and seen == 255, "all nine Garden clients executed")
+  assert(stop != 0 and (peers & 254) != 0, "a sibling ran during the halt")
+  assert(mcu != 0, "MCU verified GPIO and ran during the Minion halt")
+  assert(dut.acknowledged != 0, "Sage acknowledged the suspend request")
+  assert(resumed != 0, "Sage verified the instruction and dpc, then resumed Minion 0")
+}
+
+// The MCU reads a sensor event on GPIO and requests a range of service levels.
+// Only Sage knows the limit in its private SRAM and the Garden release map.
+// Both CPUs enable MEIE with global traps disabled, then wait with WFI.
+pub mod Demand(clock:Clock, reset:Reset, event:U32, cap:U2) -> (
+  running:U1@[], enabled:U8@[], retired:U8@[], commit:U1@[], failed:U1@[],
+  result:U32@[], sequence:U32@[], sagePC:U64@[], mcuPC:U64@[],
+) {
+  const image:[72]U32 = (
+    // t0 = control, s1 = MCU SRAM, s0 = Sage SRAM. Copy [s0+192,s0+288)
+    // one doubleword at a time. The last Sage word is the power cap.
+    0x600002b7, 0x710004b7, 0x70000437,
+    0x12040693, 0x0c040713,
+    0x00073303, 0x0064b023, 0x00870713, 0x00848493, 0xfed718e3,
+    // Set mie, release the MCU, WFI, then read the tagged request.
+    0x00100313, 0x00b31313, 0x30431073,
+    0x00100593, 0x00b2bc23, 0x10500073, 0x0282b303,
+    // a0 = (reason << 8) | grant. Reject an unknown service with reason 2.
+    0x0ff37393, 0x20000513, 0x04b39e63,
+    // a3 = minimum (bits 15..12), t2 = desired (bits 11..8).
+    0x00c35693, 0x00f6f693, 0x00835393, 0x00f3f393,
+    // Reason 3 for zero demand or an inverted range.
+    0x30000513, 0x04038263, 0x04d3e063,
+    // Cap positive t2 at service 1's maximum of 2. If t2 < a3 even
+    // with unlimited power, report reason 4 (unsupported minimum).
+    0x0075b3b3, 0x00138393, 0x40000513, 0x02d3e863,
+    // Only the remaining denials are temporary (reason 1). Limit t2
+    // by the budget at s0+188 and skip release for zero or t2 < a3.
+    0x10000513, 0x0bc46703, 0x00777463, 0x00070393, 0x00038e63, 0x00d3ec63,
+    // Grant t2 with reason 0. Level 1 releases Lavender. Level 2 adds Minion 0.
+    0x00038513, 0x00100613, 0x00b50463, 0x00300613, 0x00c2b423,
+    // Echo the sequence with the decision, then spin.
+    0x02035313, 0x02031313, 0x00a36333, 0x0262b423, 0x0000006f, cap,
+    // MCU image at +192. Read GPIO with lwu, post with sd, then WFI.
+    0x00100313, 0x00b31313, 0x30431073, 0x610002b7,
+    0x610013b7, 0x0002e403, 0x0083b423, 0x10500073,
+    // Read and consume the whole tagged reply. Require idle.
+    0x0083b483, 0x0093b023, 0x0003b503, 0x00051063,
+    // srli / andi extract the reason. xori / seqz recognize only 1.
+    0x0084d513, 0x0ff57513, 0x00154513, 0x00153513,
+    // For the test, add the MCU retry decision at GPIO bit 16 and
+    // display the original sequence separately on gpioEnable.
+    0x01051513, 0x00956533, 0x00a2a223, 0x0204d493, 0x0092a423, 0x0000006f, 0,0)
+  reg n:U7:[ordering="old"] = 0
+  const load = U1(n < 72)
+  reg busy:U1:[ordering="old"] = 0
+  reg packet:tl.Packet = nil
+  mut response:tl.Packet = tl.idle
+  response.origin = 31
+  response.target = packet.origin
+  response.ch = tl.D
+  response.opcode = 1
+  response.size = packet.size
+  response.tl_source = packet.tl_source
+  response.data = 0x0000006f0000006f
+  const chip = managed<C=cfg.small, withMCU=true>(
+    clock, reset, sageReset=0, hold=load, scanSet=load, scanValid=1, scanPC=0x70000000,
+    load, index=n, word=if load != 0 { image[n] } else { 0 }, miso=0, pins=event,
+    externalEnable=0, tck=0, tms=1, tdi=0, reqReady=busy ^ 1, rspValid=busy, rsp=response)
+  if chip.loaded != 0 { wrap n += 1 }
+  if chip.reqValid != 0 and busy == 0 {
+    busy = 1
+    packet = chip.req
+  } elif chip.rspReady != 0 and busy != 0 { busy = 0 }
+  running = chip.running
+  enabled = chip.enabled
+  retired = chip.retired
+  commit = chip.commit
+  result = chip.gpioOut
+  sequence = chip.gpioEnable
+  sagePC = chip.sagePC
+  mcuPC = chip.mcuPC
+  failed = U1(chip.mcuFault != 0 or chip.fault != 0 or chip.trap != 0 or chip.exception != 0 or
+    chip.mcuDevice.valid != 0 or chip.smolRelease != 0 or (chip.running == 0 and chip.reqValid != 0))
+}
+
+test managed.demand {
+  mut d = Demand
+  mut cpu:U1 = 0
+  mut workers:U8 = 0
+  // Sweep every combination of minimum, desired and budget from 0 to 3.
+  // Then check the full four-bit range and unknown services at high
+  // and zero power, including a malformed request for an unknown service.
+  tick 69*2048 {
+    const scenario = clock >> 11
+    const service = if scenario >= 66 { 2 } else { 1 }
+    const minimum = if scenario == 65 { 15 } elif scenario >= 64 { 2 } else { scenario%4 }
+    const desired = if scenario == 68 { 0 } elif scenario >= 64 { 15 } else { (scenario >> 2)%4 }
+    d.reset = clock%2048 < 8
+    d.cap = if scenario >= 67 { 0 } elif scenario >= 64 { 3 } else { (scenario >> 4)%4 }
+    d.event = 0xa5cd0000 | (minimum << 12) | (desired << 8) | service
+    step
+    if clock%2048 < 8 {
+      cpu = 0
+      workers = 0
+    } else {
+      // Pick the highest supported level in the allowed interval.
+      const level = if service != 1 { 0 }
+                    elif minimum <= 2 and desired >= 2 and d.cap >= 2 { 2 }
+                    elif minimum <= 1 and desired >= 1 and d.cap >= 1 { 1 }
+                    else { 0 }
+      const reason = if level != 0 { 0 } elif service != 1 { 2 }
+                     elif desired == 0 or minimum > desired { 3 }
+                     elif minimum > 2 { 4 } else { 1 }
+      assert(d.failed == 0, "MCU, Sage or worker fault, or mailbox escaped to a peripheral")
+      assert(d.running == 0 or level != 0, "no release for denied work")
+      assert(d.enabled == 0 or (level == 2 and d.enabled == 1), "only the selected worker may start")
+      cpu |= d.commit
+      workers |= d.retired
+      if clock%2048 == 2047 {
+        assert(d.sequence == 1 and (d.result & 255) == level, "MCU consumed Sage's tagged grant")
+        assert(((d.result >> 8) & 255) == reason, "Sage returned the correct reason")
+        assert((d.result >> 16) == U1(reason == 1), "MCU may retry only a power-limited request")
+        assert(cpu == U1(level != 0) and workers == U1(level == 2), "exactly the granted clients executed")
+      }
+    }
+  }
+}

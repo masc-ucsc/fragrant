@@ -1,0 +1,217 @@
+const tap = import("../lavender/performance/cache/pyrope/L2Tap")
+const layout = import("AddressMap")
+
+// DMI subset for one Garden. Hart indices 0 Sage, 1 Lavender, 2..3 Smol,
+// 4..11 Minions, 12 optional application MCU. An absent slot never aliases another hart.
+pub type Request = (op:U2, address:U7, data:U32)
+pub type Response = (valid:U1, failed:U1, data:U32)
+pub const idle:Request = (op=0, address=0, data=0)
+pub const empty:Response = (valid=0, failed=0, data=0)
+
+pub mod Debug<words=16384, timeout=255, sba=true, H=12>(
+  clock:Clock, reset:Reset, externalEnable:U1, claim:U1,
+  external:Request, externalReady:U1, internal:Request, internalReady:U1,
+  present:Unsigned(bits=H), available:Unsigned(bits=H), halted:Unsigned(bits=H), resetting:Unsigned(bits=H),
+  pcValid:Unsigned(bits=H), dpc:[H]U64, sageRegister:U64=0, memory:tap.Reply=tap.waiting,
+) -> (
+  inspect:U5@[], owned:U1@[], takeExternal:U1@[], takeInternal:U1@[],
+  externalReply:Response@[], internalReply:Response@[],
+  halt:Unsigned(bits=H)@[], resume:Unsigned(bits=H)@[], resetHalt:Unsigned(bits=H)@[], wake:Unsigned(bits=H)@[], timedOut:Unsigned(bits=H)@[],
+  request:tap.Request@[],
+) {
+  cassert(H == 12 or H == 13)
+  cassert(timeout >= 2 and timeout <= 65535)
+  // One synchronous operation per accepted transfer. Each master has its
+  // own reply register. A stalled Sage cannot block external ownership.
+  reg fromJtag:Response:[ordering="old"] = empty
+  reg fromSage:Response:[ordering="old"] = empty
+  const ext = externalEnable != 0 and claim != 0
+  const active = !reset
+  owned = U1(ext and active)
+  takeExternal = U1(active and ext and fromJtag.valid == 0)
+  takeInternal = U1(active and !ext and fromSage.valid == 0)
+  externalReply = if active and ext { fromJtag } else { empty }
+  internalReply = if active { fromSage } else { empty }
+  const msg = if ext { external } else { internal }
+  const accept = msg.op != 0 and (takeExternal | takeInternal) != 0
+  const wr = accept and msg.op == 2
+  const rd = accept and msg.op == 1
+  const addr = msg.address
+  const value = msg.data
+  reg enabled:U1:[ordering="old"] = 0
+  reg selected:U10:[ordering="old"] = 0
+  reg haltBits:Unsigned(bits=H):[ordering="old"] = 0
+  reg goBits:Unsigned(bits=H):[ordering="old"] = 0
+  reg resetBits:Unsigned(bits=H):[ordering="old"] = 0
+  reg seenReset:Unsigned(bits=H):[ordering="old"] = 0
+  reg ack:Unsigned(bits=H):[ordering="old"] = 0
+  reg expired:Unsigned(bits=H):[ordering="old"] = 0
+  reg data:U64:[ordering="old"] = 0
+  reg error:U3:[ordering="old"] = 0
+  inspect = value#[0..+5]
+  const control = wr and addr == 0x10
+  const sel = if control { value#[16..+10] } else { selected }
+  const mask = if sel < H { (1 << sel#[0..+4])#[0..+H] } else { 0 }
+  const target:Unsigned(bits=H) = present & mask
+  const live:Unsigned(bits=H) = available & present & ~resetting
+  const stopped:Unsigned(bits=H) = halted & live
+  const running:Unsigned(bits=H) = live & ~stopped
+  const on = enabled != 0
+  const off = control and value#[0] == 0
+  const permit = ext or sel != 0
+  halt = if on { haltBits & present } else { 0 }
+  resume = if on { goBits & live } else { 0 }
+  resetHalt = if on { resetBits & present } else { 0 }
+  wake = halt | resume
+  timedOut = expired
+  const done:Unsigned(bits=H) = goBits & running
+  mut timeoutMask:Unsigned(bits=H) = 0
+  for i in 0..<H {
+    reg ticks:Unsigned(max=timeout) = 0
+    if !on or ((haltBits & ~stopped) | goBits)#[i] == 0 or resetting#[i] != 0 {
+      ticks = 0
+    } elif ticks == timeout - 1 {
+      timeoutMask#[i] = 1
+      ticks = 0
+    } else { wrap ticks += 1 }
+  }
+  const status = 0xa3 | ((U1((target & stopped) != 0)*3) << 8) | ((U1((target & running) != 0)*3) << 10) |
+    ((U1((target & ~live) != 0)*3) << 12) | ((U1(target == 0)*3) << 14) |
+    ((U1((ack & target) != 0)*3) << 16) | ((U1((seenReset & target) != 0)*3) << 18)
+  const csr = enabled | (selected << 16)
+  mut pc:U64 = 0
+  for i in 0..<H {
+    if target#[i] != 0 { pc = dpc[i] }
+  }
+  if control { enabled = value#[0] }
+  if off {
+    selected = 0
+    haltBits = 0
+    goBits = 0
+    resetBits = 0
+    ack = 0
+    seenReset = 0
+    expired = 0
+    error = 0
+    data = 0
+  } elif on {
+    const change:Unsigned(bits=H) = if control and permit { target } else { 0 }
+    const issueHalt:Unsigned(bits=H) = if value#[31] != 0 { change } else { 0 }
+    const issueGo:Unsigned(bits=H) = if value#[30] != 0 and value#[31] == 0 { change & stopped } else { 0 }
+    haltBits = ((haltBits & ~change) | issueHalt) & ~timeoutMask
+    goBits = ((goBits & ~done & ~change) | issueGo) & ~timeoutMask
+    ack = (ack | done) & ~issueGo
+    expired = (expired & ~change) | timeoutMask
+    seenReset = (if value#[28] != 0 { seenReset & ~change } else { seenReset }) | resetting
+    if control {
+      selected = sel
+      if value#[3] != 0 { resetBits |= change }
+      elif value#[2] != 0 { resetBits &= ~change }
+    }
+    if wr and addr == 0x16 { error &= ~value#[8..+3] }
+    if wr and addr == 4 { data#[0..+32] = value }
+    if wr and addr == 5 { data#[32..+32] = value }
+    // Access Register, read-only RV64 dpc, using a real hart response.
+    if wr and addr == 0x17 and error == 0 {
+      if !permit or (stopped & target) == 0 { error = 4 }
+      elif sel == 0 and value >> 5 == (0x00321000 >> 5) { data = sageRegister }
+      elif value != 0x003207b1 or (pcValid & target) == 0 { error = 2 }
+      else { data = pc }
+    }
+  }
+
+  // 32/64-bit aligned SBA transfers through the Garden L2. The operation
+  // remains attached to the DM even when its controller changes.
+  mut busData:U32 = 0
+  request = tap.quiet
+  if sba {
+    reg pending:U1:[ordering="old"] = 0
+    reg store:U1 = 0
+    reg pointer:U32:[ordering="old"] = 0
+    reg lane:U64:[ordering="old"] = 0
+    reg width:U3:[ordering="old"] = 2
+    reg autoInc:U1 = 0
+    reg readAddr:U1 = 0
+    reg readData:U1 = 0
+    reg busyError:U1 = 0
+    reg busError:U3 = 0
+    const next = if wr and addr == 0x39 { value } else { pointer }
+    const start = on and ((wr and addr == 0x39 and readAddr != 0) or
+                  (addr == 0x3c and (wr or (rd and readData != 0))))
+    const offset = pointer#[0..+6]
+    const wide = width == 3
+    request.valid = pending
+    request.key = pointer >> 6
+    request.mask = ((if wide { 255 } else { 15 }) << offset)#[0..+64]
+    request.bits = (lane << (offset << 3))#[0..+512]
+    request.write = store
+    busData = match addr {
+      == 0x38 { (1 << 29) | (busyError << 22) | (pending << 21) | (readAddr << 20) |
+        (width << 17) | (autoInc << 16) | (readData << 15) | (busError << 12) | (32 << 5) | 12 }
+      == 0x39 { pointer }
+      == 0x3c { lane#[0..+32] }
+      == 0x3d { lane#[32..+32] }
+      else { 0 }
+    }
+    if pending != 0 {
+      if on and accept and ((addr == 0x39 and wr) or addr == 0x3c or addr == 0x3d) { busyError = 1 }
+      if memory.ready != 0 {
+        pending = 0
+        if memory.bad != 0 { busError = 2 }
+        else {
+          if store == 0 {
+            const result = (memory.bits >> (offset << 3))#[0..+64]
+            lane = if wide { result } else { result#[0..+32] }
+          }
+          if autoInc != 0 { wrap pointer += if wide { 8 } else { 4 } }
+        }
+      }
+    } elif !on or off {
+      pointer = 0
+      lane = 0
+      width = 2
+      autoInc = 0
+      readAddr = 0
+      readData = 0
+      busyError = 0
+      busError = 0
+    } elif wr and addr == 0x38 {
+      busyError &= ~value#[22]
+      readAddr = value#[20]
+      width = value#[17..+3]
+      autoInc = value#[16]
+      readData = value#[15]
+      busError &= ~value#[12..+3]
+    } elif busyError == 0 and busError == 0 {
+      if wr and addr == 0x39 { pointer = value }
+      if wr and addr == 0x3c { lane#[0..+32] = value }
+      if wr and addr == 0x3d { lane#[32..+32] = value }
+      if start {
+        if width != 2 and width != 3 { busError = 4 }
+        elif next < layout.dramBase or next >= layout.dramBase + 8*words { busError = 2 }
+        elif (next & (if wide { 7 } else { 3 })) != 0 { busError = 3 }
+        else {
+          pending = 1
+          store = U1(wr and addr == 0x3c)
+        }
+      }
+    }
+  }
+
+  const readback:U32 = match addr {
+    == 0x10 { csr }
+    == 0x11 { status }
+    == 0x16 { (error << 8) | 2 }
+    == 4 { data#[0..+32] }
+    == 5 { data#[32..+32] }
+    == 0x70 { expired }
+    else { busData }
+  }
+  const response:Response = (valid=1, failed=U1(msg.op == 3),
+    data=if rd and (on or addr == 0x10 or addr == 0x11) { readback } else { 0 })
+  if !ext or externalReady != 0 { fromJtag = empty }
+  if internalReady != 0 { fromSage = empty }
+  if accept {
+    if ext { fromJtag = response } else { fromSage = response }
+  }
+}

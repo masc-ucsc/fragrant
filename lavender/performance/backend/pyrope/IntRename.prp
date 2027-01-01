@@ -1,0 +1,209 @@
+const buffer     = import("RenameBuffer.RenameBuffer")
+const cfg        = import("../../common/pyrope/XSConfig")
+const u          = import("IntUop")
+const rat        = import("RenameTable")
+const free       = import("StdFreeList")
+const checkpoint = import("RenameCheckpoint.RenameCheckpoint")
+
+// Pipelined RAT reads plus the within-group bypass from Rename.scala.
+// Use a matching branch snapshot or rewind both maps to commit. The two
+// recovery stages correspond to the d1 and d2 registers in each table.
+pub mod IntRename<C=cfg.standard>(
+  arch:[C.retireWidth]u.Retire<C>,
+  clock:Clock,
+  flush:U1,
+  redirect:U1=0,
+  restarted:U1=0,
+  replaying:U1=0,
+  retry:U1=0,
+  truncate:U1=0,
+  early:u.Cut<C>=(head=0, slot=0, valid=0),
+  head:u.Index<C>=0,
+  retired:Unsigned(bits=std.clog2(C.retireWidth + 1))=0,
+  inst:[C.renameWidth]u.Inst,
+  mapped:U1=0,
+  reset:Reset,
+  space:U1,
+  tail:u.Index<C>,
+  valid:Unsigned(bits=C.renameWidth),
+) -> (
+  resume:U1@[],
+  confirmed:U1@[],
+  accept:U1@[],
+  fire:Unsigned(bits=C.renameWidth)@[],
+  ops:[C.renameWidth]u.Op<C>@[],
+  available:Unsigned(bits=std.clog2(C.intPregs))@[],
+) {
+  comptime const w = C.renameWidth
+  comptime const b = C.tagBits
+  cassert(w == C.rabWidth and C.commitWidth == w)
+  reg recovery:U2:[reset_pin=reset]           = 0
+  reg held:Unsigned(bits=w):[reset_pin=reset] = 0
+  mut decoded:[w]u.Decode = nil
+  wire branches:Unsigned(bits=w) = nil
+  mut nextReads:[2*w]rat.Read<32> = nil
+  wire aliases:Unsigned(bits=w) = nil
+  wire spec:[w]rat.Write<32,b>  = nil
+  // An EXU redirect can restore the saved group while older ROB rows
+  // drain. A superseding branch, replay or trap still rewinds at commit.
+  reg armed:U1:[reset_pin=reset] = 0
+  reg selected:u.Index<C>        = nil
+  // Once both ends agree on the redirect, the first corrected group
+  // may fill renamePipeDispatch while older ROB entries still drain.
+  // A second, older violation can supersede an in-progress walk.
+  reg memory:U1:[reset_pin=reset] = 0
+  const restart = U1(flush == 0 and early.valid != 0 and replaying != 0 and (armed == 0 or memory == 0 or selected != early.slot))
+  resume = U1(armed != 0 and early.valid != 0 and selected == early.slot and memory == replaying and restarted != 0)
+  const caught = if memory != 0 {
+    retry != 0 and head == selected
+  } else {
+    redirect != 0 and retired != 0 and (head + retired - 1)%C.opSlots == selected
+  }
+  confirmed = U1(armed != 0 and caught)
+  const rewind = (flush & (confirmed ^ 1)) | restart
+  const cp     = checkpoint<C>(clock, reset, flush=rewind, early, redirect, head, tail, retired, branches, aliases, add=spec)
+  const ctrl   = cp.control
+  const rab    = buffer<C>(
+    clock,
+    reset,
+    flush=rewind | ctrl.useSaved,
+    rollback=(head=head, slot=early.slot, valid=restart),
+    tail,
+    arch,
+    aliases,
+    add=spec,
+    control=ctrl,
+    walk=cp.walk,
+  )
+  if flush != 0 or truncate != 0 {
+    armed = 0
+  } elif ctrl.useSaved != 0 or restart != 0 {
+    memory   = restart
+    armed    = 1
+    selected = early.slot
+  }
+  const restore = ctrl.useSaved | rab.restore
+  mut updates:[w]rat.Write<32,b> = nil
+  for i in 0..<w {
+    updates[i] = if rab.restoring != 0 { rab.replay[i] } elif recovery#[1] != 0 { cp.walk[i] } else { spec[i] }
+  }
+  wire update:U1 = nil
+  mut moves:Unsigned(bits=w)   = 0
+  mut writes:Unsigned(bits=w)  = 0
+  mut request:Unsigned(bits=w) = 0
+  for i in 0..<w {
+    reg lane:u.Decode = nil
+    decoded[i] = lane
+    mut input = u.decode(inst=inst[i])
+    // Only configurations without a speculative translation port serialize loads.
+    if mapped != 0 and input.unit == u.load {
+      input.unit = u.ordered
+    }
+    nextReads[2*i]     = (addr=input.rs1, hold=update ^ 1)
+    nextReads[2*i + 1] = (addr=input.rs2, hold=update ^ 1)
+    if update != 0 {
+      lane = input
+    }
+    moves#[i]   = U1(u.move(inst=decoded[i].inst))
+    writes#[i]  = held#[i] & U1(decoded[i].rd != 0)
+    request#[i] = writes#[i] & (moves#[i] ^ 1)
+  }
+  // FusionDecoder.FusedLui32[w]. A pair must retire atomically, so
+  // enable this only when one simple run fits one physical ROB entry.
+  mut folded:Unsigned(bits=w) = 0
+  if C.robCompression and C.highDensityRobCompression {
+    for i in 1..<w {
+      const a    = decoded[i - 1]
+      const z    = decoded[i]
+      const code = z.inst.x & 0x707f
+      if held#[i - 1] != 0
+        and held#[i] != 0
+        and a.unit == u.alu
+        and z.unit == u.alu
+        and a.inst.x#[0..+7] == 0x37
+        and (code == 0x13 or code == 0x1b)
+        and a.rd != 0
+        and z.rs1 == a.rd
+        and z.rd == a.rd
+        and moves#[i] == 0 {
+        folded#[i - 1]  = 1
+        writes#[i - 1]  = 0
+        request#[i - 1] = 0
+      }
+    }
+  }
+  aliases = moves
+  const table = rat.RenameTable<B=b, C=C>(clock, reset, reads=nextReads, spec=updates, control=ctrl, arch=rab.write, redirect=restore)
+  mut previous:[w]u.Tag<C>     = nil
+  mut release:Unsigned(bits=w) = 0
+  for i in 0..<w {
+    reg old:u.Tag<C> = nil
+    previous[i] = old
+    release#[i] = table.free#[i] & U1(old != 0)
+    old         = table.old[i]
+  }
+  wire allocate:U1 = nil
+  const tags = free.StdFreeList<B=b, C=C, physical=C.intPregs>(
+    clock,
+    reset,
+    allocate,
+    control=ctrl,
+    redirect=restore,
+    commit=1,
+    archAlloc=rab.allocated,
+    request,
+    release,
+    tags=previous,
+    walk=recovery#[1] | rab.restoring,
+    walkReq=if rab.restoring != 0 { rab.physical } else { cp.request },
+  )
+  available = tags.available
+  const permitted = (early.valid == 0 and armed == 0) or resume != 0
+  const running   = flush == 0 and permitted and recovery == 0 and rab.recovering == 0
+  const send      = running and space != 0 and tags.canAllocate != 0 and rab.room != 0
+  // The RAT read addresses can enter on the restore edge. The held
+  // group cannot allocate until both recovery pipelines have released.
+  accept   = U1(send or (held == 0 and (running or (permitted and flush == 0 and recovery == 2))))
+  allocate = U1(send or recovery#[1] != 0 or rab.restoring != 0)
+  fire     = if send { held } else { 0 }
+  recovery = (recovery#[0] << 1) | restore
+  if rewind != 0 or (early.valid != 0 and resume == 0) {
+    held = 0
+  } elif accept != 0 {
+    held = valid
+  }
+  update = accept
+  mut eligible:Unsigned(bits=w)   = 0
+  mut nextSpec:[w]rat.Write<32,b> = nil
+  for i in 0..<w {
+    const d = decoded[i]
+    eligible#[i] = fire#[i] & U1(d.unit == u.branch)
+    mut a    = table.result[2*i]
+    mut bTag = table.result[2*i + 1]
+    // AMOCAS reads the pre-rename destination, including same-group bypass.
+    mut compare = table.base#[d.rd*b..+b]
+    for j in 0..<i {
+      if writes#[j] != 0 and decoded[j].rd == d.rs1 {
+        a = nextSpec[j].data
+      }
+      if writes#[j] != 0 and decoded[j].rd == d.rd {
+        compare = nextSpec[j].data
+      }
+      if writes#[j] != 0 and decoded[j].rd == d.rs2 {
+        bTag = nextSpec[j].data
+      }
+    }
+    const dest = if moves#[i] != 0 { a } elif request#[i] != 0 { tags.candidate[i] } else { 0 }
+    nextSpec[i] = (addr=d.rd, data=dest, enable=U1(send) & writes#[i])
+    ops[i]      = (inst=d.inst, unit=d.unit, rd=d.rd, a=a, b=bTag, compare=compare, dst=dest, slot=(tail + i)%C.opSlots)
+    if folded#[i] != 0 {
+      ops[i].unit = u.upper
+      ops[i].rd   = 0
+    } elif i > 0 and folded#[(i + w - 1)%w] != 0 {
+      ops[i].unit = if d.inst.x#[3] != 0 { u.luiWord } else { u.luiAdd }
+      ops[i].a    = 0
+    }
+  }
+  spec     = nextSpec
+  branches = eligible
+}

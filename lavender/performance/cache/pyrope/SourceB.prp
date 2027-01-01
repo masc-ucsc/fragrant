@@ -1,0 +1,117 @@
+const cfg = import("../../common/pyrope/XSConfig")
+const dir = import("L2DirectoryPipe")
+pub type Grant<C> = (valid:U1, index:dir.Set<C>, tag:dir.Tag<C>)
+// VIPT alias bits above the page offset. Keep a one-bit channel for small L1s.
+pub type Probe<C> = (
+  opcode:U3, param:U2,
+  alias:Unsigned(bits=if C.indexBits + C.offsetBits > 12 { C.indexBits + C.offsetBits - 12 } else { 1 }),
+  index:dir.Set<C>, tag:dir.Tag<C>,
+)
+
+// Each pair keeps the losing requests and a round-robin grant mask.
+// The selected pair advances only on an output transfer.
+mod pairArb(clock:Clock, pending:U2, ready:U1, reset:Reset) -> (chosen:U2@[]) {
+  reg pendingMask:U2:[reset_pin=reset] = 0
+  reg rrGrantMask:U2:[reset_pin=reset] = 0
+  const candidates = pendingMask & rrGrantMask
+  const first = if candidates#[0] != 0 { 1 } else { candidates }
+  chosen = if (first & pending) != 0 { first } elif pending#[0] != 0 { 1 } else { pending }
+  if ready != 0 and pending != 0 {
+    pendingMask = pending & ~chosen
+    rrGrantMask = chosen#[0] << 1
+  }
+}
+
+pub mod ProbeArb(clock:Clock, pending:U4, ready:U1, reset:Reset) -> (win:U4@[]) {
+  reg selLow:U1:[reset_pin=reset] = 0
+  const lo = pending#[0..+2]
+  const hi = pending#[2..+2]
+  const low = U1(lo != 0 and (hi == 0 or selLow != 0))
+  const lowArb = pairArb(clock, reset, pending=lo, ready=ready & low)
+  const highArb = pairArb(clock, reset, pending=hi, ready=ready & ~low)
+  win = if low != 0 { lowArb.chosen } else { highArb.chosen << 2 }
+  if ready != 0 and pending != 0 {
+    selLow = if low != 0 { U1(hi == 0) } else { U1(lo != 0) }
+  }
+}
+
+// CoupledL2 TwoLevelRRArbiter. Accept is a per-entry handshake,
+// while the selected payload must also be visible under backpressure.
+pub mod ProbeSelect<C=cfg.standard>(
+  clock:Clock, reset:Reset, pending:U4, ready:U1, probes:[4]Probe<C>,
+) -> (accept:U4@[], issue:U1@[], chosen:Probe<C>@[]) {
+  const win = ProbeArb(clock, pending, ready, reset).win
+  mut out:Probe<C> = (alias=0, index=0, opcode=0, param=0, tag=0)
+  for i in 0..<4 {
+    if win#[i] != 0 {
+      out = probes[i]
+    }
+  }
+  accept = if ready != 0 { win } else { 0 }
+  issue  = U1(pending != 0)
+  chosen = out
+}
+
+pub mod SourceB<C=cfg.standard>(
+  clock:Clock,
+  grant:[C.l2Misses]Grant<C>,
+  ready:U1,
+  req:Probe<C>,
+  reset:Reset,
+  valid:U1,
+) -> (accept:U1@[], address:Unsigned(bits=C.paBits)@[], data:Unsigned(bits=8*C.beatBytes)@[], issue:U1@[], opcode:U3@[], param:U2@[]) {
+  comptime const setBits = std.clog2(C.l2Sets)
+  comptime const idBits = std.clog2(C.l2Misses)
+  cassert(C.sourceBits >= idBits)
+  mut conflict:U1                             = 0
+  mut id:Unsigned(bits=std.clog2(C.l2Misses)) = 0
+  mut busy:Unsigned(bits=C.l2Misses)          = 0
+  for i in 0..<C.l2Misses {
+    const g = grant[i]
+    busy#[i] = g.valid
+    if g.valid != 0 and g.tag == req.tag and g.index == req.index {
+      conflict = 1
+      id       = id | i
+    }
+  }
+
+  // Only an already-empty slot accepts a task. A simultaneous dequeue
+  // cannot make space in a full queue until the following cycle.
+  wire issued:U4 = nil
+  mut vacant:U1 = 0
+  mut pending:U4 = 0
+  mut probes:[4]Probe<C> = nil
+  for i in 0..<4 {
+    reg occupied:U1:[reset_pin=reset] = 0
+    reg eligible:U1:[reset_pin=reset] = 0
+    reg waitG:Unsigned(bits=C.sourceBits):[reset_pin=reset] = 0
+    reg payload:Probe<C>:[reset_pin=reset] = 0
+    probes[i] = payload
+    pending#[i] = occupied & eligible
+    if occupied != 0 {
+      if busy#[waitG#[0..+idBits]] == 0 {
+        eligible = 1
+      }
+      if issued#[i] != 0 {
+        occupied = 0
+      }
+    } else {
+      if valid != 0 and vacant == 0 {
+        occupied = 1
+        eligible = 1 ^ conflict
+        waitG = id
+        payload = req
+      }
+      vacant = 1
+    }
+  }
+  const selected = ProbeSelect<C>(clock, reset, pending, ready, probes)
+  const out = selected.chosen
+  issued = selected.accept
+  accept = vacant
+  issue = selected.issue
+  opcode   = out.opcode
+  param    = out.param
+  address  = (out.tag << (setBits + C.offsetBits)) | (out.index << C.offsetBits)
+  data     = out.alias << 1
+}

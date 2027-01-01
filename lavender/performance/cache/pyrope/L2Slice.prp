@@ -1,0 +1,636 @@
+const chi         = import("ChiData")
+const buffer      = import("GrantBuffer.GrantBuffer")
+const select      = import("MSHRSelector.MSHRSelector")
+const storage     = import("LlcDirectory.LlcDirectory")
+const arb         = import("L2Request")
+const source      = import("SourceB")
+const replacement = import("Refill")
+const cfg         = import("../../common/pyrope/XSConfig")
+const line        = import("Line")
+const directory   = import("Directory.L2Arrays")
+
+// S1 schedules one local set. S3 resolves tags and starts the two-cycle
+// data access. S5 queues a hit. GrantBuffer sends one beat per cycle.
+// Each occupied slot remembers its original L1 clients through arbitration.
+pub mod L2Slice<C=cfg.standard, words=512, linked=false, outerBus=false, coherent=false, agents=2>(
+  permission:U1=0,
+  incoming:line.Block=line.empty,
+  ack:Unsigned(bits=agents),
+  allow:U1,
+  run:U1=1,
+  lookupId:Unsigned(bits=std.clog2(C.l2Misses))=0,
+  lookupValid:U1=0,
+  checking:line.Key=0,
+  ackReady:U1=1,
+  dbidReady:U1=1,
+  txReady:U1=1,
+  recallReady:U1=0,
+  enabled:U1=1,
+  reply:Unsigned(bits=std.clog2(C.l2Misses))=0,
+  clients:Unsigned(bits=agents),
+  clock:Clock,
+  hint:U1,
+  hold:U1=0,
+  host:line.Key,
+  inspect:U1=0,
+  load:U1,
+  offset:U3,
+  probe:line.Query,
+  request:line.Query,
+  reset:Reset,
+  store:line.Block,
+  word:U64,
+) -> (
+  accepted:U1@[],
+  needDbid:U1@[],
+  txPending:U1@[],
+  txLast:U1@[],
+  compAck:U1@[],
+  dbid:Unsigned(bits=std.clog2(C.l2Misses))@[],
+  dataReady:U1@[],
+  storeRoom:U1@[],
+  copyPending:U1@[],
+  transactions:[C.l2Misses]line.Query@[],
+  recall:line.Query@[],
+  outerReady:U1@[],
+  outerHit:U1@[],
+  ramWrite:U1@[],
+  bankBusy:U1@[],
+  evict:line.Query@[],
+  fill:U1@[],
+  filling:U1@[],
+  finalBeat:U1@[],
+  grants:[C.l2Misses]source.Grant<C>@[],
+  hit:U1@[],
+  miss:U1@[],
+  missId:Unsigned(bits=std.clog2(C.l2Misses))@[],
+  offer:U1@[],
+  owners:Unsigned(bits=agents)@[],
+  readback:U64@[],
+  response:line.Block@[],
+  snoop:line.Block@[],
+  waiting:U1@[],
+  wake:line.Query@[],
+  writeback:U1@[],
+) {
+  comptime const n      = words/(C.l2Banks*8)
+  comptime const m      = C.l2Misses
+  comptime const b      = std.clog2(m)
+  comptime const beats  = 64/C.beatBytes
+  comptime const stages = C.l2Cycles - 3
+  cassert(n >= 2 and n == 1 << std.clog2(n) and C.l2Cycles >= 5 and m >= 2)
+  reg ram:[n]U512                                                = nil
+  reg busy:Unsigned(bits=m):[reset_pin=reset]                    = 0
+  reg ready:Unsigned(bits=m):[reset_pin=reset]                   = 0
+  reg keys:[m]line.Key                                           = nil
+  reg hints:[m]U1                                                = nil
+  reg dest:[m]Unsigned(bits=agents)                              = nil
+  reg payload:[m]U512                                            = nil
+  reg poison:[m]U1                                               = nil
+  reg s2:Unsigned(bits=b):[reset_pin=reset]                      = 0
+  reg s3:Unsigned(bits=b):[reset_pin=reset]                      = 0
+  reg lookup:U2:[reset_pin=reset]                                = 0
+  reg valid:Unsigned(bits=stages):[reset_pin=reset]              = 0
+  reg index:[stages]Unsigned(bits=b)                             = nil
+  reg prev:line.Query:[reset_pin=reset]                          = (key=0, valid=0)
+  reg returnSlot:Unsigned(bits=b):[reset_pin=reset]              = 0
+  reg beat:Unsigned(bits=std.clog2(beats + 1)):[reset_pin=reset] = 0
+  reg cursor:Unsigned(bits=b):[reset_pin=reset]                  = 0
+  // RequestBuffer clears waitMS when the MSHR frees, then selects
+  // the waiter. The fabric may still be draining the I-cache response.
+  // Retain its payload and source, but permit the D-cache read to enter.
+  reg posted:Unsigned(bits=m):[reset_pin=reset]   = 0
+  reg released:Unsigned(bits=m):[reset_pin=reset] = 0
+  mut next      = busy
+  mut available = ready
+  mut duplicate = false
+  const idleSlots = busy ^ ((1 << m) - 1)
+  const slot      = select<C>(idle=idleSlots)
+  mut free:Unsigned(bits=b)     = 0
+  mut outer:Unsigned(bits=b)    = 0
+  mut pending                   = false
+  mut selected:Unsigned(bits=b) = 0
+  mut rank:Unsigned(bits=b + 1) = m
+  for i in 0..<m {
+    if slot.chosen#[i] != 0 {
+      free = i
+    }
+    if busy#[i] != 0 and keys[i] == request.key {
+      const independent = linked and dest[i] == 2 and clients == 1 and released#[i] != 0
+      duplicate = duplicate or !independent
+    }
+    const age = (i + m - cursor)%m
+    if ready#[i] != 0 and age < rank {
+      selected = i
+      rank     = age
+    }
+  }
+  const tagKey = keys[s3%m]
+  comptime const w = C.l2Ways
+  comptime const r = std.clog2(C.l2Sets)
+  reg way:[m]Unsigned(bits=std.clog2(w))          = nil
+  reg stale:Unsigned(bits=m):[reset_pin=reset]    = 0
+  reg held:Unsigned(bits=m):[reset_pin=reset]     = 0
+  reg release1:Unsigned(bits=m):[reset_pin=reset] = 0
+  reg release2:Unsigned(bits=m):[reset_pin=reset] = 0
+  reg buffered:Unsigned(bits=m):[reset_pin=reset] = 0
+  reg f2:Unsigned(bits=b):[reset_pin=reset]       = 0
+  reg f3:Unsigned(bits=b):[reset_pin=reset]       = 0
+  mut rows:[m]Unsigned(bits=r) = nil
+  mut todo                     = buffered
+  mut locked                   = held
+  mut first:Unsigned(bits=b)   = 0
+  mut issue                    = false
+  wire missed:U1                   = nil
+  wire retry:U1                    = nil
+  wire allocated:U1                = nil
+  wire concurrent:Unsigned(bits=w) = nil
+  // A returned line can make multiple attempts without reacquiring the
+  // outer bus. Keep its data private to the MSHR until S3 succeeds.
+  for i in 0..<m {
+    rows[i] = (keys[i]/C.l2Banks)%C.l2Sets
+    if !outerBus {
+      reg delay:Unsigned(bits=std.clog2(C.ramCycles + 1)):[reset_pin=reset] = 0
+      if busy#[i] == 0 {
+        delay = 0
+      } elif missed != 0 and s3 == i {
+        delay = C.ramCycles
+      } elif delay > 1 {
+        wrap delay -= 1
+      } elif delay == 1 and !pending {
+        outer   = i
+        pending = true
+        if allow != 0 and store.valid == 0 and probe.valid == 0 {
+          delay = 0
+        }
+      }
+    }
+    const candidate = replacement.Retry(
+      clock,
+      reset,
+      alloc=U1(allocated != 0 and slot.chosen#[i] != 0),
+      pending=buffered#[i],
+      retry=U1(retry != 0 and f3 == i),
+    )
+    if candidate.ready != 0 and !issue {
+      first = i
+      issue = true
+    }
+  }
+  // The shared LLC returns exactly the transaction it accepted.
+  // A standalone slice still exposes its timed local response.
+  missId = s3
+  if outerBus {
+    outer   = reply
+    pending = allow != 0
+  }
+  waiting = U1(pending)
+  mut received = U1(pending and allow != 0 and store.valid == 0 and probe.valid == 0)
+  reg dataless:Unsigned(bits=m):[reset_pin=reset]  = 0
+  reg localData:Unsigned(bits=m):[reset_pin=reset] = 0
+  reg dirtyData:Unsigned(bits=m):[reset_pin=reset] = 0
+  reg firstBeat:Unsigned(bits=m):[reset_pin=reset] = 0
+  wire copyReady:U1 = nil
+  for i in 0..<m {
+    transactions[i] = (key=keys[i], valid=firstBeat#[i] & busy#[i] & (stale#[i] ^ 1))
+  }
+  const keyAtHome = keys[outer%m]
+  mut remote       = ram[(keyAtHome/C.l2Banks)%n]
+  mut corrupted:U1 = 0
+  if coherent {
+    // A CompData transfer updates the private backing line before
+    // this node can issue a lookup. A local spill cannot overwrite
+    // data from a newer ownership generation.
+    reg image:[n]U512                          = nil
+    reg bad:Unsigned(bits=n):[reset_pin=reset] = 0
+    const address = (keyAtHome/C.l2Banks)%n
+    remote    = image[address]
+    corrupted = bad#[address]
+    if incoming.valid != 0 {
+      image[(incoming.key/C.l2Banks)%n] = incoming.bits
+      bad#[(incoming.key/C.l2Banks)%n]  = incoming.corrupt
+    }
+    if store.valid != 0 {
+      image[(store.key/C.l2Banks)%n] = store.bits
+      bad#[(store.key/C.l2Banks)%n]  = store.corrupt
+    }
+  }
+  const fromLLC             = localData#[outer] != 0
+  const arriving:line.Block = (
+    bits=if fromLLC { payload[outer%m] } else { remote },
+    corrupt=if fromLLC { poison[outer%m] } else { corrupted },
+    key=keyAtHome,
+    valid=received,
+  )
+  dataReady = 1
+  compAck   = 0
+  dbid      = 0
+  mut granted:Unsigned(bits=m) = 0
+  if outerBus {
+    // The CHI data channel carries every beat. Release the refill only
+    // after the final beat has arrived and the response port is free.
+    const rx = chi.RXDAT<C>(
+      clock,
+      reset,
+      start=received,
+      dataless=dataless#[outer],
+      id=outer,
+      block=arriving,
+      accept=U1(store.valid == 0 and probe.valid == 0),
+      ackReady,
+    )
+    compAck   = rx.compAck
+    dbid      = rx.dbid
+    dataReady = rx.ready
+    if rx.complete != 0 {
+      // MakeUnique returns Comp without RAM or an L2 fill. The
+      // store buffer supplies the complete payload at L1 install.
+      if dataless#[rx.txn] != 0 {
+        granted#[rx.txn]  = 1
+        poison[rx.txn%m]  = 0
+        payload[rx.txn%m] = 0
+      } else {
+        payload[rx.txn%m] = rx.value.bits
+        poison[rx.txn%m]  = rx.value.corrupt
+        todo#[rx.txn]     = 1
+      }
+    }
+  } elif received != 0 {
+    payload[outer%m] = remote
+    poison[outer%m]  = 0
+    todo#[outer]     = 1
+  }
+  const started  = if received != 0 { (1 << outer)#[0..<m] } else { 0 }
+  const start    = U1(issue and probe.valid == 0 and store.valid == 0)
+  const decision = replacement.Refill<C>(
+    clock,
+    reset,
+    fire=start,
+    row=rows[first%m],
+    rows,
+    ways=way,
+    valid=busy,
+    dirHit=held,
+    blockRefill=release1 | release2,
+    concurrent,
+  )
+  if start != 0 {
+    todo#[first] = 0
+  }
+  retry   = decision.retry
+  filling = decision.response
+  const preempt = copyReady == 0 or store.valid != 0 or probe.valid != 0 or inspect != 0 or hold != 0
+  // A younger store or invalidation can retire while we are waiting
+  // for a way. Discard that snapshot before it can overwrite newer data.
+  fill = U1(decision.response != 0 and stale#[f3] == 0 and retry == 0 and !preempt)
+  if decision.response != 0 and stale#[f3] != 0 {
+    next#[f3] = 0
+  } elif decision.response != 0 and fill == 0 {
+    todo#[f3] = 1
+  }
+  const refill             = keys[f3%m]
+  const fetched:line.Block = (bits=payload[f3%m], corrupt=poison[f3%m], key=refill, valid=fill)
+  const put                = if store.valid != 0 { store } else { fetched }
+  const refillHint         = hints[f3%m]
+  const occupied           = if fill != 0 { decision.occupied } else { 0 }
+  mut query:[2]line.Query = nil
+  // The unbuffered store and probe paths can preempt a lookup
+  // already at S3. Cancel just that slot and let the outstanding
+  // L1 MSHR reissue. Other data banks can still make progress.
+  const bankS3   = (tagKey/C.l2Banks)%C.dataSetSplit
+  const conflict = (store.valid != 0 and (store.key/C.l2Banks)%C.dataSetSplit == bankS3)
+    or (probe.valid != 0 and (probe.key/C.l2Banks)%C.dataSetSplit == bankS3)
+  const dirBank  = (tagKey/C.l2Banks)%C.dirSetSplit
+  // Host readback shares the physical tag and data banks. While the
+  // core is stopped a late speculative lookup must yield both ports.
+  const blocked = inspect != 0
+    or conflict
+    or (store.valid != 0 and (store.key/C.l2Banks)%C.dirSetSplit == dirBank)
+    or (probe.valid != 0 and (probe.key/C.l2Banks)%C.dirSetSplit == dirBank)
+  if lookup#[1] != 0 and blocked {
+    next#[s3] = 0
+  }
+  query[0] = (key=tagKey, valid=lookup#[1] & busy#[s3] & U1(!blocked))
+  query[1] = (key=if probe.valid != 0 { probe.key } else { host }, valid=1)
+  const tags     = directory<C>(
+    clock,
+    reset,
+    read=query,
+    put,
+    occupied,
+    dirty=store.valid | (fill & dirtyData#[f3]),
+    hint=hints[s3%m],
+    refillHint,
+    drop=probe,
+  )
+  const resident = tags.result[1]
+  const resolved = tags.result[0]
+  hit = resolved.valid
+  // A directory hit on a demand or prefetch precedes the data beat.
+  // This is a scheduling hint only. The load still checks the data tag.
+  // CustomL1Hint queues directory hits at S3. Include the registered
+  // MemBlock handoff. Refills can flow directly from the earlier stage.
+  // Each slice holds a hint by MSHR until its two-beat port is free.
+  // A refill wins a collision. Stale and released MSHRs lose their hint.
+  const responseSlot = index[stages - 1]%m
+  reg hintsDue:Unsigned(bits=m):[reset_pin=reset]                        = 0
+  reg occupiedHint:Unsigned(bits=std.clog2(beats + 1)):[reset_pin=reset] = 0
+  mut due = hintsDue & busy & ~stale
+  if valid#[stages - 1] != 0 and stale#[responseSlot] == 0 and dest[responseSlot]#[0] != 0 {
+    due#[responseSlot] = 1
+  }
+  const refilling = fill & dest[f3%m]#[0]
+  if refilling != 0 {
+    due#[f3%m] = 1
+  }
+  mut notify:Unsigned(bits=b) = f3
+  if refilling == 0 {
+    for i in 0..<m {
+      if due#[i] != 0 {
+        notify = i
+      }
+    }
+  }
+  wake = (key=keys[notify%m], valid=U1(due != 0 and occupiedHint == 0))
+  if wake.valid != 0 {
+    due#[notify%m] = 0
+    occupiedHint   = beats - 1
+  } elif occupiedHint != 0 {
+    wrap occupiedHint -= 1
+  }
+  hintsDue = due
+  miss     = query[0].valid & (hit ^ 1)
+  missed   = miss
+  const hostRow = (host/C.l2Banks)%n
+  const prior   = ram[hostRow]
+  mut view = if resident.valid != 0 { resident.bits } else { prior }
+  snoop = (bits=resident.bits, corrupt=resident.corrupt, key=resident.key, valid=resident.valid & probe.valid)
+  // Alias hits hold their way through the last acknowledged grant.
+  // A release in this slice is serviced at the eviction edge. Keep its
+  // reservation for the following two stages of the main pipe.
+  mut releasing:Unsigned(bits=m) = 0
+  concurrent = if fill != 0 { (1 << tags.writeWay)#[0..<w] } elif hit != 0 { (1 << tags.hitWay)#[0..<w] } else { 0 }
+  if hit != 0 {
+    way[s3%m]   = tags.hitWay
+    locked#[s3] = 1
+  }
+  if fill != 0 {
+    way[f3%m]      = tags.writeWay
+    releasing#[f3] = tags.victim.valid
+  }
+  release2 = release1
+  release1 = releasing
+  const victim = tags.victim
+  evict = (key=victim.key, valid=victim.valid)
+  const release:line.Block = if probe.valid != 0 { resident } else { victim }
+  writeback = release.valid & (probe.valid | tags.modified)
+  mut spill = release
+  spill.valid = writeback
+  outerReady  = 1
+  outerHit    = 0
+  recall      = line.idle
+  storeRoom   = 1
+  copyPending = 0
+  needDbid    = 0
+  txPending   = 0
+  txLast      = 0
+  if outerBus {
+    // A client-directory replacement sends a real SourceB request.
+    // Block this slice until the queue has accepted the address.
+    reg pendingProbe:line.Query:[reset_pin=reset] = (key=0, valid=0)
+    recall = pendingProbe
+    // An LLC hit moves the only current copy into the MSHR. A cancelled
+    // MSHR discards its data, so it must leave the line in the LLC.
+    const read:line.Query = (key=keys[lookupId%m], valid=lookupValid & (stale#[lookupId] ^ 1))
+    const copy            = chi.CopyBack<C>(
+      clock,
+      reset,
+      victim,
+      dirty=tags.modified,
+      accept=txReady & U1(probe.valid == 0 and inspect == 0),
+      dbidReady,
+      probe=checking,
+      read=read.key,
+    )
+    needDbid    = copy.request
+    txPending   = copy.sending
+    txLast      = copy.release.valid
+    copyReady   = copy.ready
+    storeRoom   = copy.space
+    copyPending = copy.blocked
+    const cache = storage<C>(clock, reset, run, read, release=copy.release, dirty=copy.modified, probe, host, inspect)
+    outerReady = cache.ready & (pendingProbe.valid ^ 1) & (copy.conflict ^ 1) & (victim.valid ^ 1)
+    outerHit   = (cache.result.valid | dataless#[lookupId]) & lookupValid
+    if cache.recall.valid != 0 {
+      pendingProbe = cache.recall
+    } elif recallReady != 0 {
+      pendingProbe = line.idle
+    }
+    // Another core can write a line after this slice evicts it. The LLC copy
+    // then sets the latency of a lookup, but the data comes from the home.
+    const current = cache.result.valid & U1(!coherent)
+    if lookupValid != 0 {
+      localData#[lookupId] = current
+      dirtyData#[lookupId] = cache.modified & U1(!coherent)
+      if current != 0 {
+        payload[lookupId%m] = cache.result.bits
+        poison[lookupId%m]  = cache.result.corrupt
+      }
+    }
+    if resident.valid == 0 and cache.result.valid != 0 {
+      if inspect != 0 {
+        view = cache.result.bits
+      }
+      if probe.valid != 0 and !coherent {
+        snoop = cache.result
+      }
+    }
+    if probe.valid == 0 or resident.valid == 0 {
+      spill = cache.write
+    }
+    // On an exclusive hit the directory has already given ownership
+    // to the RN. A snoop before refill must take the in-flight data.
+    if probe.valid != 0 and resident.valid == 0 {
+      for i in 0..<m {
+        if busy#[i] != 0 and stale#[i] == 0 and localData#[i] != 0 and probe.key == keys[i] {
+          snoop = (bits=payload[i], corrupt=poison[i], key=keys[i], valid=1)
+          spill = (bits=payload[i], corrupt=poison[i], key=keys[i], valid=dirtyData#[i])
+        }
+      }
+    }
+  } else {
+    copyReady = 1
+  }
+  ramWrite = spill.valid
+  readback = view#[offset*64..+64]
+  if load != 0 {
+    mut updated = prior
+    updated#[offset*64..+64] = word
+    ram[hostRow]             = updated
+  } elif spill.valid != 0 {
+    ram[(spill.key/C.l2Banks)%n] = spill.bits
+  }
+
+  // Invalidate snapshots still in the pipeline. An L1 keeps its MSHR
+  // until the last beat, so it will reissue a cancelled transaction.
+  mut invalid = stale
+  for i in 0..<m {
+    const key = keys[i]
+    if (probe.valid != 0 and probe.key == key) or (store.valid != 0 and store.key == key) or (
+        victim.valid != 0 and victim.key == key
+      ) {
+      invalid#[i] = 1
+    }
+  }
+  const chosen  = if beat != 0 { returnSlot } else { selected }
+  const sending = beat != 0 or rank < m
+  const last    = beat == beats - 1 or dataless#[chosen] != 0
+  // CustomL1L2Fabric queues two D beats per slice before the
+  // crossbar. Hold the MSHR payload through the final dequeue.
+  mut head    = chosen
+  mut present = sending
+  mut ending  = last
+  mut accept  = true
+  mut owner   = dest[chosen%m]
+  if linked {
+    const fabric = buffer<C=C, agents=agents>(
+      clock,
+      reset,
+      send=U1(sending),
+      first=U1(beat == 0),
+      last=U1(last),
+      clients=dest[chosen%m],
+      key=keys[chosen%m],
+      id=chosen,
+      ack,
+    )
+    head    = fabric.head
+    present = fabric.valid != 0
+    ending  = fabric.ending != 0
+    owner   = fabric.owners
+    accept  = fabric.accept != 0
+    grants  = fabric.grants
+  } else {
+    for i in 0..<m {
+      const local = keys[i]/C.l2Banks
+      grants[i] = (
+        valid=busy#[i] & ready#[i],
+        index=local%C.l2Sets,
+        tag=(local/C.l2Sets)#[0..+(C.paBits - C.offsetBits - std.clog2(C.l2Banks) - std.clog2(C.l2Sets))],
+      )
+    }
+  }
+  const done = present and ending and invalid#[head] == 0
+  finalBeat = U1(present and ending)
+  offer     = U1(present and ending and stale#[head] == 0) & owner#[0]
+  owners    = if linked { if present { owner } else { 0 } } elif done { owner } else { 0 }
+  response  = (bits=payload[head%m], corrupt=poison[head%m], key=keys[head%m], valid=U1(done))
+  const left = owner & (ack ^ ((1 << agents) - 1))
+  const pop  = U1(present and (if linked { left == 0 } else { !ending or left == 0 or invalid#[head] != 0 }))
+  if present and ending {
+    if pop != 0 {
+      next#[head] = 0
+    } elif !linked and ack != 0 {
+      dest[head%m] = left
+    }
+  }
+  if linked {
+    released = (released | posted) & next
+    posted   = if sending and accept and last { (1 << chosen)#[0..<m] } else { 0 }
+  }
+  if sending and accept and (linked or pop != 0) {
+    if last {
+      available#[chosen] = 0
+      beat               = 0
+      cursor             = (chosen + 1)%m
+    } else {
+      returnSlot = chosen
+      wrap beat += 1
+    }
+  }
+  mut outgoing:Unsigned(bits=m) = 0
+  if fill != 0 {
+    poison[f3%m]  = fetched.corrupt
+    outgoing#[f3] = 1
+  }
+  // The SRAM data and the S3 slot take two edges to S5. Store them
+  // before the first beat is visible at the output of the grant queue.
+  if valid#[1] != 0 {
+    payload[index[1]%m] = resolved.bits
+    poison[index[1]%m]  = resolved.corrupt & (dataless#[index[1]] ^ 1)
+  }
+  if valid#[stages - 1] != 0 {
+    outgoing#[index[stages - 1]] = 1
+  }
+  available |= outgoing | granted
+  valid     = ((valid << 1) | hit)#[0..<stages]
+  for i in 0..<stages {
+    comptime const j = stages - i - 1
+    if j == 0 {
+      index[j] = s3
+    } else {
+      index[j] = index[j - 1]
+    }
+  }
+
+  // RequestArb enforces MCP2 at S1. Directory writes (including the
+  // S3 replacement state) block reads of their own local set bank.
+  wire hold:U1   = nil
+  wire launch:U1 = nil
+  const idx = free
+  mut queued:U1 = 0
+  mut idle:U1   = 1
+  mut room:U1   = 0
+  mut candidate = idx
+  mut key       = request.key
+  if outerBus {
+    const waiters = arb.buffer<C>(clock, reset, put=hold, id=idx, take=launch)
+    queued = waiters.valid
+    idle   = waiters.empty
+    room   = waiters.room
+    if queued != 0 {
+      candidate = waiters.out
+      key       = keys[waiters.out%m]
+    }
+  }
+  const row       = key/C.l2Banks
+  const bank      = row%C.dirSetSplit
+  const hazard    = prev.valid != 0 and (prev.key/C.l2Banks)%C.dataSetSplit == row%C.dataSetSplit
+  const writeBusy = (put.valid != 0 and (put.key/C.l2Banks)%C.dirSetSplit == bank)
+    or (hit != 0 and (tagKey/C.l2Banks)%C.dirSetSplit == bank)
+  const want      = request.valid != 0 and !duplicate and idleSlots != 0
+  const access    = inspect == 0 and probe.valid == 0 and start == 0
+  const permit    = access and enabled != 0 and !hazard and !writeBusy
+  const flow      = idle != 0 and permit
+  bankBusy  = U1(want and (hazard or writeBusy))
+  accepted  = U1(access and want and (flow or room != 0))
+  hold      = U1(accepted != 0 and !flow)
+  launch    = U1((queued != 0 and permit) or (flow and want))
+  allocated = accepted
+  prev      = (key=key, valid=launch)
+  lookup    = ((lookup << 1) | launch)#[0..+2]
+  s3        = s2
+  if launch != 0 {
+    s2 = candidate
+  }
+  if accepted != 0 {
+    dataless#[idx]  = permission & U1(clients == 1 and outerBus)
+    localData#[idx] = 0
+    dirtyData#[idx] = 0
+    next#[idx]      = 1
+    invalid#[idx]   = 0
+    keys[idx%m]     = request.key
+    hints[idx%m]    = hint
+    dest[idx%m]     = clients
+  }
+  f3 = f2
+  if start != 0 {
+    f2 = first
+  }
+  held      = locked & next
+  buffered  = todo
+  stale     = invalid
+  firstBeat = (firstBeat | started) & next
+  busy      = next
+  ready     = available
+}

@@ -1,0 +1,79 @@
+const line = import("../lavender/performance/cache/pyrope/Line")
+const port = import("../lavender/performance/cache/pyrope/L2Tap")
+const tl   = import("../jasmine/Link")
+
+// Shares the tap of the performance L2 among N packet clients. Clients take
+// turns after each request. The L2 itself places all of them below the
+// performance core. One request is outstanding. Replies follow Jasmine rules.
+pub mod Tap<N=8>(
+  clock:Clock,
+  ready:Unsigned(bits=N),
+  reply:port.Reply,
+  reset:Reset,
+  tx:[N]tl.Packet,
+  valid:Unsigned(bits=N),
+) -> (grant:Unsigned(bits=N)@[], request:port.Request@[], rx:tl.Packet@[], rxv:Unsigned(bits=N)@[]) {
+  comptime const idle   = 0
+  comptime const lookup = 1
+  comptime const answer = 2
+  comptime const b      = std.clog2(N)
+  cassert(N == 1 << b)
+  reg state:U2                = idle
+  reg turn:Unsigned(bits=b)   = 0
+  reg client:Unsigned(bits=b) = nil
+  reg held:tl.Packet          = nil
+  reg block:U512              = nil
+  reg bad:U1                  = nil
+  reg beat:U3                 = 0
+  mut winner:Unsigned(bits=b) = turn
+  for i in 0..<N {
+    // The nearest requester at or after the turn is assigned last.
+    const k = (turn + N - 1 - i)%N
+    if valid#[k] != 0 {
+      winner = k
+    }
+  }
+  const take = U1(state == idle and valid != 0)
+  grant = if take != 0 { (1 << winner)#[0..+N] } else { 0 }
+
+  const write = held.opcode <= 1
+  const legal = held.ch == tl.A and held.corrupt == 0 and ((held.opcode == 4 and held.size <= 6) or (write and held.size <= 3))
+  const lane  = held.addr#[3..+3]
+  const wide  = !write and held.size > 3
+  const last  = !wide or beat == (if held.size == 4 { 1 } elif held.size == 5 { 3 } else { 7 })
+  request = (
+    valid=U1(state == lookup and legal),
+    write=U1(write),
+    key=held.addr#[6..<32],
+    mask=(held.mask << (lane << 3))#[0..+64],
+    bits=(held.data << (lane << 6))#[0..+512],
+  )
+  mut packet:tl.Packet = tl.idle
+  packet.origin    = 30
+  packet.target    = held.origin
+  packet.ch        = tl.D
+  packet.opcode    = U1(!write)
+  packet.size      = held.size
+  packet.tl_source = held.tl_source
+  packet.denied    = bad
+  packet.data      = if write { 0 } else { (block >> ((lane + beat)#[0..+3] << 6))#[0..+64] }
+  rx               = packet
+  rxv              = if state == answer { (1 << client)#[0..+N] } else { 0 }
+
+  if take != 0 {
+    held   = tx[winner]
+    client = winner
+    turn   = (winner + 1)%N
+    state  = lookup
+  } elif state == lookup and (!legal or reply.ready != 0) {
+    block = reply.bits
+    bad   = U1(!legal) | reply.bad
+    beat  = 0
+    state = answer
+  } elif state == answer and ready#[client] != 0 {
+    if last {
+      state = idle
+    }
+    wrap beat += 1
+  }
+}

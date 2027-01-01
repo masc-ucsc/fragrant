@@ -1,0 +1,17 @@
+const cache = import("../jasmine/SharedCache.SharedCache")
+
+// Check the original byte range even while the LLC is splitting a burst.
+formal cache.isolation {
+  mut dut = cache
+  assert(
+    ((dut.held.addr < 0x70011000 and dut.held.addr + (1 << dut.held.size) > 0x70000000) or
+     (dut.held.addr < 0x71010000 and dut.held.addr + (1 << dut.held.size) > 0x71000000) or
+     (dut.held.addr < 0x61002000 and dut.held.addr + (1 << dut.held.size) > 0x61000000) or
+     (dut.held.addr < 0x60002000 and dut.held.addr + (1 << dut.held.size) > 0x60000000) or
+     (dut.held.addr < 0x60011000 and dut.held.addr + (1 << dut.held.size) > 0x60010000) or
+     (dut.held.addr < 0x69000000 and dut.held.addr + (1 << dut.held.size) > 0x68000000)) implies
+    (dut.reqValid == 0 and dut.rspReady == 0 and dut.hit == 0 and dut.miss == 0 and
+     (dut.state == 0 or dut.result.data == 0) and (dut.reply == 0 or dut.result.denied == 1)),
+    "a transfer overlapping Sage or MCU memory cannot reach backing memory or return data or success",
+  )
+}

@@ -1,0 +1,496 @@
+const trg         = import("../../frontend/pyrope/FrontendTrigger")
+const rq          = import("../../frontend/pyrope/ResolveQueue")
+const dtlb        = import("../../cache/pyrope/LoadTranslation")
+const itlb        = import("../../cache/pyrope/FetchTranslation")
+const vec         = import("../../mem/pyrope/VectorAccess")
+const serialIssue = import("../../backend/pyrope/SerialIssue.SerialIssue")
+const order       = import("../../mem/pyrope/Order")
+const line        = import("../../cache/pyrope/Line")
+const cfg         = import("../../common/pyrope/XSConfig")
+const pipeFetch   = import("../../frontend/pyrope/FetchPipeline.FetchPipeline")
+const btb         = import("../../frontend/pyrope/MicroBtb")
+const pd          = import("../../frontend/pyrope/PreDecode")
+const ib          = import("../../frontend/pyrope/IBuffer")
+const rvc         = import("../../frontend/pyrope/RvcExpander")
+const vt          = import("../../backend/pyrope/VTypeGen")
+const u           = import("../../backend/pyrope/IntUop")
+const engine      = import("../../backend/pyrope/IntBackend.IntBackend")
+const commitUnit  = import("CommitUnit.CommitUnit")
+const lsu         = import("../../mem/pyrope/ScalarAccess")
+
+// Fetch from a contiguous byte window starting at fetchPC. The window
+// supplies a full fetch block, including mixed 16/32-bit code.
+// A redirect discards both held decode lanes and buffered instructions.
+pub mod WideCore<C=cfg.standard>(
+  clock:Clock,
+  reset:Reset,
+  fetchPair:U1=0,
+  fetchWays:Unsigned(bits=2*std.clog2(C.iWays))=0,
+  fetchReady:U1,
+  hartId:U64=0,
+  resetCause:U5=0,
+  interrupts:U64=0,
+  ticks:U64=0,
+  running:U1=1,
+  pfReady:U1=1,
+  packet:Unsigned(bits=16*C.halfwords),
+  available:Unsigned(bits=std.clog2(C.halfwords*2 + 1)),
+  loadNotice:U1=0,
+  doubleLoad:U1=0,
+  doubleNotice:U1=0,
+  secondLoad:U128=0,
+  memData:U128,
+  faultByte:U4,
+  reserved:U1=0,
+  memReady:U1,
+  walkReply:line.Reply=(bad=0, data=0, ready=0),
+  memFault:U1,
+  reply:[C.loads]line.Reply,
+  drained:U1,
+  released:U2=0,
+  memoryBytes:U64=0,
+  capacity:Unsigned(bits=std.clog2(C.storeQueue + 1))=0,
+  allowPair:U1=0,
+  groupReady:U1=0,
+  release:[2]line.Query,
+  bankRetry:Unsigned(bits=C.loads),
+  handled:Unsigned(bits=C.loads),
+  wake:[C.l2Banks + 1]line.Query,
+) -> (
+  provisional:U1@[],
+  ifuRedirect:U1@[],
+  fetchRedirect:U1@[],
+  context:itlb.Context@[],
+  loadWalk:dtlb.Request@[],
+  walkActive:U1@[],
+  walkLevel:U2@[],
+  walkFlush:U1@[],
+  direct:U1@[],
+  directGrant:U1@[],
+  fetchPC:U64@[],
+  fetchValid:U1@[],
+  requestPC:U64@[],
+  fetchCursor:line.Cursor<C>@[],
+  hints:[2]line.Query@[],
+  prediction:U9@[],
+  stages:U8@[],
+  sample:[C.loads]line.Read@[],
+  ahead:vec.Preview<C>@[],
+  owner:u.Index<C>@[],
+  strideL1:line.Query@[],
+  strideL2:line.Query@[],
+  reads:[C.loads]line.Read@[],
+  memory:order.Events@[],
+  pc:U64@[],
+  request:U1@[],
+  plainStore:U1@[],
+  scalarStore:U1@[],
+  storeGroup:line.StoreGroup@[],
+  companions:order.Batch<C>@[],
+  secondStore:line.Fragment@[],
+  tailLine:line.Query@[],
+  drainAll:U1@[],
+  fenceI:U1@[],
+  forceWrite:U1@[],
+  fragment:line.Fragment@[],
+  nextLoad:U3@[],
+  nextMasks:U80@[],
+  pairOffset:U1@[],
+  vectorWake:U1@[],
+  mem:lsu.Request@[],
+  arch:[C.retireWidth]u.Retire<C>@[],
+  retired:Unsigned(bits=std.clog2(C.retireWidth + 1))@[],
+  issued:Unsigned(bits=C.exus)@[],
+  occupancy:Unsigned(bits=std.clog2(C.robSize + 1))@[],
+  flush:U1@[],
+  trap:U1@[],
+  cause:U64@[],
+  tval:U64@[],
+  vl:Unsigned(bits=C.vlBits)@[],
+  vstart:Unsigned(bits=C.vlBits)@[],
+) {
+  comptime const w = C.decodeWidth
+  cassert(w == C.renameWidth and 2*w <= C.halfwords and C.halfwords <= 256 and C.ibufSize > w)
+  wire accept:U1                             = nil
+  wire redirect:U1                           = nil
+  wire clear:U1                              = nil
+  wire ready:U1                              = nil
+  wire restart:U64                           = nil
+  wire commit:[C.retireWidth]u.Retire<C>     = nil
+  wire resolutions:[C.branches]rq.Resolve<C> = nil
+  wire progress:u.Cursor<C>                  = nil
+  wire resolve:btb.Update<C>                 = nil
+  wire repair:u.Cursor<C>                    = nil
+  wire replay:U1                             = nil
+  wire emptyPrefix:U1                        = nil
+  wire steer:U1                              = nil
+  wire earlyPC:U64                           = nil
+  wire decodeTags:Unsigned(bits=w*C.ftqBits) = nil
+  const front = pipeFetch<C>(
+    decodeTags,
+    replay,
+    emptyPrefix,
+    repair,
+    preview=0,
+    provisional=earlyPC,
+    clock,
+    reset,
+    ready,
+    fetchPair,
+    fetchWays,
+    fetchReady,
+    running,
+    pfReady,
+    packet,
+    available,
+    arch=commit,
+    flush=redirect,
+    restart,
+    resolutions,
+    resolve,
+    progress,
+  )
+  fetchCursor = front.cursor
+  hints       = front.hints
+  fetchValid  = front.fetchValid
+  requestPC   = front.requestPC
+  // The redirect target drives the metadata lookup on the recovery edge.
+  fetchPC    = if redirect != 0 { restart } elif steer != 0 { earlyPC } else { front.pc }
+  prediction = front.events
+  const control:vt.Control = (commit=0, committed=0, fromVl=0, setVl=0, toArch=0, walk=0, walked=0)
+  const fault:ib.Fault     = (backend=0, crossPage=0, kind=if front.faults != 0 { 1 } else { 0 }, satpFlush=0)
+  // Capture actions in the IBuffer alongside the original fault and PC.
+  wire debug:trg.Control<C> = nil
+  mut pcs:[C.fetchWidth]Unsigned(bits=C.vaBits) = nil
+  mut packetIn                                  = front.entries
+  for i in 0..<C.fetchWidth {
+    pcs[i] = front.entries[i].pc
+  }
+  const cmp = trg.FrontendTrigger<C>(clock, reset, csr=debug, pc=pcs)
+  for i in 0..<C.fetchWidth {
+    packetIn[i].trigger = cmp.actions[i]
+  }
+  const q = ib.Packed<C>(
+    clock,
+    reset,
+    accept,
+    control,
+    fetch=packetIn,
+    fault,
+    flush=clear,
+    faultMask=front.faults,
+    offset=0,
+    resuming=0,
+    prevInstrCount=front.prior,
+    size=front.size,
+  )
+  ready = q.ready
+  mut inst:[w]u.Inst                  = nil
+  mut tags:Unsigned(bits=w*C.ftqBits) = 0
+  for i in 0..<w {
+    const e = q.lanes[i].entry
+    tags#[i*C.ftqBits..+C.ftqBits] = e.ftq
+    const expanded   = rvc.expand<C>(x=e.inst, fsOff=U1(C.fLen < 64))
+    const x          = if e.rvc == 0 { e.inst } elif expanded.illegal == 0 { expanded.bits } else { e.inst#[0..+16] }
+    const lanePC     = e.pc#sext[0..<C.vaBits]#[0..+64]
+    const sequential = (lanePC + (if e.rvc != 0 { 2 } else { 4 }))#[0..+64]
+    // Preserve the original PC, instruction length and fetch exception.
+    // The normal ordered breakpoint path suppresses all side effects.
+    const stop = e.trigger == trg.breakpoint
+    inst[i] = (
+      pc=lanePC,
+      x=if stop and q.lanes[i].fault.kind == 0 { 0x00100073 } else { x },
+      rvc=e.rvc,
+      fault=U1(q.lanes[i].fault.kind != 0),
+      offset=e.endOffset,
+      ftq=e.ftq,
+      predTaken=e.predTaken,
+      predicted=if e.predTaken != 0 {
+        front.targets[i]
+      } else {
+        sequential
+      },
+    )
+  }
+  decodeTags = tags
+  wire serial:u.Result<C> = nil
+  wire irq:U64            = nil
+  wire mapped:U1          = nil
+  // A younger redirect can arrive while older work is still pending.
+  // Decode can resume when the rename snapshot matches the fetch redirect.
+  reg speculative:U1:[reset_pin=reset] = 0
+  wire enabled:U1                              = nil
+  wire frm:U3                                  = nil
+  wire probeLoads:U1                           = nil
+  wire translation:dtlb.Reply<C>               = nil
+  wire vectorSpace:U1                          = nil
+  wire readySlots:Unsigned(bits=C.retireWidth) = nil
+  wire archKind:U9                             = nil
+  const back = engine<C>(
+    capacity,
+    memoryBytes,
+    readySlots,
+    vectorSpace,
+    allowPair,
+    probeLoads,
+    translation,
+    enabled,
+    frm,
+    mapped,
+    irq,
+    released,
+    drained,
+    archKind,
+    release,
+    wake,
+    handled,
+    bankRetry,
+    reply,
+    clock,
+    reset,
+    inst,
+    serial,
+    restarted=speculative & (steer ^ 1),
+    valid=if steer != 0 { 0 } else { q.valid },
+  )
+  // CtrlBlock.decodeCanAccept allows bypass into an empty output
+  // register during recovery. Only a full output needs a consumer.
+  accept = U1(q.valid == 0) | (back.accept & (steer ^ 1))
+  stages = (back.dispatched << 7) | (back.renamed << 6) | ((q.valid#[0] & accept) << 5) | front.stages
+  const op = back.ordered.op
+  wire change:U1   = nil
+  wire setupAge:U2 = nil
+  const issue = serialIssue<C>(setupAge, drained, clock, reset, valid=back.ordered.valid, x=op.inst.x, slot=op.slot, change)
+  wire probes:dtlb.Probe<C> = nil
+  const unit = commitUnit<C=C, single=false>(
+    probes,
+    previewRow=back.ahead.op.inst.x#[20..+5],
+    walkReply,
+    cut=back.vectorCut,
+    vectors=back.vectors,
+    batch=back.batchCount,
+    allowPair,
+    groupReady,
+    owner=op.slot,
+    squash=back.flush | back.truncate,
+    truncate=back.truncate,
+    clock,
+    reset,
+    loadNotice,
+    doubleLoad,
+    doubleNotice,
+    secondLoad,
+    memData,
+    memReady,
+    reserved,
+    memFault,
+    faultByte,
+    busy=issue.grant,
+    hartId,
+    resetCause,
+    interrupts,
+    ticks,
+    current=back.headPC,
+    x=op.inst.x,
+    raw=op.inst.x,
+    short=op.inst.rvc != 0,
+    illegal=0,
+    fault=op.inst.fault,
+    a=back.a,
+    b=back.b,
+    compare=back.compare,
+    fpDirty=back.fpDirty,
+    fpFlags=back.fpFlags,
+    committed=back.retired,
+    exception=back.trap,
+    code=back.cause,
+    badAddr=back.tval,
+  )
+  archKind    = unit.kind
+  setupAge    = unit.setupAge
+  readySlots  = if issue.waitingForSet != 0 { 0 } else { unit.readySlots }
+  vectorSpace = unit.vectorSpace
+  debug       = unit.fetchTriggers
+  irq         = unit.interrupt
+  enabled     = unit.fpEnabled
+  frm         = unit.frm
+  mapped      = unit.mapped
+  probeLoads  = unit.probeLoads
+  translation = unit.translation
+  loadWalk    = unit.loadWalk
+  walkActive  = unit.walkActive
+  walkLevel   = unit.walkLevel
+  walkFlush   = unit.walkFlush
+  context     = unit.context
+  // The ROB exposes its head even when the ordered bus is idle. A load
+  // in that slot must not start a drain while it waits for the D-cache.
+  directGrant = issue.grant
+  direct      = unit.direct
+  change      = unit.change
+  serial      = (
+    cause=unit.cause,
+    dst=op.dst,
+    next=unit.next,
+    redirect=unit.restart,
+    slot=op.slot,
+    taken=0,
+    trap=unit.trap,
+    tval=unit.tval,
+    valid=unit.commit | unit.trap,
+    value=unit.result,
+  )
+  // Train on a retiring misprediction. The position names the last parcel
+  // relative to a half-block boundary, including 32-bit straddlers.
+  resolutions = back.resolutions
+  const branch = if steer != 0 { back.branch } else { back.correction }
+  const endPC  = (branch.pc + 2*U1(branch.rvc == 0))#[0..+64]
+  const start  = (endPC - 2*branch.offset)#[0..+64]
+  const where  = (start%C.halfwords)/2 + branch.offset
+  const kind   = pd.decode<C>(inst=branch.x, rvc=0, valid=1)
+  // Replaying a load truncates the packet just before its first
+  // parcel. An empty prefix reuses the current FTQ entry. The load
+  // itself must never train the predictor.
+  replay = steer & back.early.replay
+  const parcels = 1 + U1(branch.rvc == 0)
+  emptyPrefix = U1(replay != 0 and branch.offset < parcels)
+  const prior                  = (branch.offset - parcels)#[0..+8]
+  const resolved:btb.Update<C> = (
+    valid=U1(
+      (
+        back.flush != 0 or steer != 0
+      ) and back.trap == 0 and (steer != 0 or back.progress.valid != 0) and replay == 0 and kind.kind != 0 and where < C.halfwords
+    ),
+    start=start,
+    target=if steer != 0 {
+      earlyPC
+    } else {
+      back.next
+    },
+    position=where#[0..<std.clog2(C.halfwords)],
+    attr=(kind.ras << 2) | kind.kind,
+    taken=if steer != 0 { back.taken } else { back.progress.taken },
+  )
+  reg held:btb.Update<C>             = nil
+  reg cursor:u.Cursor<C>             = nil
+  reg delayed:U1:[reset_pin=reset]   = 0
+  reg repaired:u.Index<C>            = nil
+  reg reloading:U1:[reset_pin=reset] = 0
+  const caught     = if reloading != 0 {
+    back.memory.replay != 0 and back.trap == 0 and repaired == back.head
+  } else {
+    resolved.valid != 0 and repaired == (back.head + back.retired + C.opSlots - 1)%C.opSlots
+  }
+  const confirmed  = U1(speculative != 0 and back.flush != 0 and caught)
+  const waitBranch = resolved.valid & back.delay & (confirmed ^ 1) & (steer ^ 1)
+  repair = (offset=if replay != 0 { prior } else { branch.offset }, tag=branch.ftq#[0..<C.ftqBits], taken=back.taken, valid=steer)
+  if steer != 0 {
+    reloading = replay
+    repaired  = back.early.slot
+  }
+  resolve     = if delayed != 0 { held } else { resolved }
+  progress    = if delayed != 0 { cursor } elif waitBranch != 0 { (offset=0, tag=0, taken=0, valid=0) } else { back.progress }
+  provisional = steer
+  steer       = back.early.valid & (back.flush ^ 1)
+  earlyPC     = back.early.target
+  speculative = if back.flush != 0 or back.truncate != 0 { 0 } else { speculative | provisional }
+  commit      = back.arch
+  // A mode-change flush invalidates decode immediately. The redirect
+  // traverses the backend and FTQ registers before restarting prediction.
+  reg recovery:U2:[reset_pin=reset] = 0
+  reg resumePC:U64                  = nil
+  const modeChange = back.flush & (unit.change | U1(u.isFence(x=op.inst.x))) & unit.commit
+  const pending    = recovery
+  const target     = resumePC
+  clear    = (back.flush & (confirmed ^ 1)) | U1(pending != 0) | delayed | provisional
+  redirect = steer | (back.flush & (confirmed ^ 1) & (modeChange ^ 1) & (waitBranch ^ 1)) | pending#[1] | delayed
+  restart  = if steer != 0 { earlyPC } elif delayed != 0 { held.target } elif pending#[1] != 0 { target } elif back.trap != 0 { unit.handler } else { back.next }
+  delayed  = waitBranch
+  if waitBranch != 0 {
+    held   = resolved
+    cursor = back.progress
+  }
+  if modeChange != 0 {
+    resumePC = back.next
+  }
+  recovery = (pending#[0] << 1) | modeChange
+  pc       = back.headPC
+  const setup   = back.ordered.valid != 0 and op.inst.x#[0..+7] == 0x57 and op.inst.x#[12..+3] == 7
+  const forward = issue.forwarding != 0 and vt.isVSet(inst=op.inst.x) != 0 and unit.setupKind#[8] == 0
+  const preview = vec.preview<C>(
+    mapped=unit.elementOnly,
+    candidate=back.ahead,
+    mask=unit.previewMask,
+    offset=unit.previewOffset,
+    indexReady=unit.indexReady,
+    base=back.vectorBase,
+    length=if setup { unit.setupLength } else { unit.vl },
+    kind=if setup {
+      unit.setupKind
+    } else {
+      unit.kind
+    },
+    start=if setup { 0 } else { unit.vstart },
+    enabled=unit.vectorEnabled & U1(!setup or forward),
+  )
+  // Borrow an idle scalar lookup for the vector base. A miss only
+  // starts a walk. No data or exception is consumed before the matching
+  // physical address and slot are checked again at the ROB head.
+  mut requests:dtlb.Probe<C> = back.probes
+  ahead = preview
+  reg physical:vec.Preview<C>           = nil
+  reg previewValid:U1:[reset_pin=reset] = 0
+  mut translated = preview
+  translated.valid = 0
+  if mapped != 0 {
+    ahead       = physical
+    ahead.valid = previewValid
+    mut waiting = preview.valid & probeLoads
+    for j in 0..<C.loads {
+      if waiting != 0 and back.probes.valid#[j] == 0 {
+        requests.valid#[j]      = 1
+        requests.tail#[j]       = 0
+        requests.va#[64*j..+64] = preview.address
+        translated.valid        = U1(translation.miss#[j] == 0 and translation.cause#[6*j..+6] == 0)
+        translated.address      = translation.physical#[64*j..+64]
+        waiting                 = 0
+      }
+    }
+  }
+  physical      = translated
+  previewValid  = translated.valid & (back.flush ^ 1)
+  probes        = requests
+  strideL1      = back.strideL1
+  strideL2      = back.strideL2
+  sample        = back.sample
+  owner         = op.slot
+  reads         = back.reads
+  memory        = back.memory
+  request       = unit.request
+  fragment      = unit.fragment
+  nextLoad      = unit.nextLoad
+  nextMasks     = unit.nextMasks
+  pairOffset    = unit.pairOffset
+  vectorWake    = unit.vectorWake
+  storeGroup    = unit.storeGroup
+  secondStore   = unit.secondStore
+  companions    = back.companions
+  tailLine      = unit.tailLine
+  forceWrite    = back.forceWrite
+  drainAll      = back.drainAll | issue.flushSb
+  fenceI        = issue.fenceI
+  scalarStore   = U1((op.inst.x#[0..+7] == 0x23 or u.fpStore(x=op.inst.x)) and unit.direct == 0)
+  plainStore    = scalarStore | (unit.mem.store & U1(u.vectorMemory(x=op.inst.x) and unit.direct == 0))
+  mem           = unit.mem
+  vl            = unit.vl
+  vstart        = unit.vstart
+  arch          = back.arch
+  retired       = back.retired
+  issued        = back.issued
+  occupancy     = back.occupancy
+  ifuRedirect   = front.ifuRedirect
+  fetchRedirect = redirect
+  flush         = back.flush
+  trap          = back.trap
+  cause         = back.cause
+  tval          = back.tval
+}

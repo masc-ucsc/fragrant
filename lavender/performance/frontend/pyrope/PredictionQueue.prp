@@ -1,0 +1,236 @@
+const pfq   = import("PrefetchQueue")
+const two   = import("TwoFetch")
+const ahead = import("AheadBtb")
+const cfg   = import("../../common/pyrope/XSConfig")
+const line  = import("../../cache/pyrope/Line")
+const b     = import("Bpu")
+const q     = import("WideFtq")
+
+pub type Prediction<C> = (
+  conditional:q.Mask<C>,
+  guess:b.Candidate<C>,
+  quick:b.Candidate<C>,
+  full:b.Candidate<C>,
+  matches:q.Mask<C>,
+  base:q.Mask<C>,
+  strong:q.Mask<C>,
+  provided:U1,
+  stack:U1,
+  ahead:U1,
+  banks:b.Lookup<C>,
+  snapshot:ahead.Snapshot<C>,
+)
+type Block<C>          = (pc:U64, limit:U64, next:U64, prediction:Prediction<C>)
+
+// The fall-through limit and CFI position are relative to the aligned
+// half-block. Share the four SRAM layouts with the standalone FTQ.
+comb describe<C>(entry:Block<C>) -> (request:pfq.Request<C>, stop:Unsigned(bits=std.clog2(C.halfwords))) {
+  const ip     = entry.pc
+  const branch = entry.prediction.full
+  const cfi    = ip - ip%C.halfwords + 2*branch.position
+  const last   = if branch.hit != 0 and branch.taken != 0 and cfi >= ip and cfi < entry.limit { cfi } else { entry.limit - 2 }
+  const index  = ip#[6..+std.clog2(C.iSets)]
+  stop    = ((last - ip + ip%C.halfwords)/2)#[0..<std.clog2(C.halfwords)]
+  request = (
+    pc=ip#[1..+C.vaBits],
+    nextLine=((ip + 64) >> 1)#[0..<C.vaBits],
+    index=index,
+    second=(index + 1)%C.iSets,
+    crosses=U1(last >> 6 != ip >> 6),
+    software=0,
+  )
+}
+
+// BTB positions count parcels from the aligned start. A decode window
+// can start in the second half of the same fetch block.
+comb shift<C>(candidate:b.Candidate<C>, offset:b.Position<C>) -> (result:b.Candidate<C>) {
+  result          = candidate
+  result.hit      = U1(candidate.hit != 0 and candidate.position >= offset)
+  result.position = (candidate.position - offset)#[0..<std.clog2(C.halfwords)]
+}
+
+// Prediction and prefetch can both run ahead of a stalled IFU. Keep
+// each block until its last decode window. WideFtq retains the verified
+// packets independently until retirement and predictor training.
+pub mod PredictionQueue<C=cfg.standard>(
+  clock:Clock,
+  consume:U1,
+  pc:U64,
+  pfReady:U1,
+  prediction:Prediction<C>,
+  redirect:U1,
+  reset:Reset,
+  restore:b.History<C>,
+  restoreSc:b.ScState=b.empty,
+  running:U1,
+  taken:U1,
+  target:U64,
+) -> (
+  common:b.ScState@[],
+  cursor:line.Cursor<C>@[],
+  endPC:U64@[],
+  hints:[2]line.Query@[],
+  history:b.History<C>@[],
+  index:b.AheadIndex<C>@[],
+  linked:U1@[],
+  lookup:U1@[],
+  nextHistory:b.History<C>@[],
+  out:Prediction<C>@[],
+  produce:U1@[],
+  queued:U1@[],
+  start:U64@[],
+  upcoming:U64@[],
+  valid:U1@[],
+) {
+  comptime const n = C.ftqSize
+  comptime const w = C.ftqBits
+  reg entries:[n]Block<C>                     = nil
+  reg tail:q.Ptr<C>:[reset_pin=reset]         = 0
+  reg fetch:q.Ptr<C>:[reset_pin=reset]        = 0
+  reg pf:q.Ptr<C>:[reset_pin=reset]           = 0
+  reg second:U1:[reset_pin=reset]             = 0
+  reg ip:U64:[reset_pin=reset]                = C.resetVector
+  reg path:b.History<C>:[reset_pin=reset]     = 0
+  reg prior:b.AheadIndex<C>:[reset_pin=reset] = 0
+  reg chain:U1:[reset_pin=reset]              = 0
+  reg state:b.ScState:[reset_pin=reset]       = b.empty
+  common  = state
+  start   = ip
+  history = path
+  index   = prior
+  linked  = chain
+  const depth = (tail - fetch)#[0..<w]
+  // FallThroughPredictor clips a block to its starting 4 KiB page.
+  const base            = ip - ip%C.halfwords
+  const limit           = two.fall<C>(ip).limit
+  const branch          = prediction.full
+  const jump            = U1(branch.hit != 0 and branch.taken != 0 and base + 2*branch.position < limit)
+  const next            = if jump != 0 { branch.target } else { limit }
+  const pushed:Block<C> = (pc=ip, limit=limit, next=next, prediction=prediction)
+  // At restart, the IFU may consume the prediction on the same
+  // edge as allocation. A full or stalled block stays in the array.
+  const head = if depth == 0 { pushed } else { entries[fetch%n] }
+  endPC = head.limit
+  const aligned = head.pc - head.pc%C.halfwords
+  const delta   = (pc - pc%C.halfwords - aligned)#[1..+std.clog2(C.halfwords)]
+  const pkt     = head.prediction
+  out    = (
+    conditional=pkt.conditional >> delta,
+    guess=shift<C>(candidate=pkt.guess, offset=delta),
+    quick=shift<C>(candidate=pkt.quick, offset=delta),
+    full=shift<C>(candidate=pkt.full, offset=delta),
+    matches=pkt.matches >> delta,
+    base=pkt.base >> delta,
+    strong=pkt.strong >> delta,
+    provided=pkt.provided,
+    stack=pkt.stack,
+    ahead=pkt.ahead,
+    banks=pkt.banks,
+    snapshot=pkt.snapshot,
+  )
+  queued = U1(depth != 0)
+  valid  = U1(depth != 0 or running != 0)
+  const leaving = consume != 0 and (taken != 0 or target >= head.limit)
+  // A mixed-width window can extend past a fall-through boundary.
+  // A predicted CFI which predecode rejected also ends speculation.
+  const wrong = leaving and (if taken != 0 { target != head.next } else { head.next != head.limit })
+  const clear = redirect != 0 or wrong
+  produce = U1(running != 0 and !clear and depth < n and depth < C.ftqPrefetchDepth)
+
+  lookup   = produce | U1(clear)
+  upcoming = if clear { target } elif produce != 0 { next } else { ip }
+  const advanced = b.advance<C>(history=path, start=ip, position=branch.position, taken=jump, target=next)
+  nextHistory = if clear { restore } elif produce != 0 { advanced } else { path }
+
+  // Serialize a two-line span on the single speculative allocation
+  // port. A demand that overtakes prefetch retires its hint as well.
+  // Forward the new entry to an empty prefetch port. In particular
+  // the reset-vector prefetch precedes the first demand lookup.
+  const bypass    = pf == tail
+  const request   = if bypass { pushed } else { entries[pf%n] }
+  const first     = request.pc#[6..+58]
+  const following = entries[(pf + 1)%n]
+  const lead      = describe<C>(entry=request).request
+  const trail     = describe<C>(entry=following).request
+  const crosses   = lead.crosses != 0
+  const offered   = running != 0 and (!bypass or (depth < n and depth < C.ftqPrefetchDepth))
+  // The newest prediction can still be superseded. Only the
+  // published prefix may supply a second block (Ftq.passedPnr).
+  reg published:q.Ptr<C>:[reset_pin=reset] = 0
+  const safePf    = (published - pf)#[0..<w]
+  const safeFetch = (published - fetch)#[0..<w]
+  published = if clear { 0 } else { tail }
+  const supported = C.twoFetch and C.bankedFetch and C.prefetch and C.iPrefetch > 0
+  const mode      = pfq.pair<C>(a=lead, b=trail, enable=U1(supported and second == 0 and safePf >= 2 and safePf <= n))
+  // Demand pairing is independent of the earlier metadata grouping.
+  const nextEntry = entries[(fetch + 1)%n]
+  const endA      = describe<C>(entry=head).stop
+  const endB      = describe<C>(entry=nextEntry).stop
+  const allowed   = two.eligible<C>(
+    a=head.pc,
+    b=nextEntry.pc,
+    endA,
+    endB,
+    safe=U1(supported and safeFetch >= 2 and safeFetch <= n and pc == head.pc),
+    blocked=0,
+  )
+  reg rewind:U1:[reset_pin=reset] = 0
+  cursor   = (
+    mode=mode,
+    partner=following.pc,
+    spans=(trail.crosses << 1) | lead.crosses,
+    paired=allowed,
+    following=nextEntry.pc,
+    stopA=endA,
+    stopB=endB,
+    pf=pf,
+    fetch=fetch,
+    pc=request.pc,
+    second=second,
+    rewind=rewind,
+    valid=1,
+  )
+  rewind   = U1(clear)
+  hints[0] = (key=if second != 0 { (first + 1)#[0..+58] } else { first }, valid=U1(offered))
+  hints[1] = (key=if mode != 0 { following.pc#[6..+58] } else { (first + 1)#[0..+58] }, valid=U1(offered and (crosses or mode != 0) and second == 0))
+  if clear {
+    tail   = 0
+    fetch  = 0
+    pf     = 0
+    second = 0
+    ip     = target
+    path   = restore
+    state  = restoreSc
+    chain  = 0
+  } else {
+    if offered and pfReady != 0 and mode != 0 {
+      wrap pf += 2
+      second = 0
+    } elif (leaving and pf == fetch) or (offered and pfReady != 0 and (!crosses or second != 0)) {
+      wrap pf += 1
+      second = 0
+    } elif offered and pfReady != 0 {
+      second = 1
+    }
+    if leaving {
+      wrap fetch += 1
+    }
+    if produce != 0 {
+      entries[tail%n] = pushed
+      prior           = b.ahead<C>(pc=ip, history=path)
+      path            = advanced
+      state           = b.advanceSc<C>(
+        state,
+        conditional=prediction.conditional,
+        start=ip,
+        target=next,
+        position=branch.position,
+        taken=jump,
+        kind=branch.attr#[0..+2],
+      )
+      chain           = 1
+      ip              = next
+      wrap tail += 1
+    }
+  }
+}

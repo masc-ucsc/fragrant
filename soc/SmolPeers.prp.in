@@ -1,0 +1,63 @@
+const smol = import("SmolData.SmolData")
+const fabric = import("@ROOT@/soc/L1Fabric")
+const line = import("@ROOT@/lavender/performance/cache/pyrope/Line")
+const port = import("@ROOT@/lavender/performance/cache/pyrope/L2Tap")
+const word = import("@ROOT@/soc/SmolLSU")
+
+// Two real write-back L1Ds in the Garden clock domain. advance qualifies
+// the synchronous Smol clock. A word request stays valid until ready.
+// All host accesses must obey grant, including local hits. Only the
+// serial path is supported here. DMA and I-cache line reads use uncached.
+pub mod SmolPeers<words=16384>(
+  clock:Clock, reset:Reset, advance:U1=1,
+  host:fabric.Access, hostDone:U1, left:word.Word, right:word.Word, uncached:port.Request,
+  tapReply:port.Reply, dropAck:U1,
+) -> (
+  grant:U1@[], denied:U1@[], leftReply:line.Reply@[], rightReply:line.Reply@[],
+  response:port.Reply@[], tap:port.Request@[], drop:line.Query@[], probe:line.Query@[],
+  fault:U1@[], cacheFault:U2@[], clean:U2@[], flush:U2@[], writeback:U1@[],
+) {
+  wire access:U3 = nil
+  wire ask:U2 = nil
+  wire keep:U1 = nil
+  wire release:U2 = nil
+  wire address:U64 = nil
+  wire replyA:port.Reply = nil
+  wire replyB:port.Reply = nil
+  const a = smol<words=words>(clock, reset, advance, grant=access#[1], write=left.write,
+    pa=left.address, data=left.bits, mask=left.mask, oxReq=ask#[0], oxKeep=keep,
+    oxRel=release#[0], probePA=address, reply=replyA)
+  const b = smol<words=words>(clock, reset, advance, grant=access#[2], write=right.write,
+    pa=right.address, data=right.bits, mask=right.mask, oxReq=ask#[1], oxKeep=keep,
+    oxRel=release#[1], probePA=address, reply=replyB)
+  const oxAck = a.oxAck | (b.oxAck << 1)
+  const badA = U1(left.valid != 0 and (left.address & 7) != 0)
+  const badB = U1(right.valid != 0 and (right.address & 7) != 0)
+  const hub = fabric.L1Fabric<words=words>(clock, reset, advance, lavender=host,
+    smol0=(valid=left.valid & ~badA, write=left.write, key=left.address#[6..+58]),
+    smol1=(valid=right.valid & ~badB, write=right.write, key=right.address#[6..+58]),
+    complete=hostDone | (a.done << 1) | (b.done << 2), dma=uncached, left=a.request,
+    right=b.request, reply=tapReply, oxAck, dropAck, failed=a.fault | b.fault)
+  access = hub.grant
+  ask = hub.oxReq
+  keep = hub.oxKeep
+  release = hub.oxRel
+  address = hub.address
+  replyA = hub.leftReply
+  replyB = hub.rightReply
+  grant = hub.grant#[0]
+  denied = hub.denied#[0]
+  const errA = badA | hub.denied#[1]
+  const errB = badB | hub.denied#[2]
+  leftReply = (ready=a.done | errA, bad=errA, data=a.readData)
+  rightReply = (ready=b.done | errB, bad=errB, data=b.readData)
+  response = hub.dmaReply
+  tap = hub.tap
+  drop = hub.drop
+  probe = (valid=hub.invalidate, key=address#[6..+58])
+  fault = hub.fault
+  cacheFault = a.fault | (b.fault << 1)
+  clean = if advance != 0 and keep != 0 { oxAck } else { 0 }
+  flush = if advance != 0 and keep == 0 { oxAck } else { 0 }
+  writeback = hub.tap.write & (replyA.ready | replyB.ready)
+}

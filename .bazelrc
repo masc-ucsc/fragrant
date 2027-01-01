@@ -1,0 +1,24 @@
+# Match the compiler settings in LiveHD. Its rc only applies in its own workspace.
+build -c opt
+build --features=external_include_paths
+build --repo_env=BAZEL_CONLYOPTS=-std=gnu17
+build --cxxopt=-std=c++23 --cxxopt=-fexceptions --force_pic
+build --action_env=BAZEL_CXXOPTS=-std=c++23
+build --per_file_copt=external/gmp[+~].*@-O2,-g0
+build --enable_platform_specific_config
+build:darwin --config=macos
+build:macos --xcode_version_config=@livehd//tools:command_line_tools
+build:macos --features=-layering_check --host_features=-layering_check
+build:macos --macos_minimum_os=26.0 --host_macos_minimum_os=26.0
+build:macos --linkopt=-mmacosx-version-min=26.0 --host_linkopt=-mmacosx-version-min=26.0
+build:macos --copt=-mmacosx-version-min=26.0 --host_copt=-mmacosx-version-min=26.0
+build:macos --cxxopt=-mmacosx-version-min=26.0
+
+# Reuse the compiler and matching runtime built in the sibling workspace.
+build:prebuilt --define=fragrant_prebuilt=true
+test --test_output=errors
+test --test_tag_filters=regression-smoke,-manual,-fixme
+test:all --test_tag_filters=-manual,-fixme
+test --test_timeout=60,300,900,1800
+try-import %workspace%/.bazelrc.toolchain
+try-import %workspace%/.bazelrc.local

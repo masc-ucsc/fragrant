@@ -1,0 +1,79 @@
+const layout = import("AddressMap")
+const cluster = import("Cluster.Cluster")
+const network = import("../jasmine/Network.Network")
+const fabric = import("../jasmine/GardenBus.GardenBus")
+const tl = import("../jasmine/Link")
+const port = import("../lavender/performance/cache/pyrope/L2Tap")
+const cfg = import("../lavender/performance/common/pyrope/XSConfig")
+
+// Garden zero hosts the sole L2. Other Gardens connect their private L1s
+// through Jasmine. All Minion clusters share the same L2 address window.
+pub mod Chip<gardens=1, C=cfg.standard, words=16384, lines=256, base=layout.dramBase, limit=0x100000000>(
+  clock:Clock, reset:Reset, enable:Unsigned(bits=8*gardens)=(1 << (8*gardens)) - 1, vector:U32=layout.minionReset,
+  reqReady:U1, rspValid:U1, rsp:tl.Packet,
+) -> (
+  reqValid:U1@[], req:tl.Packet@[], rspReady:U1@[],
+  pc:Unsigned(bits=64*gardens)@[], commit:Unsigned(bits=gardens)@[], trap:Unsigned(bits=gardens)@[],
+  retired:Unsigned(bits=8*gardens)@[], exception:Unsigned(bits=8*gardens)@[], tapped:Unsigned(bits=8*gardens)@[],
+  grant:Unsigned(bits=9*gardens)@[], hit:U1@[], miss:U1@[], fault:U1@[],
+) {
+  cassert(gardens == 1 or gardens == 2 or gardens == 4 or gardens == 16)
+  // Exclude the private Sage and MCU firmware regions from both caches.
+  cassert(C.resetVector + 8*words <= layout.sageSRAM or C.resetVector >= layout.sageROM + layout.sageROMBytes)
+  cassert(limit <= layout.sageSRAM or base >= layout.sageROM + layout.sageROMBytes)
+  cassert(C.resetVector + 8*words <= layout.mcuSRAM or C.resetVector >= layout.mcuSRAM + layout.mcuSRAMBytes)
+  cassert(limit <= layout.mcuSRAM or base >= layout.mcuSRAM + layout.mcuSRAMBytes)
+  cassert(C.resetVector + 8*words <= layout.mcuIO or C.resetVector >= layout.mcuLocalEnd)
+  cassert(limit <= layout.mcuIO or base >= layout.mcuLocalEnd)
+  wire txr:Unsigned(bits=9*gardens) = nil
+  wire rxv:Unsigned(bits=9*gardens) = nil
+  wire rx:tl.Packet = nil
+  wire request:port.Request = nil
+  wire result:port.Reply = nil
+  wire cpuReady:Unsigned(bits=gardens) = nil
+  wire gpuReady:Unsigned(bits=gardens) = nil
+  mut cpu:[gardens]port.Request = nil
+  mut gpu:[gardens]port.Request = nil
+  mut valid:Unsigned(bits=9*gardens) = 0
+  mut ready:Unsigned(bits=9*gardens) = 0
+  mut tx:[9*gardens]tl.Packet = nil
+  mut failed:U1 = 0
+  mut response = port.waiting
+  for g in 0..<gardens {
+    const group = cluster<C=C, words=words, externalL2=(g != 0)>(
+      clock, reset, id=g, enable=enable#[8*g..+8], vector, txr=txr#[9*g..+9], rxv=rxv#[9*g..+9], rx,
+      tap=if g == 0 { request } else { port.quiet },
+      cpuReply=(ready=cpuReady#[g], bits=result.bits, bad=result.bad),
+      gpuReply=(ready=gpuReady#[g], bits=result.bits, bad=result.bad))
+    if g == 0 { response = group.result }
+    cpu[g] = group.cpu
+    gpu[g] = group.gpu
+    valid#[9*g..+9] = group.valid
+    ready#[9*g..+9] = group.ready
+    for i in 0..<9 { tx[9*g+i] = group.tx[i] }
+    pc#[64*g..+64] = group.pc
+    commit#[g] = group.commit
+    trap#[g] = group.trap
+    retired#[8*g..+8] = group.retired
+    exception#[8*g..+8] = group.exception
+    tapped#[8*g..+8] = group.tapped
+    failed |= group.fault
+  }
+  result = response
+  const links = network<gardens=gardens>(clock, reset, cpu, gpu, result)
+  request = links.request
+  cpuReady = links.cpuReady
+  gpuReady = links.gpuReady
+  const bus = fabric<gardens=gardens, lines=lines, base=base, limit=limit>(
+    clock, reset, valid, tx, ready, reqReady, rspValid, rsp)
+  txr = bus.grant
+  rxv = bus.reply
+  rx = bus.rx
+  reqValid = bus.reqValid
+  req = bus.req
+  rspReady = bus.rspReady
+  grant = bus.grant
+  hit = bus.hit
+  miss = bus.miss
+  fault = bus.fault | failed
+}

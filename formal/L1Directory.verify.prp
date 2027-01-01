@@ -1,0 +1,27 @@
+const directory = import("../soc/L1Directory.L1Directory")
+
+// These properties concern the interlock. Data returned by the actual
+// caches and progress under contention are checked by the simulations.
+formal directory.ownership {
+  mut dut = directory
+  assert((dut.grant & (dut.grant - 1)) == 0, "one authorized access")
+  assert(dut.grant != 0 implies
+         (dut.pending == 0 and dut.evict == 0 and dut.broadcast == 0),
+         "no grant before all invalidations and cleans have been acknowledged")
+  assert(dut.oxReq != 0 implies (dut.oxReq & ((dut.client >> 1) & 3)) == 0,
+         "never wait for the requesting data cache to probe itself")
+  assert(dut.oxRel != 0 implies
+         (dut.store != 0 and dut.advance != 0 and dut.grant == 0 and dut.oxReq == 0),
+         "release a flush only on a Smol edge after the write")
+  assert(dut.fault != 0 implies
+         (dut.grant == 0 and dut.oxReq == 0 and dut.oxRel == 0 and dut.drop.valid == 0),
+         "fail closed on cache or tap error")
+  assert(dut.grant != 0 implies (dut.key >= 0x2000000 and dut.key < 0x2000800),
+         "no address aliases outside the L2 window")
+  assert((dut.grant != 0 and dut.nextEntry >= 4) implies
+         (dut.nextEntry == 5 or dut.nextEntry == 6),
+         "a dirty line has exactly one owner")
+  assert((dut.grant != 0 and dut.store != 0) implies
+         (dut.nextEntry & 3) == ((dut.grant >> 1) & 3),
+         "no other Smol retains a copy after a store")
+}

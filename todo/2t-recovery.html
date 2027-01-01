@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2t-recovery · Recovery after interrupted work</title>
+<link rel="stylesheet" href="../docs/guide.css">
+</head>
+<body>
+<nav aria-label="Project"><a class="brand" href="index.html">← Fragrant TODO</a>
+<a href="../docs/power.html#flash">SPI records</a><a href="../soc/INTERMITTENT.md">Intermittent computing</a></nav>
+<main>
+<h1><strong class="tag test">2t-recovery</strong> Recovery after interrupted work</h1>
+<p class="lead">The flash tests recover a four-step calculation. Extend them to a job with changing inputs and an external effect whose acknowledgement can disappear during a blackout.</p>
+<h2>Depends on</h2>
+<p>None for fault injection. Use the <a href="2t-mcu.html#D">MCU service</a> for the end-to-end test with a real worker.</p>
+<h2>Subtasks — pending</h2>
+<ul class="subtasks">
+<li id="C"><strong>C — Identify durable work.</strong>
+  <ul><li>Record a job identity and a stable sample or input identifier. Reject a stale worker result even when a mailbox token repeats after reset. If age cannot be established across an outage, report it as unknown.</li>
+  <li>Reinitialize local I/O safely on MCU restart. Delay only actions that depend on recovered state. Keep the durable write path usable even if the Garden cannot drain in time.</li></ul></li>
+<li id="D"><strong>D — Reconcile device effects.</strong>
+  <ul><li>Persist intent and an operation ID before issuing a command. Cut power after the device acts but before Sage records success. Query the device or retry using duplicate suppression. Report an unknown result when reconciliation is impossible.</li></ul></li>
+<li id="E"><strong>E — Measure repeated interruptions.</strong>
+  <ul><li>Cut power without warning, while DMA is stalled, during partial Minion maintenance and repeatedly before publication. Count useful commits, replay work, flash writes, stale results and duplicate effects.</li>
+  <li>Compare the <a href="../tests/SpiModel.prp">flash model</a> with measured program and erase behavior when a board is available. Keep energy policy and use of the optional records in Sage firmware.</li></ul></li>
+</ul>
+<h2>Subtasks — landed</h2>
+<ul class="subtasks">
+<li id="A"><strong>A — Reset evidence.</strong> <a href="../tests/Shutdown.prp">Shutdown</a> covers the optional SPI session log, interrupted writes and timeouts.</li>
+<li id="B"><strong>B — Two-slot publication.</strong> <a href="../soc/Progress.prp">Progress</a> and <a href="../tests/Progress.prp">its tests</a> preserve a committed step across multiple cold boots.</li>
+</ul>
+<h2>Completion check</h2>
+<p>Extend <code>make Shutdown Progress formal</code>. Compare uninterrupted and interrupted runs with the same sample. Require the same durable result and one effect at a deduplicating endpoint. Verify explicit uncertainty at an endpoint without recovery support. Assume only external SPI survives the outage.</p>
+</main>
+</body>
+</html>

@@ -1,0 +1,411 @@
+const dispatch = import("MemoryDispatch.MemoryDispatch")
+const line     = import("../../cache/pyrope/Line")
+const ctrl     = import("StoreDrain")
+const cfg      = import("../../common/pyrope/XSConfig")
+const order    = import("Order")
+const u        = import("../../backend/pyrope/IntUop")
+const scalar   = import("ScalarAccess")
+
+type Pending<C> = (slot:u.Index<C>, a:u.Tag<C>, b:u.Tag<C>, x:U32)
+
+// Track the two retirement lanes through VirtualStoreQueue, the
+// physical commit pointer, read pointer, EnterSbufferQueue and its
+// credit register. Backpressure holds the read pointer and both lanes.
+pub mod StoreRelease<N, W>(
+  split:Unsigned(bits=N),
+  adjacent:Unsigned(bits=N)=(1 << N) - 1,
+  ready:U1=1,
+  first:Unsigned(bits=std.clog2(N)),
+  clock:Clock,
+  flush:U1,
+  additional:Unsigned(bits=std.clog2(W + 1))=0,
+  paired:U1,
+  reset:Reset,
+  retire:U1,
+  tailBusy:U1,
+) -> (offered:U2@[], retained:Unsigned(bits=std.clog2(N + 1))@[], released:U2@[]) {
+  reg pending:Unsigned(bits=std.clog2(N + 1)):[reset_pin=reset] = 0
+  // VirtualStoreQueue captures the ROB head, then registers the
+  // retiring prefix and its request count before exporting the pointer.
+  comptime const b = std.clog2(N + 1)
+  reg completed:Unsigned(bits=b):[reset_pin=reset] = 0
+  reg head:Unsigned(bits=b):[reset_pin=reset]      = 0
+  reg sampled:Unsigned(bits=b):[reset_pin=reset]   = 0
+  reg waiting:Unsigned(bits=b):[reset_pin=reset]   = 0
+  reg carry:Unsigned(bits=b):[reset_pin=reset]     = 0
+  reg requests:Unsigned(bits=b):[reset_pin=reset]  = 0
+  reg physical:Unsigned(bits=b):[reset_pin=reset]  = 0
+  reg committed:Unsigned(bits=b):[reset_pin=reset] = 0
+  reg entering:U2:[reset_pin=reset]                = 0
+  reg accepted:U2:[reset_pin=reset]                = 0
+  offered  = entering
+  retained = pending
+  released = accepted
+  const count = (retire + paired + additional)#[0..<b]
+  // The retiring window cannot advance twice using the same registered
+  // mask. Accumulate any arrivals during that cycle for the next prefix.
+  const available = waiting + sampled
+  const prefix    = if carry != 0 { 0 } elif available > W { W } else { available }
+  // A store crossing 16 bytes consumes both ports and returns one
+  // credit. Do not pair another store with either fragment.
+  const read    = (first + accepted + entering)%N
+  const pair    = committed >= 2 and adjacent#[read] != 0 and split#[read] == 0 and split#[(read + 1)%N] == 0
+  const stalled = entering != 0 and ready == 0
+  const sent    = if stalled { 0 } elif pair { 2 } else { U1(committed != 0) }
+  pending   = if flush != 0 { 0 } else { (pending + count - accepted)#[0..<b] }
+  accepted  = if flush != 0 or stalled { 0 } else { entering }
+  entering  = if flush != 0 { 0 } elif stalled { entering } else { sent }
+  committed = if flush != 0 { 0 } else { (committed + physical - sent)#[0..<b] }
+  physical  = if flush != 0 { 0 } else { requests }
+  requests  = if flush != 0 { 0 } else { carry }
+  carry     = if flush != 0 { 0 } else { prefix#[0..<b] }
+  waiting   = if flush != 0 { 0 } else { (available - prefix)#[0..<b] }
+  sampled   = if flush != 0 { 0 } else { head }
+  head      = if flush != 0 or tailBusy != 0 { 0 } else { completed }
+  completed = if flush != 0 { 0 } elif tailBusy != 0 { completed } else { count }
+}
+
+// Address and data wake independently. Stores are visible for forwarding
+// through the registered store-buffer acknowledgement. A branch squashes
+// speculative queue state without touching the cache.
+pub mod StoreQueue<C=cfg.standard>(
+  addrCancel:Unsigned(bits=C.storePipes)=0,
+  addrGrant:Unsigned(bits=C.storePipes),
+  busy:Unsigned(bits=C.intPregs),
+  clock:Clock,
+  cut:u.Cut<C>=(head=0, slot=0, valid=0),
+  dataCancel:Unsigned(bits=C.storePipes)=0,
+  dataGrant:Unsigned(bits=C.storePipes),
+  fire:Unsigned(bits=C.renameWidth),
+  flush:U1,
+  head:u.Index<C>,
+  loads:[C.loads]order.Match<C>,
+  ops:[C.renameWidth]u.Op<C>,
+  additional:Unsigned(bits=std.clog2(C.commitWidth + 1))=0,
+  memoryBytes:U64=0,
+  capacity:Unsigned(bits=std.clog2(C.storeQueue + 1))=0,
+  released:U2=0,
+  reset:Reset,
+  retire:U1,
+  truncate:U1=0,
+  values:[C.storePipes]order.Data,
+) -> (
+  forward:[C.loads]order.Forward<C>@[],
+  headReady:U1@[],
+  dequeued:U2@[],
+  companions:order.Batch<C>@[],
+  slotsReady:Unsigned(bits=C.commitWidth)@[],
+  storeSlots:Unsigned(bits=C.opBits*C.commitWidth)@[],
+  forceWrite:U1@[],
+  headAddress:U64@[],
+  headData:U64@[],
+  resolved:[C.storePipes]order.Address<C>@[],
+  tailIndex:Unsigned(bits=std.clog2(C.storeQueue))@[],
+  missingData:Unsigned(bits=C.storeQueue)@[],
+  unresolved:Unsigned(bits=C.storeQueue)@[],
+  space:U1@[],
+  addrRequest:[C.storePipes]u.Operand<C>@[],
+  floating:Unsigned(bits=C.storePipes)@[],
+  dataRequest:[C.storePipes]u.Operand<C>@[],
+) {
+  comptime const n = C.storeQueue
+  comptime const b = std.clog2(n)
+  comptime const p = C.storePipes
+  cassert(n >= C.renameWidth and n == 1 << b and p <= n)
+  reg queue:[n]Pending<C>                         = nil
+  reg addr:[n]order.Match<C>                      = nil
+  reg pos:[n]U3                                   = nil
+  reg data:[n]U64                                 = nil
+  reg live:Unsigned(bits=n):[reset_pin=reset]     = 0
+  reg known:Unsigned(bits=n):[reset_pin=reset]    = 0
+  reg filled:Unsigned(bits=n):[reset_pin=reset]   = 0
+  reg first:Unsigned(bits=b):[reset_pin=reset]    = 0
+  reg tail:Unsigned(bits=b):[reset_pin=reset]     = 0
+  reg used:Unsigned(bits=b + 1):[reset_pin=reset] = 0
+  reg force:U1:[reset_pin=reset]                  = 0
+  forceWrite  = force
+  force       = ctrl.forceWrite<N=n>(used, prior=force)
+  space       = U1(used + C.renameWidth <= n)
+  tailIndex   = tail
+  missingData = live & (filled ^ ((1 << n) - 1))
+  unresolved  = live & (known ^ ((1 << n) - 1))
+  // NewStoreUnit forwards the address before the S3 writeback. The ROB
+  // also waits for the rollback selector tree (RAWTotalDelayCycles).
+  cassert(C.rollbackGroupSize >= 2)
+  comptime const group  = std.clog2(C.rollbackGroupSize)
+  comptime const levels = (std.clog2(C.rawEntries) + group - 1)/group
+  comptime const delay  = 3 + (if levels > 0 { levels - 1 } else { 0 })
+  reg complete:Unsigned(bits=n):[reset_pin=reset] = 0
+  mut wb = complete
+  // Commit consumes the S1 address and the independently issued data.
+  // Never re-read the same operands through the serialized RF ports.
+  // ROB retirement and SQ dequeue are different events. A committed
+  // transfer still participates in S1 address selection until the
+  // registered buffer acknowledgement releases its physical entry.
+  reg credit:Unsigned(bits=std.clog2(n + 1)):[reset_pin=reset] = 0
+  dequeued = released
+  const committing = (first + credit)#[0..<b]
+  headAddress = (addr[committing].word << 3) | pos[committing]
+  headData    = data[committing]
+  headReady   = U1(used > credit) & live#[committing] & complete#[committing] & filled#[committing]
+  // Only plain aligned stores in the host SRAM can share a successful
+  // acknowledgement. A split, a fault or a missing operand ends the group.
+  const firstX = queue[committing].x
+  mut allow = headReady != 0 and firstX#[0..+7] == 0x23 and firstX#[14] == 0 and (pos[committing] & ((1 << firstX#[12..+2]) - 1)) == 0
+  companions = (count=additional, rows=0)
+  slotsReady = 0
+  storeSlots = 0
+  for i in 0..<(C.commitWidth - 1) {
+    const index  = (committing + i + 1)%n
+    const x      = queue[index].x
+    const bytes  = 1 << x#[12..+2]
+    const key    = addr[index].word#[1..+60]
+    const offset = (addr[index].word#[0] << 3) | pos[index]
+    const mask   = (((1 << bytes) - 1) << offset)#[0..+16]
+    const value  = (data[index] << (offset << 3))#[0..+128]
+    allow                              = allow
+      and i + 1 + credit < used
+      and i + 1 < capacity
+      and live#[index] != 0
+      and complete#[index] != 0
+      and filled#[index] != 0
+      and x#[0..+7] == 0x23
+      and x#[14] == 0
+      and (offset & (bytes - 1)) == 0
+      and ((key << 4) - C.resetVector)#[0..+64] + 16 <= memoryBytes
+    slotsReady#[i]                     = U1(allow)
+    storeSlots#[i*C.opBits..+C.opBits] = queue[index].slot
+    companions.rows#[204*i..+204]      = (value << 76) | (mask << 60) | key
+  }
+  reg issuing:Unsigned(bits=n):[reset_pin=reset] = 0
+  reg reading:Unsigned(bits=n):[reset_pin=reset] = 0
+  mut readingNext:Unsigned(bits=n)    = 0
+  mut arriving:Unsigned(bits=p)       = 0
+  mut destination:[p]Unsigned(bits=b) = 0
+  mut launched:Unsigned(bits=n)       = 0
+  mut issueA:[p]Unsigned(bits=b)      = 0
+  mut issueD:[p]Unsigned(bits=b)      = 0
+  mut bestA:[p]Unsigned(bits=b + 1)   = nil
+  mut bestD:[p]Unsigned(bits=b + 1)   = nil
+  for j in 0..<p {
+    bestA[j] = n
+    bestD[j] = n
+  }
+  // Committed entries behind the SQ read pointer still forward until
+  // released. Never compare their recycled ROB tags with the cut.
+  mut drop:Unsigned(bits=n)        = 0
+  mut removed:Unsigned(bits=b + 1) = 0
+  reg bank:[n]Unsigned(bits=std.clog2(p + 1)) = nil
+  const routing = dispatch<N=n, P=p>(clock, reset, flush, bank, waiting=live & ~known & ~issuing)
+  for i in 0..<n {
+    const j     = bank[i]%p
+    const entry = queue[i]
+    const rank  = (i + n - first)#[0..<b]
+    if live#[i] != 0 and rank >= credit {
+      if u.squash<C>(cut, slot=entry.slot).kill != 0 {
+        drop#[i] = 1
+        removed  += 1
+      }
+    }
+    if live#[i] != 0 and u.squash<C>(cut, slot=entry.slot).kill == 0 and known#[i] == 0 and issuing#[i] == 0 and busy#[entry.a] == 0 and rank
+        < bestA[j] {
+      issueA[j] = i
+      bestA[j]  = rank
+    }
+    if live#[i] != 0 and u.squash<C>(cut, slot=entry.slot).kill == 0 and filled#[i] == 0 and reading#[i] == 0 and busy#[entry.b] == 0 and rank
+        < bestD[j] {
+      issueD[j] = i
+      bestD[j]  = rank
+    }
+  }
+  mut nextKnown  = known
+  mut nextFilled = filled
+  mut nextLive   = live
+  for j in 0..<p {
+    const addressOp = queue[issueA[j]]
+    const dataOp    = queue[issueD[j]]
+    addrRequest[j] = (slot=addressOp.slot, tag=addressOp.a, valid=U1(bestA[j] < n))
+    floating#[j]   = U1(u.fpStore(x=dataOp.x))
+    dataRequest[j] = (slot=dataOp.slot, tag=dataOp.b, valid=U1(bestD[j] < n))
+    reg readA:Unsigned(bits=b)        = nil
+    reg readD:Unsigned(bits=b)        = nil
+    reg grantedA:U1:[reset_pin=reset] = 0
+    reg grantedD:U1:[reset_pin=reset] = 0
+    const a      = readA
+    const d      = readD
+    const launch = grantedA != 0 and addrCancel#[j] == 0
+    const fill   = grantedD != 0 and dataCancel#[j] == 0
+    arriving#[j]   = U1(fill)
+    destination[j] = d
+    const op = queue[a]
+    if bestA[j] < n and addrGrant#[j] != 0 {
+      launched#[issueA[j]] = 1
+    }
+    if bestD[j] < n and dataGrant#[j] != 0 {
+      readingNext#[issueD[j]] = 1
+    }
+    readA    = issueA[j]
+    readD    = issueD[j]
+    grantedA = U1(bestA[j] < n and addrGrant#[j] != 0 and flush == 0)
+    grantedD = U1(bestD[j] < n and dataGrant#[j] != 0 and flush == 0)
+    // S-type FP stores use the same displacement and size. Clear opcode bit 2 for the shared integer address decoder.
+    const request                  = scalar.access<C>(x=op.x & 0xffff_fffb, a=values[j].base, b=0, readData=0)
+    const matchAddr:order.Match<C> = (
+      word=request.req.address#[3..+61],
+      mask=order.bytes(address=request.req.address, size=request.req.size),
+      slot=op.slot,
+    )
+    // The address issues at S0. Translation, the SQ write and nuke
+    // broadcast share S1. Suppress reissue while the address is in flight.
+    reg pending:order.Address<C>   = nil
+    reg valid:U1:[reset_pin=reset] = 0
+    reg offset:U3                  = nil
+    resolved[j]       = pending
+    resolved[j].valid = valid
+    if valid != 0 {
+      pos[pending.idx]        = offset
+      addr[pending.idx]       = pending.entry
+      nextKnown#[pending.idx] = 1
+    }
+    pending = (entry=matchAddr, idx=a, valid=U1(launch))
+    offset  = request.req.address#[0..+3]
+    valid   = U1(launch and flush == 0)
+    reg pipeline:Unsigned(bits=delay):[reset_pin=reset] = 0
+    reg slots:[delay]Unsigned(bits=b)                   = nil
+    if pipeline#[delay - 1] != 0 {
+      wb#[slots[delay - 1]] = 1
+    }
+    pipeline = if flush != 0 { 0 } else { ((pipeline << 1) | U1(launch))#[0..<delay] }
+    for k in 0..<delay {
+      comptime const level = delay - 1 - k
+      if level == 0 {
+        slots[level] = a
+      } else {
+        slots[level] = slots[level - 1]
+      }
+    }
+    if launch {
+      launched#[a] = 1
+    }
+    if fill {
+      data[d]        = values[j].data
+      nextFilled#[d] = 1
+    }
+  }
+  // Select exactly one producer in S1. If several stores overlap and
+  // the youngest covers only part of the load, S2 must request C_SMF.
+  // The buffer can merge the stores after they leave the queue.
+  for j in 0..<C.loads {
+    const ld       = loads[j]
+    const distance = order.distance<C>(head, slot=ld.slot)
+    mut unknown:Unsigned(bits=n)  = 0
+    mut youngest:Unsigned(bits=b) = 0
+    mut found:U1                  = 0
+    mut multiple:U1               = 0
+    for i in 0..<n {
+      const st    = addr[i]
+      const older = live#[i] != 0 and ((i + n - first)%n < credit or order.distance<C>(head, slot=queue[i].slot) < distance)
+      unknown#[i] = U1(older and known#[i] == 0)
+      if older and known#[i] != 0 and order.intersects<C>(st, ld).hit {
+        // Wrapped entries are younger. Within each region the largest index wins.
+        if found == 0 or i < first or youngest >= first {
+          youngest = i
+        }
+        multiple = found
+        found    = 1
+      }
+    }
+    // Committed bytes come from the physical transfer queue, which
+    // also sees intervening vector stores and translated addresses.
+    const lanes   = if found != 0 and (youngest + n - first)%n >= credit { order.lanes<C>(st=addr[youngest], ld) } else { 0 }
+    const shifted = (data[youngest] << (pos[youngest] << 3))#[0..+128]
+    const bytes   = if addr[youngest].word == ld.word { shifted#[0..+64] } else { shifted#[64..+64] }
+    mut firstByte:U3 = 0
+    mut lastByte:U4  = 0
+    for lane in 0..<8 {
+      if ld.mask#[7 - lane] != 0 {
+        firstByte = 7 - lane
+      }
+    }
+    for lane in 0..<16 {
+      if ld.mask#[lane] != 0 {
+        lastByte = lane
+      }
+    }
+    const base = ld.word#[0] << 3
+    const safe = order.safe(
+      first=base | firstByte,
+      last=base | lastByte,
+      multiple,
+      pos=(addr[youngest].word#[0] << 3) | pos[youngest],
+      size=queue[youngest].x#[12..+2],
+    )
+    mut nuke:U1  = 0
+    mut fresh:U1 = 0
+    for k in 0..<p {
+      const st    = resolved[k]
+      const other = st.entry
+      if st.valid != 0 and unknown#[st.idx] != 0 {
+        nuke             |= U1(order.intersects<C>(st=other, ld).hit)
+        unknown#[st.idx] = 0
+      }
+      fresh |= U1(arriving#[k] != 0 and destination[k] == youngest)
+    }
+    reg select:order.Forward<C> = nil
+    forward[j] = select
+    for k in 0..<p {
+      if arriving#[k] != 0 and destination[k] == select.producer {
+        forward[j].fresh = 1
+      }
+    }
+    select = (
+      producer=youngest,
+      data=bytes,
+      mask=lanes,
+      blocked=found & (filled#[youngest] ^ 1),
+      unknown=unknown,
+      multiple=safe ^ 1,
+      nuke=nuke,
+      fresh=fresh,
+    )
+  }
+  reading = if flush != 0 { 0 } else { readingNext }
+  issuing = if flush != 0 { 0 } else { launched }
+  if dequeued == 2 {
+    nextLive#[(first + 1)%n] = 0
+    wb#[(first + 1)%n]       = 0
+  }
+  if dequeued != 0 {
+    nextLive#[first] = 0
+    wb#[first]       = 0
+  }
+  mut end                                                 = tail
+  mut count                                               = used
+  mut ordinal:Unsigned(bits=std.clog2(C.renameWidth + 1)) = 0
+  for i in 0..<C.renameWidth {
+    if fire#[i] != 0 and ops[i].unit == u.ordered and (ops[i].inst.x#[0..+7] == 0x23 or u.fpStore(x=ops[i].inst.x)) {
+      bank[end%n]      = routing.route[ordinal%p]
+      ordinal          += 1
+      queue[end]       = (a=ops[i].a, b=ops[i].b, slot=ops[i].slot, x=ops[i].inst.x)
+      nextLive#[end]   = 1
+      nextKnown#[end]  = 0
+      nextFilled#[end] = 0
+      wrap end   += 1
+      wrap count += 1
+    }
+  }
+  if truncate != 0 {
+    nextLive &= ~drop
+    wb       &= ~drop
+    end      = (tail + n - removed)#[0..<b]
+    count    = (used - removed)#[0..+(b + 1)]
+  }
+  complete = if flush != 0 { 0 } else { wb }
+  known    = nextKnown
+  filled   = nextFilled
+  live     = if flush != 0 { 0 } else { nextLive }
+  tail     = if flush != 0 { 0 } else { end }
+  credit   = if flush != 0 { 0 } else { (credit + retire + additional - released)#[0..+std.clog2(n + 1)] }
+  first    = if flush != 0 { 0 } else { (first + dequeued)%n }
+  used     = if flush != 0 { 0 } else { (count - dequeued)#[0..+(b + 1)] }
+}

@@ -1,0 +1,91 @@
+const dbg  = import("../../backend/pyrope/Triggers")
+const cfg  = import("../../common/pyrope/XSConfig")
+const rvc  = import("../../frontend/pyrope/RvcExpander")
+const unit = import("CommitUnit.CommitUnit")
+const lsu  = import("../../mem/pyrope/ScalarAccess")
+
+// Single-issue architectural integration. Instruction and data ports are
+// independent. The issuer keeps a captured instruction until commit or trap.
+pub mod XSCore<C=cfg.standard>(
+  clock:Clock,
+  fetchFault:U1,
+  fetchReady:U1,
+  instruction:U32,
+  memData:U64,
+  memFault:U1,
+  memReady:U1,
+  reserved:U1=0,
+  reset:Reset,
+) -> (
+  cause:U64@[],
+  commit:U1@[],
+  fetch:U1@[],
+  mem:lsu.Request@[],
+  pc:U64@[],
+  rd:U5@[],
+  request:U1@[],
+  result:U64@[],
+  trap:U1@[],
+  tval:U64@[],
+  vl:Unsigned(bits=C.vlBits)@[],
+  vstart:Unsigned(bits=C.vlBits)@[],
+) {
+  reg current:U64:[reset_pin=reset]  = C.resetVector
+  reg busy:U1:[reset_pin=reset]      = 0
+  reg raw:U32                        = nil
+  reg fault:U1                       = nil
+  reg regs:[32]U64:[reset_pin=reset] = 0
+  pc    = current
+  fetch = busy ^ 1
+  const short    = C.hasC and raw#[0..+2] != 3
+  const expanded = rvc.expand<C>(x=raw, fsOff=U1(C.fLen < 64))
+  wire triggers:[C.triggers]dbg.Entry = nil
+  const stop = dbg.matches<C>(entries=triggers, address=current, access=4)
+  const x    = if stop != 0 { 0x00100073 } elif short { expanded.bits } else { raw }
+  const run  = unit<C>(
+    clock,
+    reset,
+    current,
+    busy,
+    x,
+    raw,
+    fault,
+    short,
+    illegal=U1(stop == 0 and short and expanded.illegal != 0),
+    a=regs[x#[15..+5]],
+    b=regs[x#[20..+5]],
+    compare=regs[x#[7..+5]],
+    faultByte=0,
+    memData,
+    memFault,
+    memReady,
+    reserved,
+    committed=0,
+    exception=0,
+    code=0,
+    badAddr=0,
+  )
+  triggers = run.triggers
+  rd       = run.rd
+  result   = run.result
+  request  = run.request
+  mem      = run.mem
+  trap     = run.trap
+  tval     = run.tval
+  cause    = run.cause
+  commit   = run.commit
+  vl       = run.vl
+  vstart   = run.vstart
+  if rd != 0 {
+    regs[rd] = result
+  }
+
+  if commit != 0 or trap != 0 {
+    current = run.next
+    busy    = 0
+  } elif busy == 0 and fetchReady != 0 {
+    busy  = 1
+    raw   = instruction
+    fault = fetchFault
+  }
+}

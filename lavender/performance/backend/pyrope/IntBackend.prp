@@ -1,0 +1,588 @@
+const dtlb        = import("../../cache/pyrope/LoadTranslation")
+const spec        = import("LoadWake")
+const rq          = import("../../frontend/pyrope/ResolveQueue")
+const floats      = import("FpBackend.FpBackend")
+const delayed     = import("RedirectWriteback.RedirectWriteback")
+const redirectGen = import("RedirectGenerator")
+const rarQ        = import("../../mem/pyrope/LoadQueueRAR.LoadQueueRAR")
+const order       = import("../../mem/pyrope/Order")
+const line        = import("../../cache/pyrope/Line")
+const stores      = import("../../mem/pyrope/StoreQueue.StoreQueue")
+const loads       = import("../../mem/pyrope/LoadQueue.LoadQueue")
+const track       = import("../../mem/pyrope/LoadQueueRAW.LoadQueueRAW")
+const vr          = import("VecRename")
+const cfg         = import("../../common/pyrope/XSConfig")
+const u           = import("IntUop")
+const rename      = import("IntRename.IntRename")
+const scheduler   = import("IntScheduler.IntScheduler")
+const execute     = import("IntDatapath.IntDatapath")
+const rob         = import("IntRob.IntRob")
+
+// The decode interface transfers an ordered prefix. The ROB owns side
+// effects. Stores transfer only within a retiring prefix.
+pub mod IntBackend<C=cfg.standard>(
+  memoryBytes:U64=0,
+  capacity:Unsigned(bits=std.clog2(C.storeQueue + 1))=0,
+  allowPair:U1=0,
+  archKind:U9=0,
+  bankRetry:Unsigned(bits=C.loads),
+  clock:Clock,
+  drained:U1,
+  enabled:U1=0,
+  frm:U3=0,
+  handled:Unsigned(bits=C.loads),
+  inst:[C.renameWidth]u.Inst,
+  irq:U64=0,
+  mapped:U1=0,
+  probeLoads:U1=0,
+  readySlots:vr.Ready<C>=0,
+  release:[2]line.Query,
+  released:U2=0,
+  reply:[C.loads]line.Reply,
+  reset:Reset,
+  restarted:U1=0,
+  serial:u.Result<C>,
+  translation:dtlb.Reply<C>=(busy=0, cause=0, miss=0, physical=0, va=0),
+  valid:Unsigned(bits=C.renameWidth),
+  vectorSpace:U1=1,
+  wake:[C.l2Banks + 1]line.Query,
+) -> (
+  resolutions:[C.branches]rq.Resolve<C>@[],
+  fpDirty:U1@[],
+  fpFlags:U5@[],
+  probes:dtlb.Probe<C>@[],
+  sample:[C.loads]line.Read@[],
+  ahead:u.Issue<C>@[],
+  batchCount:vr.Count<C>@[],
+  companions:order.Batch<C>@[],
+  vectorBase:U64@[],
+  vectors:vr.Batch<C>@[],
+  vectorCut:u.Cut<C>@[],
+  strideL1:line.Query@[],
+  strideL2:line.Query@[],
+  reads:[C.loads]line.Read@[],
+  memory:order.Events@[],
+  accept:U1@[],
+  renamed:U1@[],
+  dispatched:U1@[],
+  arch:[C.retireWidth]u.Retire<C>@[],
+  ordered:u.Issue<C>@[],
+  drainAll:U1@[],
+  forceWrite:U1@[],
+  a:U64@[],
+  b:U64@[],
+  compare:U64@[],
+  flush:U1@[],
+  truncate:U1@[],
+  next:U64@[],
+  correction:u.Inst@[],
+  head:u.Index<C>@[],
+  branch:u.Inst@[],
+  taken:U1@[],
+  early:redirectGen.Redirect<C>@[],
+  delay:U1@[],
+  progress:u.Cursor<C>@[],
+  trap:U1@[],
+  cause:U64@[],
+  tval:U64@[],
+  headPC:U64@[],
+  retired:Unsigned(bits=std.clog2(C.retireWidth + 1))@[],
+  issued:Unsigned(bits=C.exus)@[],
+  occupancy:Unsigned(bits=std.clog2(C.robSize + 1))@[],
+) {
+  wire ops:[C.renameWidth]u.Op<C>                       = nil
+  wire fire:Unsigned(bits=C.renameWidth)                = nil
+  wire wb:[C.completions]u.Result<C>                    = nil
+  wire grant:[C.exus]u.Issue<C>                         = nil
+  wire poison:Unsigned(bits=C.opSlots)                  = nil
+  wire watch:[C.loads]order.Watch<C>                    = nil
+  wire lookup:[C.loads]order.Match<C>                   = nil
+  wire matches:[C.loads]order.Match<C>                  = nil
+  wire ldTags:[C.loads]u.Operand<C>                     = nil
+  wire stAddr:[C.storePipes]u.Operand<C>                = nil
+  wire stData:[C.storePipes]u.Operand<C>                = nil
+  wire earlyInt:spec.Notice<C>                          = nil
+  wire loadResults:[C.loads]u.Result<C>                 = nil
+  wire recover:U1                                       = nil
+  wire probe:u.Index<C>                                 = nil
+  wire slotsReady:Unsigned(bits=C.commitWidth)          = nil
+  wire storeSlots:Unsigned(bits=C.opBits*C.commitWidth) = nil
+  wire rollback:U1                                      = nil
+  const ring = rob<C>(rollback, slotsReady, storeSlots, clock, reset, ops, fire, wb, serial, poison, irq, probe, recover, readySlots)
+  truncate = ring.truncate
+  const discardWork = ring.truncate | ring.flush
+  batchCount = ring.batch
+  head       = ring.head
+  branch     = ring.branch
+  const opcode = ring.ordered.op.inst.x#[0..+7]
+  const st     = opcode == 0x23 or u.fpStore(x=ring.ordered.op.inst.x)
+  wire cut:u.Cut<C>        = nil
+  wire fpWrite:u.Result<C> = nil
+  // IntDatapath tags both returned operands with the ROB slot and
+  // drops the read on a redirect, stall or arbitration loss.
+  const readNext = ring.ordered.valid == 0 and ring.preread.valid != 0
+  const dp       = execute<C>(
+    truncate,
+    cut,
+    clock,
+    reset,
+    ops,
+    fire,
+    issue=grant,
+    fpWrite,
+    ordered=if readNext { ring.preread } else { (op=ring.ordered.op, valid=ring.ordered.valid & U1(!st)) },
+    head=ring.head,
+    vector=(slot=ring.ahead.op.slot, tag=ring.ahead.op.a, valid=ring.ahead.valid),
+    flush=ring.flush,
+    serial,
+    loadTags=ldTags,
+    storeAddr=stAddr,
+    storeData=stData,
+    earlyInt,
+    loads=loadResults,
+  )
+  wire fpLoads:Unsigned(bits=C.loads)       = nil
+  wire storeRead:[C.storePipes]u.Operand<C> = nil
+  wire fpData:Unsigned(bits=C.storePipes)   = nil
+  wire earlyFp:Unsigned(bits=C.loads)       = nil
+  const flt = floats<C>(
+    earlyFp,
+    earlySlots=earlyInt.slots,
+    floating=fpData,
+    cut,
+    loads=loadResults,
+    loadValid=fpLoads,
+    stores=storeRead,
+    clock,
+    reset,
+    ops,
+    fire,
+    head=ring.head,
+    arch=ring.arch,
+    ordered=ring.ordered,
+    serial,
+    flush=ring.flush,
+    truncate,
+    survivors=ring.survivors,
+    fromInt=dp.fpRead,
+    grant=dp.fpGrant,
+    enabled,
+    frm,
+  )
+  fpWrite = flt.toInt
+  fpDirty = flt.dirty
+  fpFlags = flt.flags
+  // OP-V consumes registers only. Let it overlap committed store drains.
+  // Vector loads use the forwarding ports and can also overlap a drain.
+  const vec = u.vectorMemory(x=ring.ordered.op.inst.x) or opcode == 0x57
+  // FP CSR accesses need completed arithmetic, not a store buffer fence.
+  const needsDrain = !st and !vec and !u.isFence(x=ring.ordered.op.inst.x) and !u.fpCsr(x=ring.ordered.op.inst.x)
+  const canOrder   = drained != 0 or !needsDrain
+  mut granted:Unsigned(bits=C.storePipes) = 0
+  mut storeValues                         = dp.storeValues
+  for i in 0..<C.storePipes {
+    reg floating:U1:[reset_pin=reset] = 0
+    granted#[i] = if fpData#[i] != 0 { flt.storeGrant#[i] } else { dp.dataGrant#[i] }
+    if floating != 0 {
+      storeValues[i].data = flt.store[i]
+    }
+    floating = fpData#[i]
+  }
+  const sq = stores<C>(
+    truncate,
+    cut,
+    clock,
+    reset,
+    ops,
+    fire,
+    busy=dp.busy,
+    addrCancel=dp.addrCancel,
+    dataCancel=dp.dataCancel | flt.storeCancel,
+    addrGrant=dp.addrGrant,
+    dataGrant=granted,
+    values=storeValues,
+    head=ring.head,
+    flush=ring.flush,
+    released,
+    loads=lookup,
+    additional=ring.additional,
+    memoryBytes,
+    capacity,
+    retire=U1(st and ring.ordered.valid != 0 and serial.valid != 0 and serial.trap == 0),
+  )
+  storeSlots = sq.storeSlots
+  slotsReady = if allowPair != 0 and mapped == 0 { sq.slotsReady } else { 0 }
+  companions = sq.companions
+  const raw = track<C>(clock, reset, head=ring.head, cut, truncate, flush=ring.flush, watch, resolved=sq.resolved)
+  wire oldest:Unsigned(bits=C.opBits + 1) = nil
+  wire query:Unsigned(bits=C.loads)       = nil
+  const rar = rarQ<C>(clock, reset, cut, truncate, flush=ring.flush, head=ring.head, oldest, loads=matches, query, release)
+  // The SSIT read for a renamed group arrives alongside its dispatch.
+  reg decode:[C.decodeWidth]Unsigned(bits=std.clog2(C.waitTableSize)) = nil
+  wire enable:Unsigned(bits=C.decodeWidth) = nil
+  const lq = loads<C>(
+    truncate,
+    probeLoads,
+    translation,
+    storeDequeue=sq.dequeued,
+    storeDone=U1(st and ring.ordered.valid != 0 and serial.valid != 0 and serial.trap == 0),
+    cut,
+    fpEnabled=enabled,
+    decode,
+    wake,
+    bankRetry,
+    handled,
+    enable,
+    clock,
+    reset,
+    ops,
+    fire,
+    busy=dp.busy,
+    revoke=dp.loadCancel,
+    grant=dp.loadGrant,
+    values=dp.loadValues,
+    head=ring.head,
+    flush=ring.flush,
+    pc=ring.headPC,
+    retry=ring.retry,
+    arch=ring.arch,
+    reply,
+    forward=sq.forward,
+    missingData=sq.missingData,
+    room=raw.space,
+    train=raw.train,
+    resolved=sq.resolved,
+    unresolved=sq.unresolved,
+    storeTail=sq.tailIndex,
+    rarFull=rar.full,
+    rarSpace=rar.space,
+    resolving=raw.resolving,
+    vectorCommits=ring.batch,
+    barrierDone=ring.barrierDone,
+  )
+  ahead      = (op=ring.ahead.op, valid=ring.ahead.valid & dp.vectorReady & (dp.pending#[ring.ahead.op.a] ^ 1))
+  vectorBase = dp.vectorValue
+  strideL1   = lq.strideL1
+  strideL2   = lq.strideL2
+  sample     = lq.sample
+  lookup     = lq.lookup
+  matches    = lq.loads
+  watch      = lq.watch
+  poison     = raw.poison | rar.poison
+  oldest     = lq.oldest
+  query      = lq.query
+  stAddr     = sq.addrRequest
+  storeRead  = sq.dataRequest
+  fpData     = sq.floating
+  mut intStores = sq.dataRequest
+  for i in 0..<C.storePipes {
+    intStores[i].valid &= sq.floating#[i] ^ 1
+  }
+  stData      = intStores
+  fpLoads     = lq.fpWrite
+  probes      = lq.probes
+  earlyFp     = lq.earlyFp
+  earlyInt    = lq.earlyInt
+  loadResults = lq.wb
+  reads       = lq.reads
+  mut tries:U1 = 0
+  for i in 0..<C.exus {
+    tries |= grant[i].valid & dp.granted#[i] & dp.tentative#[i]
+  }
+  memory = (
+    addrCancel=U1(dp.addrCancel != 0),
+    baseCancel=U1(dp.loadCancel != 0),
+    blocked=lq.blocked,
+    canceled=U1(dp.revoke != 0),
+    dataCancel=U1(dp.dataCancel != 0),
+    forwarded=lq.forwarded,
+    fpCanceled=flt.revoked,
+    fpPredicted=flt.predicted,
+    issued=lq.issued,
+    predicted=tries,
+    rejected=U1(dp.failed != 0),
+    replay=ring.retry,
+    retry=lq.again,
+    speculative=lq.speculative,
+    tlbRetry=lq.tlbRetry,
+    violation=raw.violation | rar.violation,
+  )
+  mut complete:[C.completions]u.Result<C> = nil
+  for i in 0..<C.exus {
+    complete[i] = dp.wb[i]
+  }
+  for i in 0..<C.loads {
+    complete[C.exus + i] = lq.wb[i]
+  }
+  for i in 0..=C.fpLanes {
+    complete[C.exus + C.loads + i] = flt.wb[i]
+  }
+  ldTags = lq.tags
+  // The datapath wakes consumers on writeback. CtrlBlock forwards a
+  // registered, redirect-filtered copy to the ROB one cycle later.
+  mut delivered:[C.completions]u.Result<C> = nil
+  for i in 0..<C.completions {
+    reg payload:u.Result<C>        = nil
+    reg ready:U1:[reset_pin=reset] = 0
+    const event   = complete[i]
+    const current = payload
+    const killed  = u.squash<C>(cut, slot=current.slot)
+    if i < C.exus {
+      const q = delayed<T=u.Result<C>, delay=C.redirectWriteBackDelay>(
+        clock,
+        reset,
+        flush=ring.flush,
+        valid=ready,
+        redirect=current.redirect,
+        value=current,
+        killed=killed.kill,
+      )
+      delivered[i]       = q.out
+      delivered[i].valid = q.active & (u.squash<C>(cut, slot=q.out.slot).kill ^ 1)
+    } else {
+      delivered[i]       = current
+      delivered[i].valid = ready & (killed.kill ^ 1)
+    }
+    ready = event.valid & (ring.flush ^ 1) & (u.squash<C>(cut, slot=event.slot).kill ^ 1)
+    if event.valid != 0 {
+      payload = event
+    }
+  }
+  wb = delivered
+  const recovery = redirectGen.RedirectGenerator<C>(clock, reset, head=ring.head, wb=complete, rollback=raw.train, clear=discardWork)
+  taken     = recovery.frontend.taken
+  vectorCut = recovery.cut
+  cut       = recovery.cut
+  early     = recovery.frontend
+  if recovery.frontend.replay != 0 {
+    early.target = ring.branch.pc
+  }
+  // Drain fixed-latency address, response and RAW selector stages
+  // before reusing LSQ indices. An older redirect restarts the guard.
+  comptime const levels      = (std.clog2(C.rawEntries) + std.clog2(C.rollbackGroupSize) - 1)/std.clog2(C.rollbackGroupSize)
+  comptime const guardCycles = 3 + levels + C.dCycles
+  reg priorCut:u.Index<C>                                 = nil
+  reg stable:Unsigned(bits=guardCycles):[reset_pin=reset] = 0
+  rollback = stable#[guardCycles - 1]
+    & U1(priorCut == cut.slot and C.storeSets)
+    & recovery.replaying
+    & cut.valid
+    & restarted
+    & lq.anchored
+    & U1(raw.train.valid == 0 and recovery.frontend.valid == 0 and recovery.exu.valid == 0)
+  stable   = if cut.valid == 0 or recovery.replaying == 0 or priorCut != cut.slot or discardWork != 0 { 0 } else { ((stable << 1) | 1)#[0..<guardCycles] }
+  priorCut = cut.slot
+  probe    = if recovery.frontend.valid != 0 { recovery.frontend.slot } else { cut.slot }
+  recover  = recovery.frontend.valid
+  // If a branch retires immediately after writeback, its redirect still
+  // has to cross the second register on the way to the FTQ.
+  delay = U1(
+    recovery.exu.valid != 0 and recovery.exu.replay == 0 and ring.count != 0 and (
+        ring.head + ring.count
+      )%C.opSlots == (recovery.exu.slot + 1)%C.opSlots
+  )
+  const queues = scheduler<C>(
+    clock,
+    reset,
+    cut,
+    ops,
+    fire,
+    busy=dp.busy,
+    tentative=dp.tentative,
+    revoke=dp.revoke,
+    granted=dp.granted,
+    block=dp.block,
+    divBusy=dp.divBusy,
+    reserve=dp.reserve,
+    flush=ring.flush,
+  )
+  // CtrlBlock.renamePipeDispatch holds a complete renamed group until
+  // all destination queues can accept it. Replay and redirect discard it.
+  reg pending:Unsigned(bits=C.renameWidth):[reset_pin=reset] = 0
+  // Dispatch.waitForward admits a fence or CSR write only into an empty ROB.
+  // Rob.hasBlockBackward holds younger operations until it drains again.
+  reg blocking:U1:[reset_pin=reset] = 0
+  mut dispatch:[C.renameWidth]u.Op<C> = nil
+  reg serializing:U1:[reset_pin=reset] = 0
+  // LSQWrapper.LsqEnqCtrl registers redirectUpdate before dispatch
+  // can allocate the recovered pointers again.
+  reg recoverStall:U1:[reset_pin=reset] = 0
+  const waitLsq = recoverStall
+  recoverStall = truncate
+  const allowed = waitLsq == 0 and blocking == 0 and (serializing == 0 or ring.occupancy == 0)
+  const space   = ring.space & vectorSpace & flt.accept & queues.accept & sq.space & lq.space & U1(allowed)
+  // A restored RAT can fill the empty dispatch register. Wait for
+  // confirmation before sharing the circular ROB slots with the LSQ.
+  wire resume:U1 = nil
+  const advance = U1((cut.valid == 0 and (pending == 0 or space != 0)) or (resume != 0 and pending == 0 and ring.flush == 0))
+  const issue   = if space != 0 and ring.flush == 0 and cut.valid == 0 { pending } else { 0 }
+  mut count:Unsigned(bits=std.clog2(C.renameWidth + 1)) = 0
+  for i in 0..<C.renameWidth {
+    count += issue#[i]
+  }
+  // Split the group before RAT reads so lane numbers in the SSIT and
+  // free list still agree. Keep the unconsumed suffix in the IBuffer.
+  comptime const w = C.renameWidth
+  reg skip:Unsigned(bits=std.clog2(w)):[reset_pin=reset] = 0
+  // Count expanded physical destinations before advancing scalar
+  // rename. Only the last part allocates the architectural ROB slot.
+  reg predictedType:U9:[reset_pin=reset]                         = 0
+  reg remainingParts:U4:[reset_pin=reset]                        = 0
+  reg position:Unsigned(bits=std.clog2(w + 1)):[reset_pin=reset] = 0
+  mut format = if ring.occupancy == 0 and pending == 0 and skip == 0 and remainingParts == 0 and serializing == 0 { archKind } else { predictedType }
+  if cut.valid != 0 and recovery.replaying != 0 {
+    format = archKind
+    for i in 0..<C.retireWidth {
+      const setup = ring.survivors#[32*i..+32]
+      if setup#[0..+7] == 0x57 and setup#[12..+3] == 7 and setup#[30..+2] != 2 {
+        format = setup#[20..+8]
+      }
+    }
+  }
+  mut occupied                                         = position
+  mut remainder:U4                                     = 0
+  mut fixedPorts:U2                                    = 2
+  mut ports:Unsigned(bits=std.clog2(2*C.vecLanes + 1)) = 2*C.vecLanes
+  mut batch:[w]u.Inst                                  = nil
+  mut take:Unsigned(bits=w)                            = 0
+  mut used:Unsigned(bits=std.clog2(w + 1))             = 0
+  mut stop                                             = false
+  for i in 0..<w {
+    batch[i] = inst[(skip + i)%w]
+    const wait = u.csrWait(x=batch[i].x) or u.isFence(x=batch[i].x)
+    if !stop and (valid >> skip)#[i] != 0 {
+      stop = wait
+      if i == 0 or !wait {
+        const x            = batch[i].x
+        const groupSize    = if format#[2] != 0 { 1 } else { (1 << format#[0..+2])#[0..+4] }
+        const grouped      = C.hasVPU and vr.grouped(kind=format, low=groupSize - 1, start=0, x).ok != 0
+        const move         = grouped and x#[26..+6] == 23 and x#[25] != 0
+        const need         = if i == 0 and remainingParts != 0 { remainingParts } elif grouped { groupSize } else { 1 }
+        const available    = if move and fixedPorts < ports { fixedPorts } else { ports }
+        const allowedParts = if grouped and available < need { available } else { need }
+        const countParts   = if occupied + allowedParts > w { w - occupied } else { allowedParts }
+        occupied = (occupied + countParts)#[0..+std.clog2(w + 1)]
+        if grouped {
+          ports = (ports - countParts)#[0..+std.clog2(2*C.vecLanes + 1)]
+          if move {
+            fixedPorts = (fixedPorts - countParts)#[0..+2]
+          }
+        }
+        if countParts == need {
+          take#[i] = 1
+          used     += 1
+          if x#[0..+7] == 0x57 and x#[12..+3] == 7 and x#[30..+2] != 2 {
+            format = x#[20..+8]
+          }
+          stop = occupied == w or u.csrWrite(x) or u.isFence(x)
+        } else {
+          remainder = (need - countParts)#[0..+4]
+          stop      = true
+        }
+      }
+    }
+  }
+  const done = take == (valid >> skip)
+  const rat  = rename<C>(
+    clock,
+    reset,
+    inst=batch,
+    early=cut,
+    truncate,
+    replaying=recovery.replaying,
+    retry=ring.retry & (ring.trap ^ 1),
+    restarted,
+    head=ring.head,
+    retired=ring.count,
+    redirect=ring.flush & (ring.retry ^ 1) & (ring.trap ^ 1),
+    valid=take,
+    mapped=mapped & (probeLoads ^ 1),
+    arch=ring.arch,
+    tail=(if resume != 0 { (cut.slot + (recovery.replaying ^ 1))%C.opSlots } else { (ring.tail + count)%C.opSlots })#[0..<C.opBits],
+    flush=ring.flush,
+    space=advance,
+  )
+  resume = rat.resume
+  const discard = (ring.flush != 0 and rat.confirmed == 0) or (cut.valid != 0 and resume == 0)
+  for i in 0..<C.renameWidth {
+    reg lane:u.Op<C> = nil
+    dispatch[i] = lane
+    if advance != 0 and ring.flush == 0 {
+      lane = rat.ops[i]
+    }
+  }
+  if discard {
+    predictedType  = archKind
+    remainingParts = 0
+    position       = 0
+    skip           = 0
+    blocking       = 0
+    serializing    = 0
+  } else {
+    if rat.accept != 0 {
+      predictedType  = format
+      remainingParts = remainder
+      position       = if done or remainder == 0 or occupied == w { 0 } else { occupied }
+      skip           = if done { 0 } else { (skip + used)%w }
+    }
+    if issue != 0 and (u.csrWrite(x=dispatch[0].inst.x) or u.isFence(x=dispatch[0].inst.x)) {
+      blocking = 1
+    } elif ring.occupancy == 0 {
+      blocking = 0
+    }
+    if advance != 0 {
+      serializing = rat.fire#[0] & U1((u.csrWait(x=rat.ops[0].inst.x) or u.isFence(x=rat.ops[0].inst.x)))
+    }
+  }
+  vectors = (slots=0, valid=0, xs=0)
+  for i in 0..<w {
+    const x = dispatch[i].inst.x
+    vectors.valid#[i]                     = issue#[i] & U1(x#[0..+7] == 0x57 or u.vectorMemory(x))
+    vectors.xs#[32*i..+32]                = x
+    vectors.slots#[C.opBits*i..+C.opBits] = dispatch[i].slot
+  }
+  fire       = issue
+  dispatched = issue#[0]
+  ops        = dispatch
+  if discard {
+    pending = 0
+  } elif advance != 0 {
+    pending = rat.fire
+  }
+  if rat.accept != 0 {
+    for i in 0..<C.decodeWidth {
+      decode[i] = order.folded<C>(pc=batch[i].pc)
+    }
+  }
+  grant       = queues.issue
+  renamed     = rat.fire#[0]
+  accept      = rat.accept & U1(done and !discard)
+  enable      = rat.fire
+  resolutions = dp.resolutions
+  arch        = ring.arch
+  // Report the architectural LUI even though the RAB has one write.
+  for i in 0..<C.retireWidth {
+    if ring.arch[i].x#[0..+7] == 0x37 {
+      arch[i].rd = ring.arch[i].x#[7..+5]
+    }
+  }
+  forceWrite = sq.forceWrite
+  drainAll   = U1(ring.ordered.valid != 0 and needsDrain)
+  ordered    = (op=ring.ordered.op, valid=U1(ring.ordered.valid != 0 and ((st and sq.headReady != 0) or (!st and canOrder and dp.orderedReady != 0))))
+  a          = if st { sq.headAddress } else { dp.orderedA }
+  compare    = dp.compare
+  b          = if st { sq.headData } elif u.vectorScalar(x=ring.ordered.op.inst.x) { flt.scalar } else { dp.orderedB }
+  flush      = ring.flush
+  next       = ring.next
+  correction = ring.correction
+  progress   = ring.progress
+  cause      = ring.cause
+  trap       = ring.trap
+  tval       = ring.tval
+  headPC     = ring.headPC
+  retired    = ring.count
+  occupancy  = ring.occupancy
+  for i in 0..<C.exus {
+    issued#[i] = queues.issue[i].valid & dp.granted#[i]
+  }
+}

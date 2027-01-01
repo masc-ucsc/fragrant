@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2t-debug · Sage debug and memory access</title>
+<link rel="stylesheet" href="../docs/guide.css">
+</head>
+<body>
+<nav aria-label="Project"><a class="brand" href="index.html">← Fragrant TODO</a>
+<a href="../docs/sage.html#debug">Debug slots</a><a href="../soc/GARDEN.md">Garden interfaces</a></nav>
+<main>
+<h1><strong class="tag test">2t-debug</strong> Sage debug and memory access</h1>
+<p class="lead">Let Sage diagnose a worker that never reaches firmware-ready, inspect its PC and registers and repair memory through a coherent access path. Preserve external JTAG takeover if Sage stops responding.</p>
+<h2>Depends on</h2>
+<ul>
+<li><a href="2t-smol.html#D">Managed Smol slots</a> provide real halt targets for slots 2 and 3.</li>
+<li><a href="2t-coherence.html">Local coherence</a> supplies dirty data for system bus reads. Lavender halt support can start independently.</li>
+</ul>
+<h2>Subtasks — pending</h2>
+<ul class="subtasks">
+<li id="C"><strong>C — Expose the missing hart controls.</strong>
+  <ul><li>Wire halt, halt-on-reset, PC and register access, resume and timeout for Lavender and both Smol CPUs. Identify any missing Smol signals at the external interface. Report absent, unavailable and halted states separately.</li>
+  <li>Use debug slot numbers independently of <code>mhartid</code>. Hold a debug wake through clock restart. A halted owner must still service coherence requests.</li></ul></li>
+<li id="D"><strong>D — Extend coherent system bus access.</strong>
+  <ul><li>Move beyond the optional running-Garden L2 window. Allow Sage to prepare application memory before release and inspect it while workers are stopped. Order updates against dirty owners and instruction fetch.</li>
+  <li>Preserve the one-way access rules for Sage-private state. Check permission failures and late replies across debug ownership changes.</li></ul></li>
+</ul>
+<h2>Subtasks — landed</h2>
+<ul class="subtasks">
+<li id="A"><strong>A — Shared debug ownership.</strong> <a href="../soc/Debug.prp">Debug</a> and <a href="../soc/Jtag.prp">Jtag</a> arbitrate Sage and external requests.</li>
+<li id="B"><strong>B — Initial targets.</strong> <a href="../soc/Controller.prp">Controller</a> exposes Sage, Minion thread 0 and optional MCU operations. Lavender reports unavailable and the Smol slots report absent.</li>
+</ul>
+<h2>Completion check</h2>
+<p>Extend <code>make Service Debug managed-boot</code>. With interrupts masked, halt exactly one worker at reset, inspect it, resume it and halt it again. Read a dirty line through Sage, update it, then verify peer visibility. Repeat with JTAG takeover enabled and disabled.</p>
+</main>
+</body>
+</html>

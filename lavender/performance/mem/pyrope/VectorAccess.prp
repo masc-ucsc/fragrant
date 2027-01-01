@@ -1,0 +1,174 @@
+const u    = import("../../backend/pyrope/IntUop")
+const cfg  = import("../../common/pyrope/XSConfig")
+const line = import("../../cache/pyrope/Line")
+const vt   = import("../../backend/pyrope/VTypeGen")
+
+pub type Preview<C> = (packed:U1, valid:U1, slot:u.Index<C>, address:U64, mask:U16, size:U2)
+
+// NF encodes either a segment's field count minus one or the size of a
+// whole-register group. Indexed ops encode the offset width and use SEW
+// for data. Fractional EMUL still reserves one register per field.
+pub comb decode<C>(
+  field:U3,
+  length:Unsigned(bits=C.vlBits),
+  lmul:S5,
+  sew:U2,
+  x:U32,
+) -> (
+  base:U5,
+  faultFirst:Bool,
+  indexed:Bool,
+  last:U3,
+  leftSize:U2,
+  legal:Bool,
+  limit:Unsigned(bits=C.vlBits),
+  registers:U4,
+  size:U2,
+  unit:Bool,
+  whole:Bool,
+) {
+  const op     = x#[0..+7]
+  const memory = op == 7 or op == 39
+  const vd     = x#[7..+5]
+  const form   = x#[12..+3]
+  const vs2    = x#[20..+5]
+  const vm     = x#[25]
+  const mop    = x#[26..+2]
+  const nf     = x#[29..+3]
+  const eew    = if form == 0 { 0 } else { form#[0..+2] }
+  const emul   = lmul + eew - sew
+  indexed    = memory and mop#[0] != 0
+  size       = if memory and !indexed { eew } else { sew }
+  leftSize   = if indexed { eew } else { sew }
+  unit       = mop == 0
+  faultFirst = op == 7 and unit and vs2 == 16
+  const maskIO = unit and vs2 == 11 and vm != 0 and form == 0 and nf == 0
+  whole = memory and unit and vs2 == 8 and vm != 0 and (op == 7 or form == 0) and (nf == 0 or nf == 1 or nf == 3 or nf == 7) and (vd & nf) == 0
+  last  = if whole { 0 } else { nf }
+  const scale    = if indexed { lmul } else { emul }
+  const stepRegs = vt.span(scale) + 1
+  const total    = (nf + 1)*stepRegs
+  registers = if whole { nf + 1 } elif maskIO { 1 } else { total#[0..+4] }
+  const disjoint = vd + total <= vs2 or vs2 + vt.span(scale=emul) < vd
+  // Unsegmented gathers can consume an offset before replacing it.
+  // The narrow destination must start at the low end of VS2. A wide
+  // destination may cover a whole offset group at its high end.
+  const overlap = nf == 0
+    and (sew == eew or (sew < eew and vd == vs2) or (sew > eew and emul >= 0 and vs2 + vt.span(scale=emul) == vd + vt.span(scale=lmul)))
+  const indexOk = !indexed or (vt.aligned(base=vs2, scale=emul) and (op == 39 or disjoint or overlap))
+  const groupOk = emul >= -3 and emul <= 3 and vt.aligned(base=vd, scale) and vd + total <= 32 and total <= 8 and indexOk
+  legal = memory and x#[28] == 0 and (form == 0 or form >= 5) and (8 << eew) <= C.elen and (
+      whole or maskIO or (groupOk and (!unit or vs2 == 0 or faultFirst))
+    )
+  base  = (vd + field*stepRegs)#[0..+5]
+  limit = if whole { (((nf + 1)*(C.vlen/8)) >> eew)#[0..<C.vlBits] } elif memory and maskIO { ((length + 7) >> 3)#[0..<C.vlBits] } else { length }
+}
+
+pub comb address(a:U64, b:U64, field:U3, index:U64, indexed:Bool, last:U3, offset:U64, size:U2, unit:Bool) -> (addr:U64) {
+  const start = if unit { (index*(last + 1)) << size } elif indexed { offset } else { index*b }
+  addr = (a + start + (field << size))#[0..+64]
+}
+
+// Search one mask window per issue. No address, permission or
+// translation lookup is allowed for an inactive element.
+pub comb skip<C>(index:Unsigned(bits=C.vlBits), limit:Unsigned(bits=C.vlBits), mask:Unsigned(bits=C.vlen)) -> (next:Unsigned(bits=C.vlBits)) {
+  const window = (mask >> index)#[0..+16]
+  mut stepSize:U5 = 16
+  for i in 0..<15 {
+    if window#[15 - i] != 0 {
+      stepSize = 15 - i
+    }
+  }
+  next = if index + stepSize < limit { (index + stepSize)#[0..<C.vlBits] } else { limit }
+}
+
+// Pack unit-stride transfers up to either a physical register boundary
+// or a 16-byte memory boundary. The first element is active, so a
+// failed request retains its exact fault address and restart index.
+pub comb pack<C=cfg.standard>(
+  addr:U64,
+  data:Unsigned(bits=C.vlen),
+  index:Unsigned(bits=C.vlBits),
+  limit:Unsigned(bits=C.vlBits),
+  mask:Unsigned(bits=C.vlen),
+  size:U2,
+  valid:U1,
+  vm:U1,
+) -> (fragment:line.Fragment, next:Unsigned(bits=C.vlBits)) {
+  comptime const bytes = C.vlen/8
+  const offset = (index << size)%bytes
+  comptime const beat = if C.loads == 1 { 8 } else { 16 }
+  const room = beat - addr#[0..<std.clog2(beat)]
+  const span = if room < bytes - offset { room } else { bytes - offset }
+  const stop = index + (span >> size)
+  next = if stop < limit { stop#[0..<C.vlBits] } else { limit }
+  const active = (mask >> index)#[0..+16]
+  mut lanes:U16 = 0
+  for j in 0..<16 {
+    const lane = j >> size
+    lanes#[j] = U1(index + lane < next and (vm != 0 or active#[lane] != 0))
+  }
+  const aligned   = (addr & ((1 << size) - 1)) == 0
+  const bits:U128 = (data >> (offset*8)) & ((1 << 128) - 1)
+  fragment = (bits=bits, mask=lanes, valid=U1(valid != 0 and aligned and lanes#[0] != 0))
+}
+
+// At most two older paired beats occupy S2 and S3. Include the
+// following sector so S1 knows whether its second bank is needed.
+// A masked first element needs the ordered path to select the next
+// active address. Never look past a page, tail or inactive sector.
+pub comb lookahead<C>(
+  addr:U64,
+  index:Unsigned(bits=C.vlBits),
+  limit:Unsigned(bits=C.vlBits),
+  mask:Unsigned(bits=C.vlen),
+  size:U2,
+  vm:U1,
+) -> (count:U3, lanes:U80) {
+  const active = (mask >> index)#[0..+96]
+  count = 0
+  lanes = 0
+  for i in 0..<5 {
+    mut bytes:U16 = 0
+    for j in 0..<16 {
+      const pos = (16*(i + 1) + j) >> size
+      bytes#[j] = U1(index + pos < limit and (vm != 0 or active#[pos] != 0))
+    }
+    if count == i and bytes#[0] != 0 and addr#[4..+8] + i + 1 < 256 {
+      lanes#[16*i..+16] = bytes
+      count             = i + 1
+    }
+  }
+}
+
+// The first non-indexed element has zero displacement,
+// including strided and segmented loads. Only plain unit stride can
+// preview several elements before permission and fault checks.
+pub comb preview<C>(
+  base:U64,
+  candidate:u.Issue<C>,
+  enabled:U1,
+  indexReady:U1,
+  kind:U9,
+  length:Unsigned(bits=C.vlBits),
+  mapped:U1,
+  mask:U16,
+  offset:U64,
+  start:Unsigned(bits=C.vlBits),
+) -> (load:Preview<C>) {
+  const x            = candidate.op.inst.x
+  const op           = decode<C>(field=0, length, lmul=kind#sext[0..+3], sew=kind#[3..+2], x)
+  const legal        = op.legal and (!op.indexed or indexReady != 0) and start == 0 and (kind#[8] == 0 or op.whole)
+  const displacement = if op.indexed { offset & ((1 << (8 << op.leftSize)) - 1)#[0..+64] } else { 0 }
+  const addr         = (base + displacement)#[0..+64]
+  const beat         = pack<C>(addr, data=0, index=0, limit=op.limit, mask, size=op.size, valid=U1(legal), vm=x#[25])
+  const packed       = op.unit and op.last == 0 and mapped == 0
+  load = (
+    packed=U1(packed),
+    address=addr,
+    mask=if packed { beat.fragment.mask } else { ((1 << (1 << op.size)) - 1)#[0..+16] },
+    size=op.size,
+    slot=candidate.op.slot,
+    valid=candidate.valid & enabled & beat.fragment.valid,
+  )
+}

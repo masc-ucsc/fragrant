@@ -1,0 +1,263 @@
+const stores  = import("StoreMiss.StoreMiss")
+const track   = import("StoreFlight.StoreFlight")
+const control = import("StoreDrain")
+const cfg     = import("../../common/pyrope/XSConfig")
+const line    = import("../../cache/pyrope/Line")
+const lsu     = import("ScalarAccess")
+const cmd     = import("../../cache/pyrope/MemoryOp")
+
+// Committed stores survive redirects. Combine writes to one cache line,
+// with tagged drains or a single held request. A draining line remains
+// forwardable until the edge on which the L1 accepts its masked update.
+pub mod StoreBuffer<C=cfg.standard, words=512, tagged=false>(
+  clock:Clock,
+  done:U1,
+  transfer:U1=0,
+  refill:line.Query=line.idle,
+  completed:Unsigned(bits=std.clog2(C.storeBuffer))=0,
+  grant:U1=1,
+  replay:U1=0,
+  rejected:Unsigned(bits=std.clog2(C.storeBuffer))=0,
+  drainAll:U1,
+  enable:U1,
+  exclude:[C.loads]U8=0,
+  bypass:[C.loads]U64=0,
+  lanesIn:[C.loads]U8=0,
+  secondSector:U3=4,
+  fault:U1,
+  forceWrite:U1=0,
+  fragment:line.Fragment,
+  secondStore:line.Fragment=line.noFragment,
+  tailLine:line.Query=line.idle,
+  lookup:[C.loads]U61,
+  mem:lsu.Request,
+  reads:[C.loads]line.Read,
+  reply:[C.loads]line.Reply,
+  reset:Reset,
+  run:U1,
+  valid:U1,
+) -> (
+  accept:line.Reply@[],
+  drain:lsu.Request@[],
+  draining:U1@[],
+  victim:Unsigned(bits=std.clog2(C.storeBuffer))@[],
+  outstanding:Unsigned(bits=C.storeBuffer)@[],
+  empty:U1@[],
+  tailBusy:U1@[],
+  forwarded:U1@[],
+  merged:U1@[],
+  request:[C.loads]line.Read@[],
+  result:[C.loads]line.Reply@[],
+  update:line.Update@[],
+  install:line.Update@[],
+) {
+  comptime const n = C.storeBuffer
+  comptime const b = std.clog2(n)
+  cassert(n >= 2 and n == 1 << b)
+  reg keys:[n]line.Key                        = nil
+  reg masks:[n]U64                            = nil
+  reg data:[n]U512                            = nil
+  reg scan:Unsigned(bits=b):[reset_pin=reset] = 0
+  reg put:Unsigned(bits=b):[reset_pin=reset]  = 0
+  wire allocate:Unsigned(bits=n) = nil
+  wire older:Unsigned(bits=n)    = nil
+  wire issued:U1                 = nil
+  wire id:Unsigned(bits=b)       = nil
+  const q    = track<N=n>(
+    clock,
+    reset,
+    allocate,
+    older,
+    send=issued,
+    victim=id,
+    done=if tagged { done } else { done & issued },
+    completed=if tagged { completed } else { scan },
+    replay,
+    rejected,
+  )
+  const live = q.live
+  outstanding = q.flight
+  mut first = scan
+  mut tail  = put
+  if tagged {
+    // A returned slot is reusable even if an older drain is pending.
+    for j in 0..<n {
+      const slot   = (scan + n - 1 - j)%n
+      const vacant = (put + n - 1 - j)%n
+      if live#[vacant] == 0 {
+        tail = vacant
+      }
+      if live#[slot] != 0 and q.flight#[slot] == 0 and q.blocked#[slot] == 0 {
+        first = slot
+      }
+    }
+    for j in 0..<n {
+      if q.retry#[n - 1 - j] != 0 {
+        first = n - 1 - j
+      }
+    }
+  }
+  reg held:U1:[reset_pin=reset] = 0
+  reg parked:Unsigned(bits=b)   = nil
+  if tagged and held != 0 {
+    first = parked
+  }
+  id     = first
+  victim = first
+  // Retire the entire scalar store once. A second line owns the
+  // next write port until admitted, including across a redirect.
+  reg pending:U1:[reset_pin=reset] = 0
+  reg high:line.Key                = nil
+  reg suffix:U64                   = nil
+  reg keep:U8                      = nil
+  tailBusy = pending
+  const extra = pending != 0
+  const key   = if extra { high } else { mem.address#[6..+58] }
+  // Sbuffer selects replacement on pressure, a coherence timeout or a
+  // serializing operation. A selected request stays live across retries.
+  comptime const ageBits = std.clog2(C.storeTimeout + 1)
+  cassert(C.storeTimeout > 0)
+  reg age:[n]Unsigned(bits=ageBits) = nil
+  const inFlight = q.flight#[first]
+  const expired  = age[first] >= C.storeTimeout
+  mut active:Unsigned(bits=b + 1) = 0
+  mut used:Unsigned(bits=b + 1)   = 0
+  for i in 0..<n {
+    active += live#[i] & (q.flight#[i] ^ 1)
+    used   += live#[i]
+    if live#[i] != 0 and age[i] < C.storeTimeout {
+      age[i] = (age[i] + 1)#[0..<ageBits]
+    }
+  }
+  const ctrl  = control.Control<N=n, T=C.storeThreshold>(
+    clock,
+    reset,
+    active,
+    force=forceWrite,
+    full=U1(used == n),
+    flush=drainAll,
+    empty=U1(live == 0),
+    complete=U1(live == 0 and valid == 0 and !extra),
+    internal=0,
+    cmo=0,
+    sqEmpty=1,
+  )
+  const issue = control.issue(
+    request=ctrl.send,
+    expired=U1(expired),
+    live=live#[first],
+    flight=inFlight,
+    conflict=q.blocked#[first],
+    retry=q.retry#[first],
+  )
+  const send  = (!tagged and inFlight != 0) or issue.send != 0 or held != 0
+  issued   = U1(send) & (if tagged { grant } else { 1 })
+  draining = U1(send)
+  held     = U1(tagged and send and grant == 0)
+  parked   = first
+  if (tagged and issued != 0) or (!tagged and send and done != 0) {
+    scan = (first + 1)%n
+  }
+  const drainingLines = q.flight | (U1(send) << first)
+  const miss          = stores<N=C.misses, P=C.loads>(clock, reset, accept=transfer, key=keys[first], data=data[first], mask=masks[first], lookup, refill)
+  install = miss.install
+  empty   = U1(live == 0 and miss.busy == 0 and !extra)
+  drain   = (address=keys[first] << 6, command=cmd.store, compare=0, data=0, size=3, store=1)
+  update  = (bits=data[first], mask=line.enables<N=64>(lanes=masks[first]), valid=U1(send))
+  mut pos                       = tail
+  mut hit                       = false
+  mut previous:Unsigned(bits=n) = 0
+  for i in 0..<n {
+    previous#[i] = drainingLines#[i] & U1(keys[i] == key)
+    if live#[i] != 0 and keys[i] == key and drainingLines#[i] == 0 {
+      pos = i
+      hit = true
+    }
+  }
+  older = previous
+  // Sbuffer.forward samples both the active and draining line in S1.
+  // A younger store may allocate the same key while the drain is stalled.
+  // The active line wins only the bytes it has actually written.
+  forwarded = 0
+  for j in 0..<C.loads {
+    const word   = lookup[j]
+    const offset = word#[0..+3] << 3
+    mut lanes:U8        = 0
+    mut bits:U64        = 0
+    mut prior:U64       = 0
+    mut drainingMask:U8 = 0
+    for i in 0..<n {
+      if live#[i] != 0 and keys[i] == word#[3..+58] {
+        if drainingLines#[i] != 0 {
+          drainingMask = (masks[i] >> offset)#[0..+8]
+          prior        = (data[i] >> (offset << 3))#[0..+64]
+        } else {
+          lanes = (masks[i] >> offset)#[0..+8]
+          bits  = (data[i] >> (offset << 3))#[0..+64]
+        }
+      }
+    }
+    if extra and word == (high << 3) {
+      bits  = line.overlay(prior=bits, value=suffix, lanes=keep)
+      lanes |= keep
+    }
+    bits  = line.overlay(prior=bits, value=bypass[j], lanes=lanesIn[j])
+    lanes |= lanesIn[j]
+    reg saved:U64                     = nil
+    reg coverage:U8:[reset_pin=reset] = 0
+    const read  = reads[j]
+    const low   = read.address#[0..+3]
+    const mask  = coverage >> low
+    const value = saved >> (low << 3)
+    const need  = ((1 << (1 << read.size)) - 1)#[0..+8] & (read.covered ^ 255)
+    request[j]         = read
+    request[j].covered |= mask
+    forwarded          |= U1(read.valid != 0 and reply[j].ready != 0 and reply[j].bad == 0 and (mask & need) != 0)
+    result[j]          = (bad=reply[j].bad, data=line.overlay(prior=reply[j].data, value, lanes=mask), ready=reply[j].ready)
+    // Invalidate a racing S1 store address match before the S2 merge.
+    // Scalar lanes retain the SQ result from their own forwarding path.
+    coverage = (lanes | drainingMask | miss.lanes[j]) & (255 ^ exclude[j])
+    const previousWord = line.overlay(prior=miss.words[j], value=prior, lanes=drainingMask)
+    saved = line.overlay(prior=previousWord, value=bits, lanes)
+  }
+  const count       = 1 << mem.size
+  const crosses     = fragment.valid == 0 and mem.address#[0..+6] + count > 64
+  const successor   = if tailLine.valid != 0 { tailLine.key } else { (key + 1)#[0..+58] }
+  const length      = if fragment.valid != 0 { 1 } else { count }
+  const low         = if crosses { 64 - mem.address#[0..+6] } else { length }
+  const invalidHead = (mem.address - C.resetVector)#[0..+64] + low > words*8
+  const invalidTail = crosses and ((successor << 6) - C.resetVector)#[0..+64] + (length - low) > words*8
+  const bad         = !extra and (fault != 0 or invalidHead or invalidTail)
+  const room        = hit or live#[tail] == 0
+  const take        = (extra or valid != 0) and run != 0 and enable != 0 and (room or bad)
+  accept   = (bad=U1(bad), ready=U1(take and !extra), data=0)
+  merged   = U1(take and !bad and hit)
+  allocate = U1(take and !bad and !hit) << pos
+  if take and !bad {
+    const shift   = mem.address#[0..+6] << 3
+    const enabled = if fragment.valid != 0 { fragment.mask } else { ((1 << (1 << mem.size)) - 1)#[0..+8] }
+    const value   = if fragment.valid != 0 { fragment.bits } else { mem.data }
+    const mask    = if extra { keep } else { (enabled << mem.address#[0..+6])#[0..+64] }
+    const bits    = if extra { suffix } else { (value << shift)#[0..+512] }
+    pending = U1(!extra and crosses)
+    if !extra and crosses {
+      const bytes = (64 - mem.address#[0..+6])#[0..+7]
+      high   = successor
+      suffix = mem.data >> (bytes << 3)
+      keep   = (enabled >> bytes)#[0..+8]
+    }
+    const old      = if hit { data[pos] } else { 0 }
+    const offset   = (if secondSector < 4 { secondSector } else { (mem.address#[4..+2] + fragment.valid)%4 }) << 4
+    const more     = if secondStore.valid != 0 and !extra { (secondStore.mask << offset)#[0..+64] } else { 0 }
+    const younger  = (secondStore.bits << (offset << 3))#[0..+512]
+    const combined = line.overlay<N=64>(prior=bits, value=younger, lanes=more)
+    const written  = mask | more
+    age[pos]   = 0
+    keys[pos]  = key
+    data[pos]  = line.overlay<N=64>(prior=old, value=combined, lanes=written)
+    masks[pos] = if hit { masks[pos] | written } else { written }
+    if !hit {
+      put = (tail + 1)%n
+    }
+  }
+}

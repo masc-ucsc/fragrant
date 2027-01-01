@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lavender efficient · Fragrant</title>
+<link rel="stylesheet" href="guide.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<nav aria-label="Guide">
+<a class="brand" href="architecture.html"><svg width="25" height="25" viewBox="0 0 28 28" aria-hidden="true" fill="currentColor"><path d="M13 13C4 13 2 9 2 2c7 0 11 2 11 11Zm2 0C15 4 19 2 26 2c0 7-2 11-11 11ZM13 15c0 9-4 11-11 11 0-7 2-11 11-11Z"/><path opacity=".56" d="M15 15c9 0 11 4 11 11-7 0-11-2-11-11Z"/></svg>Fragrant</a>
+<a href="architecture.html">Architecture</a>
+<a href="architecture.html#processors">Processors</a>
+<a href="memory.html">Memory</a>
+<a href="jasmine.html">Jasmine</a>
+<a href="io.html">I/O</a>
+<a href="power.html">Power</a>
+<a href="verification.html">Verification</a>
+<a href="acknowledgements.html">Acknowledgements</a>
+</nav>
+<main id="content">
+<p class="kicker">Garden  /  Efficient CPUs</p>
+<h1>Lavender efficient</h1>
+<p class="lead">SmolRV64 fills the two efficient CPU slots reserved in each Garden. The Verilog cores and their private L1s run in a separate LiveHD fixture. The managed Garden exposes release and status signals for connecting them.</p>
+<div class="toc" role="navigation" aria-label="On this page">
+<a href="#parameters">Key parameters</a>
+<a href="#boundary">Source boundary</a>
+<a href="#ports">Clock and data paths</a>
+<a href="#startup">Startup diagnostics</a>
+<a href="#bringup">Bring-up limits</a>
+</div>
+<h2 id="parameters">Key parameters</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Parameter</th><th scope="col">SmolRV64 integration</th></tr></thead>
+<tbody>
+<tr><td>Role / count</td><td>Up to two RV64 out-of-order CPUs per test group</td></tr>
+<tr><td>Retirement / vector width</td><td>4 retirement slots per CPU · VLEN 128</td></tr>
+<tr><td>Fetch / queues</td><td>4 instructions per cycle · 16-entry fetch queue · 16 load and 16 store slots</td></tr>
+<tr><td>Reorder buffer</td><td>64 physical rows, 58 usable groups of four at the configured sequence width</td></tr>
+<tr><td>Trace predictor</td><td>4,096 bimodal entries · 2,048 YAGS entries · 8-deep return stack</td></tr>
+<tr><td>Clock</td><td>Synchronous half-rate Garden enable</td></tr>
+<tr><td>Instruction L1</td><td>64 KiB, 2 ways, 17-bit fetch tag</td></tr>
+<tr><td>Data L1</td><td>128 KiB, 32 ways, write-back</td></tr>
+<tr><td>Line size / fill</td><td>64 bytes / four 128-bit data beats</td></tr>
+<tr><td>Addressing in the boot fixture</td><td>33 physical bits · 4 KiB test window · bare machine mode</td></tr>
+</tbody>
+</table>
+</div>
+<p class="note">The runner selects the external <code>smolrv64_core.v</code>, <code>ts_pred.v</code>, <code>rv_icache.v</code> and <code>rv_dcache.v</code> modules. The standalone FPGA top in the external repository can select different cache sizes.</p>
+<h2 id="boundary">Source boundary</h2>
+<p>The former BOOM implementation has been removed. Keeping Smol in <code>../smolrv64</code> lets the upstream CPU evolve separately. The Fragrant runner reads the CPU and cache sources under <code>core/</code> and <code>src/</code>. It excludes Smol’s standalone L2, FPGA memory arbiter and SoC.</p>
+<p><a href="../tools/smol.py">smol.py</a> uses LiveHD to emit temporary Pyrope from Verilog, then simulates the result with local Pyrope adapters. The boot flow adjusts two reorder-buffer expressions in the generated build and supplies the Fragrant reset cause in staged RTL. The input checkout stays unchanged.</p>
+<p class="callout">Reproduction depends on the external checkout. The tested tree is based on <code>31f1ab40</code> with local 64-bit <code>hart_id</code> changes in the CPU and CSR file. A clean checkout of the base revision alone lacks those changes.</p>
+<h2 id="ports">Clock and data paths</h2>
+<ul>
+<li><b>Clock.</b> CPU and L1 state advance on alternate Garden cycles. The enable keeps them synchronous with the Garden.</li>
+<li><b>Fetch.</b> Each I-cache uses a 17-bit fetch tag. Instruction fills and the DMA requester share a coherent line reader.</li>
+<li><b>Data.</b> SmolLSU buffers two read pulses and announces fast response tags one enabled edge early. A store waits for the private write-back cache to accept it.</li>
+<li><b>Ownership.</b> Both data caches remain connected to the <a href="memory.html#directory">local directory</a> so a peer can revoke a dirty line. A CPU release bit alone cannot safely drain a cache.</li>
+</ul>
+<h2 id="startup">Startup diagnostics</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Slot</th><th scope="col">Hart ID in Garden <i>g</i></th><th scope="col">Release bit</th><th scope="col">Retired bit</th><th scope="col">Fault bit</th></tr></thead>
+<tbody>
+<tr><td>Smol 0</td><td><code>16 + 2g</code></td><td>9</td><td>0</td><td>8</td></tr>
+<tr><td>Smol 1</td><td><code>17 + 2g</code></td><td>10</td><td>1</td><td>9</td></tr>
+</tbody>
+</table>
+</div>
+<p>Reserve both IDs even in a one-CPU build. Release uses <a href="sage.html#release">Garden control</a> at <code>0x60000008</code>. Read the sticky flags at <code>0x60000010</code>. A retired instruction confirms execution. Firmware needs a separate readiness signal before dispatching work.</p>
+<h2 id="bringup">Bring-up limits</h2>
+<p>The fixture exercises bare machine mode in a 4 KiB window on a 33-bit physical address path. Interrupts and the speculative data port are disabled. Page walks, uncached operations, cache-block operations and <code>fence.i</code> fault in the fixture. LR/SC, AMOs, eviction recalls and a real DMA device remain integration work.</p>
+<pre><code>make smol-core smol-caches smol-boot SMOL=../smolrv64</code></pre>
+<p><a href="verification.html#smol">Five boot checks</a> cover both CPU slots, including a startup failure before the first instruction retires. See the <a href="acknowledgements.html#code">SmolRV64 credit</a> for authorship and source location.</p>
+<h2 id="sources">Source files</h2>
+<div class="related">
+<a href="../tools/smol.py">smol.py</a>
+<a href="../soc/SmolGroup.prp.in">SmolGroup.prp.in</a>
+<a href="../soc/SmolCPU.prp.in">SmolCPU.prp.in</a>
+<a href="../soc/SmolLSU.prp">SmolLSU.prp</a>
+<a href="../soc/SmolPeers.prp.in">SmolPeers.prp.in</a>
+<a href="../tests/SmolBoot.prp.in">SmolBoot.prp.in</a>
+</div>
+</main>
+<footer><div><a href="architecture.html">Fragrant architecture</a>
+<a href="mimosa.html">Mimosa Minions →</a></div></footer>
+</body>
+</html>

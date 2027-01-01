@@ -1,0 +1,422 @@
+const link   = import("L1Link.L1Link")
+const chi    = import("ChiHome")
+const rn     = import("ChiNode.Node")
+const snp    = import("ChiSnoop.RXSNP")
+const source = import("SourceB")
+const cfg    = import("../../common/pyrope/XSConfig")
+const line   = import("Line")
+const lsu    = import("../../mem/pyrope/ScalarAccess")
+const iCache = import("ICache.ICache")
+const dCache = import("DCache.DCache")
+const shared = import("SharedL2.SharedL2")
+const port   = import("L2Tap")
+
+pub type Events = (
+  iLine:line.Key,
+  dLine:line.Key,
+  wbKey:line.Key,
+  wbState:U4,
+  iMiss:U1,
+  dMiss:U1,
+  merged:U1,
+  bankConflict:U1,
+  l2Hit:U1,
+  l2Miss:U1,
+  sliceConflict:U1,
+  writeback:U1,
+  invalidate:U1,
+  iFill:U1,
+  dFill:U1,
+  prefetch:U1,
+)
+
+pub mod Hierarchy<C=cfg.standard, words=512, coherent=false, externalL2=false>(
+  remote:chi.FromHome=chi.idle,
+  clock:Clock,
+  reset:Reset,
+  run:U1,
+  load:U1,
+  slot:Unsigned(bits=std.clog2(words)),
+  word:U64,
+  pc:U64,
+  preview:U64=0,
+  lookahead:U1=0,
+  fetchValid:U1=1,
+  pageBounded:U1=0,
+  cursor:line.Cursor<C>=(
+    fetch=0,
+    following=0,
+    mode=0,
+    paired=0,
+    partner=0,
+    pc=0,
+    pf=0,
+    rewind=0,
+    second=0,
+    spans=0,
+    stopA=0,
+    stopB=0,
+    valid=0,
+  ),
+  predicted:[2]line.Query,
+  cancel:U1=0,
+  fenceI:U1=0,
+  enable:U1,
+  injectFault:U1,
+  serial:U1,
+  mem:lsu.Request,
+  update:line.Update,
+  install:line.Update=line.noUpdate,
+  strideL1:line.Query=line.idle,
+  strideL2:line.Query=line.idle,
+  reads:[C.loads]line.Read,
+  sample:[C.loads]line.Read,
+  samplePair:U1=0,
+  checkPair:U1=0,
+  probe:line.Query,
+  probeEnable:U1=1,
+  tap:port.Request=port.quiet,
+  completion:port.Reply=port.waiting,
+  peerDrop:line.Query=line.idle,
+) -> (
+  home:chi.ToHome@[],
+  pfReady:U1@[],
+  bankRetry:Unsigned(bits=C.loads)@[],
+  handled:Unsigned(bits=C.loads)@[],
+  commitMiss:U1@[],
+  commitReplay:U1@[],
+  reply:[C.loads]line.Reply@[],
+  second:U128@[],
+  release:[2]line.Query@[],
+  wake:[C.l2Banks + 1]line.Query@[],
+  reserved:U1@[],
+  commit:line.Reply@[],
+  readback:U64@[],
+  events:Events@[],
+  probeReady:U1@[],
+  probeDone:U1@[],
+  peerDropAck:U1@[],
+  snoop:line.Block@[],
+  tapReply:port.Reply@[],
+  uplink:port.Request@[],
+  linkFault:U1@[],
+  linkIdle:U1@[],
+  fetchPair:U1@[],
+  fetchWays:Unsigned(bits=2*std.clog2(C.iWays))@[],
+  packet:Unsigned(bits=16*C.halfwords)@[],
+  available:Unsigned(bits=std.clog2(2*C.halfwords + 1))@[],
+  ready:U1@[],
+) {
+  cassert(words == 1 << std.clog2(words) and C.resetVector%64 == 0 and C.beatBytes <= 64)
+  wire dAccepted:Unsigned(bits=C.channels) = nil
+  wire iAccepted:U1                        = nil
+  wire fetch:line.Block                    = nil
+  wire upcoming:line.Query                 = nil
+  wire reserve:U1                          = nil
+  wire grant:line.Block                    = nil
+  wire invalidate:line.Query               = nil
+  wire writable:Unsigned(bits=words/8) = nil
+  wire storeRoom:U1 = nil
+  wire probing:U1 = nil
+  wire code:line.Query = nil
+  const storeKey  = mem.address#[6..+58]
+  const modify    = U1(!coherent or mem.store == 0 or writable#[storeKey%(words/8)] != 0)
+  const merging   = grant.valid & install.valid
+  const mergeRoom = U1(!coherent or merging == 0 or writable#[grant.key%(words/8)] != 0)
+  wire dropped:line.Query = nil
+  const d = dCache<C=C, words=words>(
+    dAccepted,
+    clock,
+    reset,
+    run,
+    enable=enable & modify & (storeRoom | (mem.store ^ 1)),
+    storeRoom=storeRoom & mergeRoom,
+    injectFault,
+    serial=serial & modify,
+    mem,
+    update,
+    install,
+    stride=strideL1,
+    reads,
+    sample,
+    samplePair,
+    checkPair,
+    upcoming,
+    fill=grant,
+    offer=reserve,
+    drop=dropped,
+    probe=probing,
+  )
+  const ic = iCache<C=C, integrated=true, words=words>(
+    clock,
+    reset,
+    run,
+    fetchValid,
+    pageBounded,
+    pc,
+    cursor,
+    predicted,
+    preview,
+    lookahead,
+    cancel=cancel | fenceI,
+    fenceI,
+    iAccepted,
+    fill=fetch,
+    drop=code,
+  )
+  pfReady = ic.pfReady
+  mut l2Hit:U1 = 0
+  mut l2Miss:U1 = 0
+  mut conflict:U1 = 0
+  mut writeback:U1 = 0
+  if externalL2 {
+    // Only the Garden hosting the chip L2 has a home node. The others
+    // retain their split L1s and forward misses and write-through stores.
+    cassert(!coherent)
+    const client = link<C>(clock, reset, fetch=ic.request, data=d.request,
+      iGrant=ic.grant, dGrant=d.grant, store=d.write, reply=completion)
+    uplink = client.request
+    linkFault = client.fault
+    linkIdle = client.storeRoom
+    storeRoom = client.storeRoom
+    iAccepted = client.iAccepted
+    dAccepted = client.dAccepted
+    fetch = client.iFill
+    grant = client.dFill
+    upcoming = client.upcoming
+    reserve = client.dFill.valid
+    for bank in 0..<C.l2Banks {
+      wake[bank] = line.idle
+    }
+    wake[C.l2Banks] = (key=client.dFill.key, valid=d.grant)
+    home = chi.quiet
+    probeReady = 0
+    probeDone = 0
+    peerDropAck = 0
+    probing = 0
+    writable = 0
+    code = (key=d.write.key, valid=d.write.valid)
+    dropped = line.idle
+    invalidate = line.idle
+    snoop = line.empty
+    readback = 0
+    tapReply = port.waiting
+  } else {
+    uplink = port.quiet
+    linkFault = 0
+    linkIdle = 1
+    // The host presents a line address, while each SourceB queue holds
+    // a slice-local tag and set. Allow one probe onto the shared L1 port.
+    wire grants:[C.l2Banks*C.l2Misses]source.Grant<C> = nil
+    wire recall:line.Query                            = nil
+    wire canProbe:U1                                  = nil
+    wire acquiring:Unsigned(bits=words/8)             = nil
+    wire readable:Unsigned(bits=words/8)              = nil
+    wire received:line.Block                          = nil
+    const external:line.Query = if coherent { (key=remote.snp.key, valid=remote.snp.valid & canProbe) } else { probe }
+    const incoming:line.Query = if recall.valid != 0 { recall } else { external }
+
+    comptime const tagBits = C.paBits - C.offsetBits - std.clog2(C.l2Banks) - std.clog2(C.l2Sets)
+    wire active:[C.l2Banks*C.l2Misses]line.Query = nil
+    wire copying:Unsigned(bits=C.l2Banks)        = nil
+    mut checking:[C.l2Banks]line.Key = nil
+    wire allows:Unsigned(bits=C.l2Banks)  = nil
+    wire consume:Unsigned(bits=C.l2Banks) = nil
+    mut consumed:Unsigned(bits=C.l2Banks) = 0
+    mut eligible:Unsigned(bits=C.l2Banks) = 0
+    const locked:line.Query = (key=d.locked, valid=d.reserved)
+    mut issued:line.Query                 = line.idle
+    mut accepted:U1                       = 0
+    probeDone = 0
+    for bank in 0..<C.l2Banks {
+      mut grantTable:[C.l2Misses]source.Grant<C> = nil
+      mut transactions:[C.l2Misses]line.Query    = nil
+      for i in 0..<C.l2Misses {
+        transactions[i] = active[bank*C.l2Misses + i]
+        grantTable[i]   = grants[bank*C.l2Misses + i]
+      }
+      const selected = incoming.key#[0..+(C.paBits - C.offsetBits)]%C.l2Banks == bank
+      const rx       = snp<C>(
+        clock,
+        reset,
+        request=(key=incoming.key, valid=incoming.valid & U1(selected)),
+        recall=recall.valid,
+        accept=consume#[bank],
+        grants=transactions,
+        replacing=copying#[bank],
+      )
+      checking[bank] = rx.key
+      const local                   = rx.key#[0..+(C.paBits - C.offsetBits)]/C.l2Banks
+      const request:source.Probe<C> = (alias=rx.internal, index=local%C.l2Sets, opcode=6, param=2, tag=(local/C.l2Sets)#[0..+tagBits])
+      const b                       = source.SourceB<C>(clock, reset, grant=grantTable, ready=allows#[bank], req=request, valid=rx.send)
+      consumed#[bank] = b.accept
+      // Keep probes of the locked block pending. Other banks can issue.
+      const key = (((b.address >> C.offsetBits)*C.l2Banks) + bank)#[0..+58]
+      // A snoop may have entered SourceB before the first CompData
+      // beat and waited for an unrelated lock. Recheck on issue.
+      mut inFlight = false
+      for i in 0..<C.l2Misses {
+        const g           = grantTable[i]
+        const transaction = transactions[i]
+        const held        = ((g.tag*C.l2Sets + g.index)*C.l2Banks) + bank
+        inFlight = inFlight or (transaction.valid != 0 and key == transaction.key) or (g.valid != 0 and held == key)
+      }
+      eligible#[bank] = U1(!inFlight) & probeEnable & (issued.valid ^ 1) & U1(locked.valid == 0 or locked.key != key)
+      if selected {
+        accepted = rx.ready
+      }
+      if eligible#[bank] != 0 and b.issue != 0 {
+        probeDone = b.data#[1] ^ 1
+        issued    = (key=key, valid=1)
+      }
+    }
+    allows     = eligible
+    consume    = consumed
+    probeReady = accepted & (recall.valid ^ 1)
+    probing = issued.valid
+    // Requests from outside the core share the L2 below every core request.
+    wire tapFill:line.Block            = nil
+    wire victims:[C.l2Banks]line.Query = nil
+    mut owned:U1 = 1
+    if coherent {
+      owned = writable#[tap.key%(words/8)]
+    }
+    const outside = port.L2Tap<C=C, words=words>(
+      clock,
+      reset,
+      run,
+      request=tap,
+      dropping=invalidate.valid,
+      fill=tapFill,
+      locked,
+      probe=issued,
+      room=storeRoom,
+      store=d.write,
+      victims,
+      permitted=owned,
+    )
+    tapReply = outside.reply
+    const written:line.Block = if d.write.valid != 0 { d.write } else { outside.write }
+    // A write-back peer can acquire ownership without writing L2 yet.
+    // Its directory holds off new local accesses to this line. Existing
+    // probes, writes, invalidations and LR/SC reservations win the port.
+    peerDropAck = U1(run != 0 and peerDrop.valid != 0 and invalidate.valid == 0 and
+      outside.drop.valid == 0 and written.valid == 0 and issued.valid == 0 and
+      (locked.valid == 0 or locked.key != peerDrop.key))
+    const revoke = if peerDropAck != 0 { peerDrop } else { invalidate }
+    dropped = if revoke.valid != 0 { revoke } else { outside.drop }
+    code = if written.valid != 0 { (key=written.key, valid=1) } else { revoke }
+    const l2 = shared<C=C, banked=C.bankedFetch, coherent=coherent, words=words>(
+      acquiring,
+      readable,
+      incoming=received,
+      recallReady=accepted,
+      checking,
+      run,
+      clock,
+      reset,
+      slot,
+      word,
+      load=load & (run ^ 1),
+      inspect=U1(run == 0 and load == 0 and issued.valid == 0),
+      fetch=ic.request,
+      iHint=ic.hints,
+      stride=strideL2,
+      dHint=d.hints,
+      permission=d.permission,
+      iGrant=ic.grant,
+      dGrant=d.grant,
+      data=d.request,
+      store=written,
+      tap=outside.read,
+      probe=issued,
+    )
+    if coherent {
+      const priority           = merging != 0 and mergeRoom == 0
+      const own:line.Query     = (key=if priority { grant.key } else { storeKey }, valid=U1(priority or (serial != 0 and mem.store != 0)))
+      const upgrade:line.Query = if own.valid != 0 { own } elif l2.need.valid != 0 and l2.needTap == 0 { line.idle } else { outside.upgrade }
+      const node               = rn<C=C, words=words>(
+        clock,
+        reset,
+        remote,
+        need=l2.need,
+        victims=l2.victims,
+        upgrade,
+        accept=probeReady,
+        done=(key=issued.key, valid=probeDone),
+        reply=l2.snoop,
+        store=written,
+      )
+      home      = node.up
+      acquiring = node.pending
+      readable  = node.readable
+      writable  = node.writable
+      received  = node.incoming
+      canProbe  = node.canProbe
+    } else {
+      home      = chi.quiet
+      acquiring = 0
+      readable  = 0
+      writable  = 0
+      received  = line.empty
+      canProbe  = 1
+    }
+    active    = l2.transactions
+    copying   = l2.copyPending
+    storeRoom = l2.storeRoom
+    tapFill   = l2.tapFill
+    victims   = l2.victims
+    grants    = l2.grants
+    dAccepted = l2.dAccepted
+    iAccepted = l2.iAccepted
+    fetch     = l2.iFill
+    upcoming  = l2.upcoming
+    reserve   = l2.reserve
+    grant     = l2.dFill
+    for bank in 0..<C.l2Banks {
+      wake[bank] = l2.wake[bank]
+    }
+    wake[C.l2Banks] = (key=l2.dFill.key, valid=d.grant)
+    recall          = l2.recall
+    invalidate      = l2.invalidate
+    snoop           = l2.snoop
+    readback        = l2.readback
+    l2Hit = l2.hit
+    l2Miss = l2.miss
+    conflict = l2.conflict
+    writeback = l2.writeback
+  }
+  fetchPair       = ic.fetchPair
+  fetchWays       = ic.fetchWays
+  packet          = ic.packet
+  available       = ic.available
+  ready           = ic.ready & (probing ^ 1)
+  reserved        = d.reserved
+  commit          = d.commit
+  bankRetry       = d.bankRetry
+  handled         = d.handled
+  commitMiss      = d.commitMiss
+  commitReplay    = d.commitReplay
+  second          = d.second
+  reply           = d.reply
+  release[0]      = d.release
+  release[1]      = dropped
+  events          = (
+    bankConflict=d.conflict,
+    dFill=d.grant,
+    dLine=grant.key,
+    dMiss=d.miss,
+    iFill=ic.grant,
+    iLine=fetch.key,
+    iMiss=ic.miss,
+    invalidate=invalidate.valid,
+    l2Hit=l2Hit,
+    l2Miss=l2Miss,
+    merged=d.merged,
+    prefetch=ic.prefetch | d.prefetch,
+    sliceConflict=conflict,
+    wbKey=d.wbKey,
+    wbState=d.wbState,
+    writeback=writeback,
+  )
+}

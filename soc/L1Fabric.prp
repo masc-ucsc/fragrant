@@ -1,0 +1,57 @@
+const directory = import("L1Directory.L1Directory")
+const arbiter = import("../jasmine/Jasmine.Jasmine")
+const port = import("../lavender/performance/cache/pyrope/L2Tap")
+const line = import("../lavender/performance/cache/pyrope/Line")
+
+pub type Access = (valid:U1, key:line.Key, write:U1)
+
+// Permission is checked on the CPU side of the L1s. The two line ports
+// below the Smol caches MUST drain even while a CPU waits for permission.
+// Otherwise ox_ack could wait forever for the very writeback it triggered.
+pub mod L1Fabric<words=16384>(
+  clock:Clock, reset:Reset, advance:U1=1,
+  lavender:Access, smol0:Access, smol1:Access, complete:U3,
+  dma:port.Request, left:port.Request, right:port.Request, reply:port.Reply,
+  oxAck:U2, dropAck:U1, failed:U1=0,
+) -> (
+  grant:U3@[], denied:U3@[], oxReq:U2@[], oxKeep:U1@[], oxRel:U2@[],
+  address:U64@[], invalidate:U1@[], drop:line.Query@[],
+  tap:port.Request@[], leftReply:port.Reply@[], rightReply:port.Reply@[],
+  dmaReply:port.Reply@[], fault:U1@[],
+) {
+  reg owner:U3:[ordering="old"] = 0
+  reg broken:U1:[ordering="old"] = 0
+  const valid = (dma.valid << 3) | (smol1.valid << 2) | (smol0.valid << 1) | lavender.valid
+  const write = (dma.write << 3) | (smol1.write << 2) | (smol0.write << 1) | lavender.write
+  const keys = (dma.key << 174) | (smol1.key << 116) | (smol0.key << 58) | lavender.key
+  const stop = broken | failed
+  const finished = reply.ready & owner#[2]
+  const dir = directory<words=words>(clock, reset, advance, valid, write, keys,
+    complete=(finished << 3) | complete, oxAck, dropAck, fault=stop)
+  grant = dir.grant#[0..+3]
+  denied = dir.denied#[0..+3]
+  oxReq = dir.oxReq
+  oxKeep = dir.oxKeep
+  oxRel = dir.oxRel
+  address = dir.address
+  invalidate = dir.invalidate
+  drop = dir.drop
+  fault = stop
+
+  // Lock the tap through backpressure. Lavender still wins the L2 banks.
+  const route = arbiter<N=3>(clock, reset,
+    valid=(dir.grant#[3] << 2) | (right.valid << 1) | left.valid,
+    accept=U1(owner == 0 and stop == 0), rspValid=0, target=0, ready=0)
+  if owner == 0 { owner = route.grant }
+  elif reply.ready != 0 {
+    owner = 0
+    if reply.bad != 0 { broken = 1 }
+  }
+  if failed != 0 { broken = 1 }
+  tap = if owner#[0] != 0 { left } elif owner#[1] != 0 { right }
+        elif owner#[2] != 0 { dma } else { port.quiet }
+  leftReply = if owner#[0] != 0 { reply } else { port.waiting }
+  rightReply = if owner#[1] != 0 { reply } else { port.waiting }
+  dmaReply = if dir.denied#[3] != 0 { (ready=1, bad=1, bits=0) }
+             elif owner#[2] != 0 { reply } else { port.waiting }
+}

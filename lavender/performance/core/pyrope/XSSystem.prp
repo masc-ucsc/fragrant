@@ -1,0 +1,82 @@
+const cfg    = import("../../common/pyrope/XSConfig")
+const memory = import("ProgramMemory.ProgramMemory")
+const core   = import("XSCore.XSCore")
+
+// Bare-metal host adapter. Program and data share a little-endian SRAM.
+// Load words before asserting run. Permit independent stalls on both ports.
+pub mod XSSystem<C=cfg.standard, words=512>(
+  clock:Clock,
+  reset:Reset,
+  run:U1,
+  load:U1,
+  slot:Unsigned(bits=std.clog2(words)),
+  word:U64,
+  fetchEnable:U1,
+  dataEnable:U1,
+  injectFault:U1,
+) -> (
+  address:U64@[],
+  cause:U64@[],
+  commit:U1@[],
+  pc:U64@[],
+  rd:U5@[],
+  readback:U64@[],
+  request:U1@[],
+  result:U64@[],
+  store:U1@[],
+  trap:U1@[],
+  tval:U64@[],
+  vl:Unsigned(bits=C.vlBits)@[],
+  vstart:Unsigned(bits=C.vlBits)@[],
+) {
+  comptime const lanes = 1
+  wire memoryReady:U1                                  = nil
+  wire reserved:U1                                     = nil
+  wire packet:Unsigned(bits=32*lanes)                  = nil
+  wire available:Unsigned(bits=std.clog2(4*lanes + 1)) = nil
+  wire data:U64                                        = nil
+  wire bad:U1                                          = nil
+  const cpu  = core<C>(
+    reserved,
+    clock,
+    reset,
+    fetchReady=run & fetchEnable,
+    instruction=packet,
+    fetchFault=U1(available < 2 or (available < 4 and packet#[0..+2] == 3)),
+    memReady=memoryReady,
+    memData=data,
+    memFault=bad,
+  )
+  const sram = memory<C=C, lanes=lanes, words=words>(
+    clock,
+    reset,
+    run,
+    load,
+    slot,
+    word,
+    dataEnable,
+    injectFault,
+    request=cpu.request,
+    mem=cpu.mem,
+    fetchPC=cpu.pc,
+  )
+  packet      = sram.packet
+  available   = sram.available
+  data        = sram.data
+  bad         = sram.bad
+  readback    = sram.readback
+  pc          = cpu.pc
+  commit      = cpu.commit
+  rd          = cpu.rd
+  result      = cpu.result
+  trap        = cpu.trap
+  cause       = cpu.cause
+  tval        = cpu.tval
+  vl          = cpu.vl
+  vstart      = cpu.vstart
+  request     = cpu.request
+  address     = cpu.mem.address
+  store       = cpu.mem.store
+  memoryReady = sram.ready
+  reserved    = sram.reserved
+}

@@ -1,0 +1,213 @@
+const cfg = import("../common/pyrope/XSConfig")
+const u   = import("../backend/pyrope/IntUop")
+const rob = import("../backend/pyrope/IntRob.IntRob")
+
+// Two two-instruction groups fit in one row. The first group has
+// a late member. Redirecting its head must not wait for that member.
+pub mod robCompression(clock:Clock, reset:Reset, put:U1, base:U5, ready:U4, redirect:U1) -> (count:U3@[], flush:U1@[], pc:U64@[], used:U4@[]) {
+  const C = cfg.small
+  mut ops:[C.renameWidth]u.Op<C>    = nil
+  mut wb:[C.completions]u.Result<C> = nil
+  for i in 0..<C.renameWidth {
+    const x           = if i == 0 and redirect != 0 { 0x63 } else { 0x13 }
+    const inst:u.Inst = (pc=(base + i)*4, x=x, rvc=0, fault=0, offset=0, ftq=0, predTaken=0, predicted=0)
+    ops[i] = (inst=inst, rd=0, unit=if x == 0x63 { u.branch } else { u.alu }, a=0, b=0, compare=0, dst=0, slot=(base + i)%C.opSlots)
+  }
+  for i in 0..<C.completions {
+    wb[i] = (valid=U1(i < 4) & ready#[i%4], slot=i, dst=0, value=0, next=44, redirect=redirect & U1(i == 0), taken=0, trap=0, cause=0, tval=0)
+  }
+  const r = rob<C=C>(clock, reset, ops, fire=if put != 0 { 3 } else { 0 }, wb, serial=wb[0], poison=0)
+  count = r.count
+  used  = r.occupancy
+  flush = r.flush
+  pc    = r.arch[3].pc
+}
+test robCompression.row {
+  mut d = robCompression
+  tick 11 {
+    d.reset    = clock == 0 or clock == 6
+    d.redirect = U1(clock >= 7)
+    d.put      = U1(clock == 1 or clock == 2 or clock == 7)
+    d.base     = if clock == 2 { 2 } else { 0 }
+    d.ready    = if clock == 3 { 13 } elif clock == 4 { 2 } elif clock == 8 { 1 } else { 0 }
+    step
+    if clock == 3 {
+      assert(d.count == 0 and d.used == 2)
+    }
+    if clock == 4 {
+      assert(d.count == 4 and d.pc == 12 and d.used == 2)
+    }
+    if clock == 5 {
+      assert(d.used == 0)
+    }
+    if clock == 8 {
+      assert(d.count == 1 and d.flush == 1)
+    }
+    if clock == 9 {
+      assert(d.used == 0)
+    }
+  }
+}
+
+// The older store is accepted before the miss returns. It must not
+// drain twice or retire separately from the paired load.
+pub mod storePair(clock:Clock, reset:Reset, put:U1, accept:U1, returned:U1) -> (count:U3@[], request:U1@[]) {
+  const C = cfg.small
+  mut ops:[C.renameWidth]u.Op<C>    = nil
+  mut wb:[C.completions]u.Result<C> = nil
+  for i in 0..<C.renameWidth {
+    const inst:u.Inst = (fault=0, ftq=0, offset=0, pc=i*4, predTaken=0, predicted=0, rvc=0, x=if i == 0 { 0x23 } else { 3 })
+    ops[i] = (inst=inst, rd=0, unit=if i == 0 { u.ordered } else { u.load }, a=0, b=0, compare=0, dst=0, slot=i)
+  }
+  const serial:u.Result<C> = (cause=0, dst=0, next=0, redirect=0, slot=0, taken=0, trap=0, tval=0, valid=accept, value=0)
+  for i in 0..<C.completions {
+    wb[i] = (cause=0, dst=0, next=0, redirect=0, slot=1, taken=0, trap=0, tval=0, valid=returned & U1(i == 0), value=0)
+  }
+  const r = rob<C=C>(clock, reset, ops, fire=if put != 0 { 3 } else { 0 }, wb, serial, poison=0)
+  count   = r.count
+  request = r.ordered.valid
+}
+test storePair.miss {
+  mut d = storePair
+  tick 7 {
+    d.reset    = clock == 0
+    d.put      = U1(clock == 1)
+    d.accept   = U1(clock == 3)
+    d.returned = U1(clock == 5)
+    step
+    if clock == 1 or clock == 2 {
+      assert(d.request != 0)
+    } elif clock >= 3 {
+      assert(d.request == 0)
+    }
+    if clock == 5 {
+      assert(d.count == 2)
+    } else {
+      assert(d.count == 0)
+    }
+  }
+}
+
+// The second store must be the next live SQ entry and must survive
+// every boundary that can stop the ROB prefix.
+pub mod storeSector(
+  clock:Clock,
+  reset:Reset,
+  put:U1,
+  ack:U1,
+  poison:U1,
+  fault:U1,
+  matchSlot:U1,
+  vec:U1=0,
+  ready:U1=0,
+) -> (batch:U2@[], count:U3@[], pair:U1@[]) {
+  const C = cfg.small
+  mut ops:[C.renameWidth]u.Op<C>    = nil
+  mut wb:[C.completions]u.Result<C> = nil
+  for i in 0..<C.renameWidth {
+    const inst:u.Inst = (
+      fault=if i == 1 { fault } else { 0 },
+      ftq=0,
+      offset=0,
+      pc=i*4,
+      predTaken=0,
+      predicted=0,
+      rvc=0,
+      x=if vec != 0 and i == 0 { 0x02000057 } else { 0x3023 },
+    )
+    ops[i] = (inst=inst, rd=0, unit=u.ordered, a=0, b=0, compare=0, dst=0, slot=i)
+  }
+  const serial:u.Result<C> = (cause=0, dst=0, next=0, redirect=0, slot=0, taken=0, trap=0, tval=0, valid=ack & ((vec ^ 1) | ready), value=0)
+  for i in 0..<C.completions {
+    wb[i] = (cause=0, dst=0, next=0, redirect=0, slot=0, taken=0, trap=0, tval=0, valid=0, value=0)
+  }
+  const d = rob<C>(
+    clock,
+    reset,
+    readySlots=ready,
+    ops,
+    fire=if put != 0 { 3 } else { 0 },
+    wb,
+    serial,
+    poison=poison << 1,
+    slotsReady=1,
+    storeSlots=matchSlot,
+  )
+  count = d.count
+  pair  = d.additional#[0]
+  batch = d.batch
+}
+test storeSector.precise {
+  mut d = storeSector
+  tick 48 {
+    d.reset     = clock%3 == 0
+    d.put       = U1(clock%3 == 1)
+    d.ack       = (clock/3)#[0]
+    d.matchSlot = (clock/3)#[1]
+    d.poison    = (clock/3)#[2]
+    d.fault     = (clock/3)#[3]
+    step
+    if clock%3 == 1 {
+      assert(d.pair == U1(clock/3 == 3))
+      assert(d.count == d.ack + d.pair)
+    }
+  }
+}
+
+// A ready OP-V and a scalar store can share a retirement row. A
+// fault, poison or pending vector result must block the store.
+test storeSector.vectorPrefix {
+  mut d = storeSector
+  tick 48 {
+    d.reset     = clock%3 == 0
+    d.put       = U1(clock%3 == 1)
+    d.vec       = 1
+    d.matchSlot = 1
+    d.ready     = (clock/3)#[0]
+    d.ack       = (clock/3)#[1]
+    d.fault     = (clock/3)#[2]
+    d.poison    = (clock/3)#[3]
+    step
+    if clock%3 == 1 {
+      assert(d.pair == 0 and d.batch == d.ready)
+      assert(d.count == d.ready + U1(clock/3 == 3))
+    }
+  }
+}
+
+// S3 wakes the dependent VFEX lane immediately. The younger scalar
+// load sees the barrier credit on retirement of the saved result.
+pub mod loadBarrier(clock:Clock, reset:Reset, t:U4, fault:U1) -> (events:U4@[]) {
+  const C = cfg.small
+  mut ops:[C.renameWidth]u.Op<C> = nil
+  for i in 0..<C.renameWidth {
+    const inst:u.Inst = (fault=0, ftq=0, offset=0, pc=0, predTaken=0, predicted=0, rvc=0, x=0x02057407)
+    ops[i] = (inst=inst, rd=0, unit=u.ordered, a=0, b=0, compare=0, dst=0, slot=i)
+  }
+  const idle:u.Result<C> = (cause=5, dst=0, next=0, redirect=0, slot=0, taken=0, trap=0, tval=0, valid=0, value=0)
+  mut wb:[C.completions]u.Result<C> = nil
+  for i in 0..<C.completions {
+    wb[i] = idle
+  }
+  mut serial = idle
+  serial.valid = U1(t == 3)
+  serial.trap  = fault & serial.valid
+  const d = rob<C>(clock, reset, serial, ops, wb, poison=0, fire=U1(t == 1))
+  reg sampled:U4:[reset_pin=reset] = 0
+  events  = sampled
+  sampled = d.ordered.valid | (d.arch[0].valid << 1) | (d.barrierDone << 2) | (d.trap << 3)
+}
+
+test loadBarrier.release {
+  mut d = loadBarrier
+  tick 12 {
+    const t = clock%6
+    d.t     = t
+    d.reset = t == 0
+    d.fault = U1(clock >= 6)
+    step
+    if t > 0 {
+      assert(d.events == if t == 2 { 1 } elif t == 3 { if clock < 6 { 1 } else { 9 } } elif clock == 4 { 6 } else { 0 })
+    }
+  }
+}

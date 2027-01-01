@@ -1,0 +1,29 @@
+const layout = import("AddressMap")
+const chip = import("Chip.Chip")
+const tl = import("../jasmine/Link")
+const cfg = import("../lavender/performance/common/pyrope/XSConfig")
+
+// Standalone Garden with one performance Lavender and eight Minions.
+pub mod Garden<C=cfg.standard, words=16384, lines=256, base=layout.dramBase, limit=0x100000000>(
+  clock:Clock, reset:Reset, enable:U8=255, vector:U32=layout.minionReset,
+  reqReady:U1, rspValid:U1, rsp:tl.Packet,
+) -> (
+  reqValid:U1@[], req:tl.Packet@[], rspReady:U1@[], pc:U64@[], commit:U1@[], trap:U1@[],
+  retired:U8@[], exception:U8@[], grant:U9@[], hit:U1@[], miss:U1@[], fault:U1@[], tapped:U8@[],
+) {
+  const system = chip<gardens=1, C=C, words=words, lines=lines, base=base, limit=limit>(
+    clock, reset, enable, vector, reqReady, rspValid, rsp)
+  reqValid = system.reqValid
+  req = system.req
+  rspReady = system.rspReady
+  grant = system.grant
+  hit = system.hit
+  miss = system.miss
+  fault = system.fault
+  pc = system.pc
+  commit = system.commit
+  trap = system.trap
+  retired = system.retired
+  exception = system.exception
+  tapped = system.tapped
+}

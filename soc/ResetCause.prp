@@ -1,0 +1,69 @@
+// ESP32-S31 raw RESET_REASON values (soc/reset_reasons.h), not the
+// esp_reset_reason_t API ordinals. Zero means no recorded start.
+pub comptime const powerOn = 0x01
+pub comptime const systemSoftware = 0x03
+pub comptime const systemWake = 0x05
+pub comptime const cpuWake = 0x06
+pub comptime const watchdog0 = 0x07
+pub comptime const watchdog1 = 0x08
+pub comptime const rtcWatchdog = 0x09
+pub comptime const cpuWatchdog = 0x0b
+pub comptime const cpuSoftware = 0x0c
+pub comptime const cpuRtcWatchdog = 0x0d
+pub comptime const brownout = 0x0f
+pub comptime const chipWatchdog = 0x10
+pub comptime const superWatchdog = 0x12
+pub comptime const powerGlitch = 0x13
+pub comptime const efuseCRC = 0x14
+pub comptime const usbJtag = 0x16
+pub comptime const usbUart = 0x17
+pub comptime const jtag = 0x18
+pub comptime const lockup = 0x1a
+
+// Fragrant extensions. An ordinary clock ungate never resets mcause.
+pub comptime const sageStart = 0x1e
+pub comptime const sramRestart = 0x1f
+
+// Chip-clock state survives a Sage tile reset. Record the latest two
+// causes and a saturating count by debug slot, independently of traps.
+pub mod History<direct=false>(clock:Clock, reset:Reset, chipCause:U5, tileReset:U1, tileCause:U5,
+    release:U1, smol:U2, minions:U8, mcu:U1, slot:U4, warning:U1, acknowledge:U1) ->
+    (chip:U5@[], sage:U5@[], record:U24@[], pending:U1@[]) {
+  reg cold:U5:[reset_pin=false, ordering="old"] = nil
+  reg warm:U1:[ordering="old"] = 1
+  reg prior:U12:[ordering="old"] = 0
+  reg low:U1:[ordering="old"] = 0
+  if reset { cold = chipCause }
+  chip = cold
+  if warning != 0 { low = 1 }
+  elif acknowledge != 0 { low = 0 }
+  pending = low
+  const restart = tileReset != 0 and warm == 0
+  warm = tileReset
+
+  // Minion enable controls execution. Only Garden reset resets the tile.
+  // Smol and MCU release independently take their CPUs out of reset.
+  const running = direct or release != 0
+  const enabled = if direct { 255 } elif running { minions | prior#[3..+8] } else { 0 }
+  const live:U12 = (mcu << 11) | (enabled << 3) | (smol << 1) | U1(running)
+  const events:U13 = ((live & ~prior) << 1) | U1(restart)
+  prior = live
+  record = 0
+  for i in 0..<13 {
+    reg entry:U24:[reset_pin=false, ordering="old"] = nil
+    const count = entry#[16..+8]
+    if i == 0 {
+      sage = if reset { chipCause } elif restart { tileCause } else { entry#[0..+5] }
+    }
+    const code = if i == 0 { tileCause }
+                 elif direct and (i == 1 or (i >= 4 and i <= 11)) { cold }
+                 else { sageStart }
+    if reset {
+      entry = if i == 0 { 0x10000 | chipCause } else { 0 }
+    } elif events#[i] != 0 {
+      const total = if count == 255 { 255 } else { (count + 1)#[0..+8] }
+      entry = (total << 16) | (entry#[0..+8] << 8) | code
+    }
+    if slot == i { record = entry }
+  }
+}

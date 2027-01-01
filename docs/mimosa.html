@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mimosa Minions · Fragrant</title>
+<link rel="stylesheet" href="guide.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<nav aria-label="Guide">
+<a class="brand" href="architecture.html"><svg width="25" height="25" viewBox="0 0 28 28" aria-hidden="true" fill="currentColor"><path d="M13 13C4 13 2 9 2 2c7 0 11 2 11 11Zm2 0C15 4 19 2 26 2c0 7-2 11-11 11ZM13 15c0 9-4 11-11 11 0-7 2-11 11-11Z"/><path opacity=".56" d="M15 15c9 0 11 4 11 11-7 0-11-2-11-11Z"/></svg>Fragrant</a>
+<a href="architecture.html">Architecture</a>
+<a href="architecture.html#processors">Processors</a>
+<a href="memory.html">Memory</a>
+<a href="jasmine.html">Jasmine</a>
+<a href="io.html">I/O</a>
+<a href="power.html">Power</a>
+<a href="verification.html">Verification</a>
+<a href="acknowledgements.html">Acknowledgements</a>
+</nav>
+<main id="content">
+<p class="kicker">Garden  /  Minion group</p>
+<h1>Mimosa Minions</h1>
+<p class="lead">Mimosa contains eight RV64 Minion tiles per Garden. Each tile has a private, noncoherent L1 data cache. Software controls when other agents can see its writes.</p>
+<div class="toc" role="navigation" aria-label="On this page">
+<a href="#parameters">Key parameters</a>
+<a href="#ids">Finding a Minion</a>
+<a href="#handoff">Handing off a buffer</a>
+<a href="#bridge">Path to memory</a>
+</div>
+<h2 id="parameters">Key parameters</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Parameter</th><th scope="col">Minion configuration</th></tr></thead>
+<tbody>
+<tr><td>Tiles / active threads</td><td>8 per Garden, thread 0 on each tile</td></tr>
+<tr><td>Execution</td><td>RV64 Minion with a vector unit</td></tr>
+<tr><td>Instruction path</td><td>32-byte instruction buffer per tile</td></tr>
+<tr><td>Private L1 data array</td><td>16 sets × 4 ways × 64 bytes · 4 KiB per tile</td></tr>
+<tr><td>Cache policy</td><td>Software-managed, noncoherent · two 32-byte writeback transfers per line</td></tr>
+<tr><td>Clock / power target</td><td>Garden rate, 4 GHz goal · group suspend</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="ids">Finding a Minion</h2>
+<p>Fragrant uses one ET-style neighborhood per Garden, with thread 0 active. For Garden <i>g</i> and local slot <i>s</i> from 0 to 7, the hart ID is <code>64 × (g + 1) + 2 × s</code>. A program can read <code>hartid</code> at CSR <code>0xcd0</code> or <code>mhartid</code> at <code>0xf14</code>. Both return the same value.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Garden 0</th><th scope="col">Values in slot order</th></tr></thead>
+<tbody>
+<tr><td>Architectural hart IDs</td><td>64, 66, 68, 70, 72, 74, 76, 78</td></tr>
+<tr><td>Sage control bits</td><td>1 through 8</td></tr>
+<tr><td>Debug slots</td><td>4 through 11</td></tr>
+<tr><td>Default reset PC</td><td><code>0x80010000</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>The <a href="../soc/ET_SOC.md">ET comparison</a> explains why software should enumerate present harts. The local slot is <code>(hartid &gt;&gt; 1) &amp; 7</code>. Sage can halt and resume thread 0 of one Minion while others run.</p>
+<h2 id="handoff">Handing off a buffer</h2>
+<ol>
+<li>Finish writing the buffer and issue a fence to order earlier memory accesses.</li>
+<li>For each affected line, choose the operation for the next owner. Target L2 and wait for completion using <code>tensor_wait</code> (CSR <code>0x830</code>, value 6).</li>
+<li>Publish the handoff only after maintenance completes. Before reading data written by the peer, wait for its completion and ensure the local cache has no stale copy.</li>
+</ol>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Next user</th><th scope="col">Operation</th><th scope="col">Local copy</th></tr></thead>
+<tbody>
+<tr><td>Peer reads the data</td><td><code>flush_va</code> · CSR <code>0x8bf</code></td><td>Dirty data reaches L2. A clean copy stays valid.</td></tr>
+<tr><td>Peer may overwrite the data</td><td><code>evict_va</code> · CSR <code>0x89f</code></td><td>Dirty data reaches L2 and the local copy is invalidated.</td></tr>
+</tbody>
+</table>
+</div>
+<p class="callout"><b>Why eviction matters.</b> In the maintenance test a Minion writes 42, then a peer writes 43 after writeback. A flush leaves the Minion reading 42. Eviction forces a refill and returns 43. The test covers both outcomes under stalls.</p>
+<h2 id="bridge">Path to memory</h2>
+<p>The tile bridge buffers 32 bytes of instructions. It blocks new reads from a tile until both 32-byte halves of a 64-byte writeback finish. A rotating arbiter shares the <a href="memory.html">L2 tap</a> inside the Garden window. Other traffic uses <a href="jasmine.html">Jasmine</a>.</p>
+<p>All eight Minions must finish maintenance before group suspend. The current enable bits control execution. They do not implement physical power switching.</p>
+<pre><code>make Mimosa MinionISA Bridge garden-boot</code></pre>
+<h2 id="sources">Source files</h2>
+<div class="related">
+<a href="../mimosa/pyrope/minion_dcache_pkg.prp">minion_dcache_pkg.prp</a>
+<a href="../mimosa/Mimosa.prp">Mimosa.prp</a>
+<a href="../mimosa/Tile.prp">Tile.prp</a>
+<a href="../mimosa/Memory.prp">Memory.prp</a>
+<a href="../soc/Tap.prp">Tap.prp</a>
+<a href="../tests/MinionISA.prp">MinionISA.prp</a>
+<a href="../soc/ET_SOC.md">ET_SOC.md</a>
+</div>
+</main>
+<footer><div><a href="architecture.html">Fragrant architecture</a>
+<a href="sage.html">Sage →</a></div></footer>
+</body>
+</html>

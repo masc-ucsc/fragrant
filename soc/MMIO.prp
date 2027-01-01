@@ -1,0 +1,32 @@
+const map = import("AddressMap")
+
+// Address is in bytes. Mask and data are aligned to the 64-bit bus.
+// Commit once at valid & ready. An unmapped endpoint fails immediately.
+pub type Request = (valid:U1, write:U1, address:U32, mask:U8, data:U64)
+pub const idle:Request = (valid=0, write=0, address=0, mask=0, data=0)
+pub type Reply = (ready:U1, denied:U1, data:U64)
+pub const absent:Reply = (ready=1, denied=1, data=0)
+
+// Reserve one 4 KiB page for 32 GPIOs. The surrounding device fabric
+// supplies synchronized input levels and handles pad direction externally.
+pub mod GPIO(clock:Clock, reset:Reset, request:Request, pins:U32,
+    downstream:Reply=absent) -> (reply:Reply@[], forward:Request@[], out:U32@[], enable:U32@[]) {
+  reg value:U32:[ordering="old"] = 0
+  reg direction:U32:[ordering="old"] = 0
+  const local = request.address >> 12 == map.mcuIO >> 12
+  const offset = request.address#[0..+12]
+  const upper = request.address#[2] != 0
+  const word = request.mask == (if upper { 0xf0 } else { 0x0f })
+  const legal = word and (offset == 4 or offset == 8 or (offset == 0 and request.write == 0))
+  const read = if offset == 0 { pins } elif offset == 4 { value } else { direction }
+  if request.valid != 0 and local and legal and request.write != 0 {
+    if offset == 4 { value = request.data#[32..+32] }
+    else { direction = request.data#[0..+32] }
+  }
+  out = value
+  enable = direction
+  forward = if local { idle } else { request }
+  reply = if !local { downstream } elif !legal { absent } else {
+    (ready=1, denied=0, data=if upper { read << 32 } else { read })
+  }
+}

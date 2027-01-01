@@ -1,0 +1,40 @@
+// Mode 0, MSB first. Hold the left-aligned command and length until
+// ready. The last 64 samples arrive in wire order, newest bit in bit 0.
+pub mod Frame<divider=4>(
+  clock:Clock, reset:Reset, valid:U1, bits:U7, command:U64, miso:U1,
+) -> (ready:U1@[], data:U64@[], csn:U1@[], sck:U1@[], mosi:U1@[]) {
+  cassert(divider >= 2)
+  reg count:U7:[ordering="old"] = 0
+  reg phase:U1:[ordering="old"] = 0
+  reg tickCount:Unsigned(max=divider - 1) = 0
+  reg shift:U64:[ordering="old"] = 0
+  const busy = valid != 0 and count < bits and !reset
+  csn = U1(!busy)
+  sck = phase & U1(busy)
+  mosi = if count < 64 { command#[63 - count#[0..+6]] } else { 0 }
+  ready = U1(valid != 0 and count == bits and !reset)
+  data = shift
+  if !busy {
+    count = 0
+    tickCount = 0
+    phase = 0
+  } elif tickCount == divider - 1 {
+    tickCount = 0
+    phase ^= 1
+    if phase != 0 { wrap count += 1 }
+    else { shift = ((shift << 1) | miso)#[0..+64] }
+  } else { wrap tickCount += 1 }
+}
+
+// SPI NOR read (03h), 24-bit byte address, one little-endian RV64 beat.
+pub mod SpiRead<divider=4>(
+  clock:Clock, reset:Reset, valid:U1, address:U24, miso:U1,
+) -> (ready:U1@[], data:U64@[], csn:U1@[], sck:U1@[], mosi:U1@[]) {
+  const rx = Frame<divider=divider>(clock, reset, valid, bits=96,
+    command=(3 << 56) | (address << 32), miso)
+  ready = rx.ready
+  for i in 0..<8 { data#[8*i..+8] = rx.data#[8*(7-i)..+8] }
+  csn = rx.csn
+  sck = rx.sck
+  mosi = rx.mosi
+}

@@ -1,0 +1,106 @@
+// One restartable job, with Sage linked at 0x70000000 and the MCU at
+// 0x71000000. Both execute RV64 instructions. The MCU's GPIO input is a
+// request word with a sample in bits 31:16. This diagnostic image is for
+// cold boots. Enable withMCU and withProgress. See soc/INTERMITTENT.md.
+pub comptime const words = 80
+pub comb image(index:U7) -> (word:U32) {
+  const code:[words]U32 = (
+    // boot — On cold boot copy and check the MCU payload at +256, then release it.
+    0x600002b7,  // lui t0, 0x60000
+    0x70000337,  // lui t1, 0x70000
+    0x710003b7,  // lui t2, 0x71000
+    0x10030513,  // addi a0, t1, 256
+    0x14030593,  // addi a1, t1, 320
+    // copy — Verify each doubleword before advancing.
+    0x00053e03,  // ld t3, 0(a0)
+    0x01c3b023,  // sd t3, 0(t2)
+    0x0003be83,  // ld t4, 0(t2)
+    0x0dde1863,  // bne t3, t4, failed
+    0x00850513,  // addi a0, a0, 8
+    0x00838393,  // addi t2, t2, 8
+    0xfeb514e3,  // bne a0, a1, copy
+    0x00100313,  // addi t1, zero, 1
+    0x0062bc23,  // sd t1, 24(t0)
+    0x0ff0000f,  // fence iorw, iorw
+    // recover — Ask Sage's progress controller to read both slots. Require loaded and no error.
+    0x2062b023,  // sd t1, 512(t0)
+    0x0ff0000f,  // fence iorw, iorw
+    0x2002b383,  // ld t2, 512(t0)
+    0x0053fe13,  // andi t3, t2, 5
+    0x0a6e1263,  // bne t3, t1, failed
+    0x20000e93,  // addi t4, zero, 512
+    // wait — Bound the wait for the application MCU to post its request.
+    0x0202be03,  // ld t3, 32(t0)
+    0x006e0863,  // beq t3, t1, request
+    0xfffe8e93,  // addi t4, t4, -1
+    0xfe0e9ae3,  // bne t4, zero, wait
+    0x08c0006f,  // jal zero, failed
+    // request — For a new job take the 16-bit sample in the request. Keep its live token.
+    0x0282b703,  // ld a4, 40(t0)
+    0x0023fe13,  // andi t3, t2, 2
+    0x000e1c63,  // bne t3, zero, restore
+    0x02071513,  // slli a0, a4, 32
+    0x03055513,  // srli a0, a0, 48
+    0x00000593,  // addi a1, zero, 0
+    0x00000613,  // addi a2, zero, 0
+    0x0100006f,  // jal zero, step
+    // restore — For the same job across boots, keep the original sample.
+    0x2082b503,  // ld a0, 520(t0)
+    0x2102b583,  // ld a1, 528(t0)
+    0x2182b603,  // ld a2, 536(t0)
+    // step — Add sample + i for i = 0..3. Completed step count goes in a1.
+    0x00400e13,  // addi t3, zero, 4
+    0x05c58263,  // beq a1, t3, reply
+    0x04be6a63,  // bltu t3, a1, failed
+    0x00a60633,  // add a2, a2, a0
+    0x00b60633,  // add a2, a2, a1
+    0x00158593,  // addi a1, a1, 1
+    // commit — Write the whole candidate. Publish before reporting success or continuing.
+    0x20a2b423,  // sd a0, 520(t0)
+    0x20b2b823,  // sd a1, 528(t0)
+    0x20c2bc23,  // sd a2, 536(t0)
+    0x0ff0000f,  // fence iorw, iorw
+    0x00200393,  // addi t2, zero, 2
+    0x2072b023,  // sd t2, 512(t0)
+    0x0ff0000f,  // fence iorw, iorw
+    0x2002b383,  // ld t2, 512(t0)
+    0x0073fe13,  // andi t3, t2, 7
+    0x00300e93,  // addi t4, zero, 3
+    0x01de1e63,  // bne t3, t4, failed
+    0xfbdff06f,  // jal zero, step
+    // reply — Echo this boot's token with success. Never replay a pre-reset token.
+    0x02075713,  // srli a4, a4, 32
+    0x02071713,  // slli a4, a4, 32
+    0x00176713,  // ori a4, a4, 1
+    0x02e2b423,  // sd a4, 40(t0)
+    // done — Completion loop.
+    0x0000006f,  // jal zero, done
+    // failed — Stop this test job on timeout, bad image or unavailable progress.
+    0x0000006f,  // jal zero, failed
+    0,
+    0,
+    0,
+    // mcu — The MCU posts a GPIO request for the single fixed job on every boot.
+    0x610002b7,  // lui t0, 0x61000
+    0x610013b7,  // lui t2, 0x61001
+    0x0002e303,  // lwu t1, 0(t0)
+    0x0063b423,  // sd t1, 8(t2)
+    0x08000eb7,  // lui t4, 0x08000 — allow for SPI sector erase
+    0x00200e13,  // addi t3, zero, 2
+    // poll — Bound the wait for this boot's answer.
+    0x0003b503,  // ld a0, 0(t2)
+    0x01c50863,  // beq a0, t3, consume
+    0xfffe8e93,  // addi t4, t4, -1
+    0xfe0e9ae3,  // bne t4, zero, poll
+    // timeout — Timeout loop. Real firmware would choose a local fallback.
+    0x0000006f,  // jal zero, timeout
+    // consume — Consume the tagged answer and set a level on GPIO. Repeating it is safe.
+    0x0083b503,  // ld a0, 8(t2)
+    0x00a3b023,  // sd a0, 0(t2)
+    0x00a2a223,  // sw a0, 4(t0)
+    // complete — Local control can continue here.
+    0x0000006f,  // jal zero, complete
+    0
+  )
+  word = code[if index < words { index } else { 0 }]
+}

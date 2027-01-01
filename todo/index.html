@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fragrant TODO</title>
+<link rel="stylesheet" href="../docs/guide.css">
+</head>
+<body>
+<nav aria-label="Project"><span class="brand">Fragrant TODO</span>
+<a href="../docs/architecture.html">Architecture</a>
+<a href="../docs/verification.html">Verification</a></nav>
+<main>
+<h1>Fragrant TODO</h1>
+<p class="lead">The first milestone is one Garden running all eleven cores under Sage. Start with a managed boot, then make the cores exchange data through the same L2 while DMA is active.</p>
+
+<h2>One Garden</h2>
+<ul>
+<li><a href="2t-smol.html">2t-smol</a> — Boot two external SmolRV64 cores alongside Lavender and eight Minions.</li>
+<li><a href="2t-coherence.html">2t-coherence</a> — Resolve dirty owners, speculative loads, atomics, evictions and DMA at the local L2.</li>
+<li><a href="2t-memory.html">2t-memory</a> — Carry 48-bit physical addresses, exercise Sv48 and model 16 GiB at 50 ns.</li>
+<li><a href="2t-virtio.html">2t-virtio</a> — Share Pyrope VirtIO devices and coherent DMA across the chip.</li>
+<li><a href="2t-benchmarks.html">2t-benchmarks</a> — Run the same workloads on either application CPU and compare useful work.</li>
+</ul>
+
+<h2>Sage and low-power operation</h2>
+<ul>
+<li><a href="2t-debug.html">2t-debug</a> — Let Sage halt and inspect each worker and read or update coherent memory.</li>
+<li><a href="2t-rpmi.html">2t-rpmi</a> — Connect privileged CPU requests to the chip-wide management mailbox and SBI.</li>
+<li><a href="2t-suspend.html">2t-suspend</a> — Gate a real worker, save its state to SRAM and restore it after reset.</li>
+<li><a href="2t-mcu.html">2t-mcu</a> — Keep local I/O running while the MCU requests a service from one sleeping worker.</li>
+<li><a href="2t-recovery.html">2t-recovery</a> — Recover sensor work and device transactions after an unexpected power cut.</li>
+</ul>
+
+<h2>Clock domains, timing and scale</h2>
+<ul>
+<li><a href="2t-clocks.html">2t-clocks</a> — Cross independent Garden, SoC and Sage clocks and preserve wake events.</li>
+<li><a href="2t-timing.html">2t-timing</a> — Measure the standard Garden at 250 ps and close the paths that miss timing.</li>
+<li><a href="2t-directory.html">2t-directory</a> — Give each Garden its own L2 and distribute directory homes by physical address.</li>
+</ul>
+<p class="note">Each task keeps stable letters for its subtasks. Move completed items to the landed section with the same letter. Once the whole task lands, update the architecture guide and remove the page and its links.</p>
+</main>
+</body>
+</html>

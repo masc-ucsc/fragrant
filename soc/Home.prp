@@ -1,0 +1,103 @@
+const chi  = import("../lavender/performance/cache/pyrope/ChiHome")
+const line = import("../lavender/performance/cache/pyrope/Line")
+const cfg  = import("../lavender/performance/common/pyrope/XSConfig")
+const tl   = import("../jasmine/Link")
+
+// Memory side of the performance L2. Turns each line transaction into Jasmine
+// packets and serves one at a time, like the LLC behind it. The L2 is the only
+// cache that this home tracks, so every grant is exclusive and it never snoops.
+pub mod Home<C=cfg.standard, host=30>(
+  clock:Clock,
+  reset:Reset,
+  rx:tl.Packet,
+  rxv:U1,
+  txr:U1,
+  up:chi.ToHome,
+) -> (down:chi.FromHome@[], fault:U1@[], rxr:U1@[], tx:tl.Packet@[], txv:U1@[]) {
+  comptime const idle  = 0
+  comptime const issue = 1
+  comptime const wait  = 2
+  comptime const reply = 3
+  comptime const width = C.beatBytes*8
+  reg state:U2     = idle
+  reg key:line.Key = nil
+  reg txn:U12      = nil
+  reg writing:U1   = nil
+  reg data:U512    = nil
+  reg bad:U1       = 0
+  reg word:U3      = 0
+  reg beat:U6      = 0
+  const ending = writing != 0 or beat == 64/C.beatBytes - 1
+
+  down = (
+    accepted=U1(state == idle),
+    valid=U1(state == reply),
+    key=key,
+    txn=txn,
+    sole=1,
+    hasData=writing ^ 1,
+    beat=beat,
+    last=U1(ending),
+    bits=(data >> (beat*width))#[0..+width],
+    bad=bad,
+    copy=0,
+    dbid=0,
+    opcode=0,
+    passDirty=0,
+    route=0,
+    snp=line.idle,
+  )
+
+  mut packet:tl.Packet = tl.idle
+  packet.target = host
+  packet.ch     = tl.A
+  packet.opcode = if writing != 0 { 0 } else { 4 }
+  packet.size   = if writing != 0 { 3 } else { 6 }
+  packet.addr   = ((key << 6) + (word << 3))#[0..+32]
+  packet.mask   = 255
+  packet.data   = if writing != 0 { (data >> (word << 6))#[0..+64] } else { 0 }
+  tx            = packet
+  txv           = U1(state == issue)
+  rxr           = U1(state == wait)
+  const failed = rx.denied != 0 or rx.corrupt != 0 or rx.ch != tl.D or rx.opcode != (writing ^ 1)
+  // A read error travels with the data. A lost writeback has no requester.
+  fault = U1(state == wait and rxv != 0 and writing != 0 and (failed or bad != 0))
+
+  if state == idle {
+    word = 0
+    beat = 0
+    bad  = 0
+    if up.req.valid != 0 {
+      key     = up.req.key
+      txn     = up.req.txn
+      writing = U1(up.req.op == chi.writeBack or up.req.op == chi.evict)
+      if up.req.op == chi.writeBack {
+        data = up.data.bits
+        bad  = up.data.corrupt
+      }
+      state = if up.req.op == chi.evict { reply } else { issue }
+    }
+  } elif state == issue {
+    if txr != 0 {
+      state = wait
+    }
+  } elif state == wait {
+    if rxv != 0 {
+      bad |= U1(failed)
+      if writing == 0 {
+        data#[(word << 6)..+64] = rx.data
+      }
+      if word == 7 {
+        state = reply
+      } elif writing != 0 {
+        state = issue
+      }
+      wrap word += 1
+    }
+  } elif up.ready != 0 {
+    if ending {
+      state = idle
+    }
+    wrap beat += 1
+  }
+}

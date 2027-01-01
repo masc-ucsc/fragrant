@@ -1,0 +1,98 @@
+const cfg       = import("../common/pyrope/XSConfig")
+const line      = import("../cache/pyrope/Line")
+const directory = import("../cache/pyrope/Directory.L2Arrays")
+
+// Three addresses with the same local set and bank. The first tag
+// includes PA bit 47. A cold fill must use way zero, which wins the
+// eventual tie when two demand refills leave equal RRPVs.
+pub mod tagTiming(clock:Clock, reset:Reset, load:U1, key:line.Key) -> (bad:U1@[], data:U64@[], evict:U1@[], old:line.Key@[]) {
+  const C              = cfg.params(l2Sets=8, l2Ways=2)
+  const put:line.Block = (bits=key, corrupt=0, key=key, valid=load)
+  mut read:[2]line.Query = nil
+  read[0] = line.idle
+  read[1] = line.idle
+  const d = directory<C>(clock, reset, read, put, occupied=0, dirty=0, hint=0, refillHint=0, drop=line.idle)
+  reg victim:line.Block = nil
+  evict  = victim.valid
+  old    = victim.key
+  bad    = victim.corrupt
+  data   = victim.bits#[0..+64]
+  victim = d.victim
+}
+test tagTiming.highAddress {
+  mut d = tagTiming
+  tick 7 {
+    d.reset = clock == 0
+    d.load  = U1(clock%2 == 1)
+    d.key   = if clock == 1 { 0x20000000013 } elif clock == 3 { 0x33 } else { 0x53 }
+    step
+    assert(d.evict == U1(clock == 5))
+    if clock == 5 {
+      assert(d.old == 0x20000000013 and d.data == d.old and d.bad == 0)
+    }
+  }
+}
+
+// Two ways in one set and a line in the adjacent bank. Update only one
+// metadata lane, then evict that dirty, corrupt line.
+pub mod metaTiming(
+  clock:Clock,
+  reset:Reset,
+  write:U1,
+  key:U8,
+  dirty:U1,
+  error:U1,
+  inspect:U8,
+) -> (bad:U1@[], evict:U1@[], modified:U1@[], old:line.Key@[], poison:U1@[], present:U1@[]) {
+  const C              = cfg.params(l2Sets=8, l2Ways=2, l2Banks=1, channels=1)
+  const put:line.Block = (bits=key, corrupt=error, key=key, valid=write)
+  mut read:[2]line.Query = nil
+  read[0] = line.idle
+  read[1] = (key=inspect, valid=1)
+  const d = directory<C>(clock, reset, read, put, occupied=0, dirty, hint=0, refillHint=0, drop=line.idle)
+  reg victim:line.Block = nil
+  reg changed:U1        = nil
+  evict    = victim.valid
+  old      = victim.key
+  bad      = victim.corrupt
+  modified = changed
+  victim   = d.victim
+  changed  = d.modified
+  present  = d.result[1].valid
+  poison   = d.result[1].corrupt
+}
+
+test metaTiming.lanes {
+  mut d = metaTiming
+  d.reset   = true
+  d.write   = 0
+  d.dirty   = 0
+  d.error   = 0
+  d.key     = 1
+  d.inspect = 1
+  step
+  d.reset = false
+  d.write = 1
+  d.dirty = 1
+  d.error = 1
+  step
+  d.key   = 9
+  d.dirty = 0
+  d.error = 0
+  step
+  d.key = 0
+  step
+  d.write = 0
+  step
+  assert(d.present == 1 and d.poison == 1)
+  d.inspect = 9
+  step
+  assert(d.present == 1 and d.poison == 0)
+  d.inspect = 0
+  step
+  assert(d.present == 1 and d.poison == 0)
+  d.write = 1
+  d.key   = 17
+  step
+  assert(d.evict == 1 and d.old == 1 and d.modified == 1 and d.bad == 1)
+}

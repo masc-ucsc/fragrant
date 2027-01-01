@@ -1,0 +1,215 @@
+// Iterative radix-2 divider and digit-serial multiplier, as a fluid block
+// (3f-fluid S2). The unit takes a request only while it is idle and holds the
+// operation in flight in `state`, an empty register: `state.[valid]` is
+// "busy", so a request arriving while busy is not read and stays retried
+// (req.[retry] is the busy bit the core stalls on). The response is presented
+// until it is taken, and a kill is the caller's clear, which empties `state`.
+const defaultConfig = import("RocketConfig.selected")
+comb highestBit<W>(value:Unsigned(bits=W)) -> (bit:Unsigned(bits=std.clog2(W))) {
+  bit = 0
+  for i in 0..<W {
+    if value#[i] != 0 {
+      bit = i
+    }
+  }
+}
+
+enum Phase:U3 = (normalize=1, multiply=2, divide=3, negate=5, doneMul=6, doneDiv=7)
+
+pub type Request<C> = (fn:U4, dw:U1, in1:Unsigned(bits=C.xLen), in2:Unsigned(bits=C.xLen), tag:U5)
+pub type Response<C> = (data:Unsigned(bits=C.xLen), tag:U5)
+
+// The M-extension result of one request, written as the ISA states it.
+pub comb mResult<W>(a:Unsigned(bits=W), b:Unsigned(bits=W), fn:U3, word:Bool) -> (value:Unsigned(bits=W)) {
+  const half = W == 64 and word
+  const x  = if half { a#[0..<32] } else { a }
+  const y  = if half { b#[0..<32] } else { b }
+  const sx = if half { a#sext[0..<32] } else { a#sext[0..<W] }
+  const sy = if half { b#sext[0..<32] } else { b#sext[0..<W] }
+  const result = match fn {
+    == 0 { x*y }
+    == 1 { (sx*sy) >> W }
+    == 2 { (sx*y) >> W }
+    == 3 { (x*y) >> W }
+    == 4 { if sy == 0 { -1 } else { sx/sy } }
+    == 5 { if y == 0 { -1 } else { x/y } }
+    == 6 { if sy == 0 { sx } else { sx - ((sx/sy)*sy) } }
+    else { if y == 0 { x } else { x - ((x/y)*y) } }
+  }
+  value = if half { result#sext[0..<32]#[0..<W] } else { result#[0..<W] }
+}
+
+pub fluid MulDiv<C=defaultConfig, DIVIDE_ONLY=false>(req:Request<C>) -> (resp:Response<C>)
+  token op(req, resp, pair=one)
+  requires[op](req.fn < 8, "function")
+  requires[op](DIVIDE_ONLY implies req.fn >= 4, "divider_only")
+  requires[op]((C.xLen == 64 and req.dw == 0) implies (req.fn == 0 or req.fn >= 4), "word_function")
+  ensures[op](resp.tag == req.tag, "tag")
+  ensures[op](resp.data == mResult<C.xLen>(a=req.in1, b=req.in2, fn=req.fn#[0..<3], word=req.dw == 0), "result")
+{
+  comptime const w = C.xLen
+  comptime const digit = C.mulUnroll
+  cassert((w == 32 or w == 64) and digit > 0 and digit <= w)
+  comptime const iterations = (w + digit - 1)/digit
+  comptime const firstBits = w - (iterations - 1)*digit
+  comptime const fastWord = w == 64 and digit < 32 and 32%digit == 0
+  comptime const steps = C.divUnroll
+  cassert(steps >= 1 and steps <= w and C.divEarlyOutGranularity >= 1)
+  type Word = Unsigned(bits=w)
+  type Wide = Unsigned(bits=(2*w) + 1)
+  reg state:Phase = nil                 // the operation in flight; empty when idle
+  reg count:Unsigned(bits=std.clog2(w + 1)):[ordering="old"] = nil
+  reg high:Bool = nil
+  reg negative:Bool:[ordering="old"] = nil
+  reg half:Bool = nil
+  reg tag:U5 = nil
+  reg divisor:Unsigned(bits=w + 1) = nil
+  reg work:Wide = nil
+  reg digitSign:U1 = nil
+
+  const upper = work#[w..<(2*w + 1)]
+  const lower = work#[0..<w]
+
+  if !state.[valid] {
+    // Idle: start the request (aborts, so nothing changes, while none is presented).
+    const fn = req.fn#[0..<3]
+    const isMul = !DIVIDE_ONLY and fn < 4
+    const upperResult = fn != 0 and fn != 4 and fn != 5
+    const halfReq = w == 64 and req.dw == 0
+    const a = req.in1
+    const b = req.in2
+    const signA = (fn == 1 or fn == 2 or fn == 4 or fn == 6) and (if halfReq { a#[31] } else { a#[w - 1] }) != 0
+    const signB = (fn == 1 or fn == 4 or fn == 6) and (if halfReq { b#[31] } else { b#[w - 1] }) != 0
+    state = if isMul { Phase.multiply } elif signA or signB { Phase.normalize } else { Phase.divide }
+    count = 0
+    tag = req.tag
+    high = upperResult
+    half = halfReq
+    negative = if upperResult { signA } else { signA != signB }
+    mut lhs:Word = a
+    mut rhs:Word = b
+    if halfReq {
+      if signA {
+        wrap lhs = a#sext[0..<32]
+      } else {
+        lhs = a#[0..<32]
+      }
+      if signB {
+        wrap rhs = b#sext[0..<32]
+      } else {
+        rhs = b#[0..<32]
+      }
+    }
+    work = lhs
+    divisor = (U1(signB) << w) | rhs
+    digitSign = U1(digit == w and signA)
+  } elif state == Phase.doneMul or state == Phase.doneDiv {
+    // aborts, so the result stays, while the response is retried
+    resp = (data=if half { lower#sext[0..<32]#[0..<w] } else { lower }, tag=tag)
+    state = nil
+  } elif state == Phase.normalize {
+    if lower#[w - 1] != 0 {
+      work = (0 - lower)#[0..<w]
+    }
+    if divisor#[w - 1] != 0 {
+      wrap divisor = 0 - divisor
+    }
+    state = Phase.divide
+  } elif state == Phase.divide {
+    // Each step consumes one dividend bit. The final cycle uses only the
+    // remaining steps, including when the unroll factor does not divide XLEN.
+    mut next:Wide = work
+    mut finalResult:Word = 0
+    for i in 0..<steps {
+      const upperBits = next#[w..<(2*w + 1)]
+      const lowerBits = next#[0..<w]
+      const difference = (upperBits - divisor)#[0..<(w + 1)]
+      const fits = difference#[w] == 0
+      const rem = if fits { difference#[0..<w] } else { upperBits#[0..<w] }
+      const q = ((lowerBits << 1) | U1(fits))#[0..<w]
+      next = (rem << (w + 1)) | (lowerBits << 1) | U1(fits)
+      if i == w%steps {
+        finalResult = if high { rem } else { q }
+      }
+    }
+    if count == 0 and divisor == 0 and !high {
+      negative = false
+    }
+    if count == w/steps {
+      work = finalResult
+      state = if negative { Phase.negate } else { Phase.doneDiv }
+    } else {
+      work = next
+    }
+    wrap count += 1
+    if C.divEarlyOut {
+      // Skip whole groups whose quotient bits are known zero. The first
+      // nonzero quotient bit can only appear when the leading bits meet.
+      const topA = highestBit<w>(value=lower)
+      const topB = highestBit<w>(value=divisor#[0..<w])
+      const safe = if topA <= topB { w } else { w - (topA - topB) }
+      comptime const grain = C.divEarlyOutGranularity
+      const groups = ((safe/grain)*grain)/steps
+      if count == 0 and divisor != 0 and groups > 0 {
+        work = lower << (groups*steps)
+        count = groups
+      }
+    }
+  } elif state == Phase.negate {
+    work = (0 - lower)#[0..<w]
+    state = Phase.doneDiv
+  } elif !DIVIDE_ONLY and state == Phase.multiply {
+    // A short first digit aligns the remaining full digits at XLEN without padding the register.
+    const short = firstBits != digit and count == 0
+    const chunk = if short { lower#[0..<firstBits] } else { lower#[0..<digit] }
+    const factor = ((digitSign << digit) | chunk)#sext[0..<(digit + 1)]
+    const accum = (factor*divisor#sext[0..<(w + 1)]) + upper#sext[0..<(w + 1)]
+    const shifted = if short { (accum << (w - firstBits)) | (lower >> firstBits) } else { (accum << (w - digit)) | (lower >> digit) }
+    const next = shifted#[0..<(2*w + 1)]
+    const wordProduct = fastWord and half and !high
+    const last = count == (if wordProduct { 32/digit - 1 } else { iterations - 1 })
+    mut early = false
+    if C.mulEarlyOut {
+      const used = (count*digit - (digit - firstBits))#[0..<std.clog2(w)]
+      early = count != 0 and !last and !high and (lower & (((1 << w) - 1) >> used)) == 0
+      if early {
+        work = (work >> (w - used)#[0..<std.clog2(w)])#[0..<w]
+      }
+    }
+    if !early {
+      work = if last and high { next#[w..<(2*w)] } elif last and wordProduct { next >> 32 } else { next }
+    }
+    digitSign = U1(count == iterations - 2 and negative)
+    wrap count += 1
+    if last or early {
+      state = Phase.doneMul
+    }
+  }
+}
+
+// The full-unroll multiplier (pipelinedMul): a combinational body whose one
+// pipe stage is Rocket's EX -> MEM boundary. MULH and MULHSU sign-extend the
+// left operand; only MULH the right one.
+pub pipe[1] pipelined<W>(a:Unsigned(bits=W), b:Unsigned(bits=W), fn:U2, word:Bool) -> (result:Unsigned(bits=W))
+  requires((W == 64 and word) implies fn == 0, "word_function")
+  ensures(result == mResult<W>(a, b, fn, word), "product")
+{
+  const lhs:Signed(bits=W + 1) = if fn == 1 or fn == 2 { a#sext[0..<W] } else { a }
+  const rhs:Signed(bits=W + 1) = if fn == 1 { b#sext[0..<W] } else { b }
+  const bits = (lhs*rhs)#[0..<(2*W)]
+  result = if fn != 0 { bits#[W..<(2*W)] } elif W == 64 and word { bits#sext[0..<32]#[0..<W] } else { bits#[0..<W] }
+}
+
+// One token per multiply issued in EX; its product lands in MEM, and the
+// product flop loads only for a token. The result is meaningful only the cycle
+// after an issue: the caller reads it under its own MEM-stage qualification.
+// (A separate mod because Rocket is timecheck=false, where a stage[N] result
+// merged under its call condition is not retimed.)
+pub mod pipelinedUnit<W>(a:Unsigned(bits=W), b:Unsigned(bits=W), fn:U2, issue:Bool, word:Bool) -> (result:Unsigned(bits=W)@[]) {
+  mut product:Unsigned(bits=W) = nil
+  if issue {
+    stage[1] p = pipelined<W>(a=a, b=b, fn=fn, word=word)
+    product = p
+  }
+  result = if product.[valid] { product } else { 0b? }
+}

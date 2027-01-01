@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Application MCU · Fragrant</title>
+<link rel="stylesheet" href="guide.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<nav aria-label="Guide">
+<a class="brand" href="architecture.html"><svg width="25" height="25" viewBox="0 0 28 28" aria-hidden="true" fill="currentColor"><path d="M13 13C4 13 2 9 2 2c7 0 11 2 11 11Zm2 0C15 4 19 2 26 2c0 7-2 11-11 11ZM13 15c0 9-4 11-11 11 0-7 2-11 11-11Z"/><path opacity=".56" d="M15 15c9 0 11 4 11 11-7 0-11-2-11-11Z"/></svg>Fragrant</a>
+<a href="architecture.html">Architecture</a>
+<a href="architecture.html#processors">Processors</a>
+<a href="memory.html">Memory</a>
+<a href="jasmine.html">Jasmine</a>
+<a href="io.html">I/O</a>
+<a href="power.html">Power</a>
+<a href="verification.html">Verification</a>
+<a href="acknowledgements.html">Acknowledgements</a>
+</nav>
+<main id="content">
+<p class="kicker">Chip services  /  Application controller</p>
+<h1>Application MCU</h1>
+<p class="lead">A second RV64 Rocket can handle GPIO and local control while every Garden core is in reset. The optional MCU runs its own firmware and asks Sage for more compute capacity.</p>
+<div class="toc" role="navigation" aria-label="On this page">
+<a href="#parameters">Key parameters</a>
+<a href="#boot">Loading and restarting</a>
+<a href="#work">One outstanding request</a>
+<a href="#policy">Example firmware policy</a>
+</div>
+<h2 id="parameters">Key parameters</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Parameter</th><th scope="col">Application tile</th></tr></thead>
+<tbody>
+<tr><td>Instances / hart ID</td><td>0 or 1 per chip · provisional ID 48</td></tr>
+<tr><td>Core and privilege</td><td>RV64 Rocket · machine mode · no virtual memory</td></tr>
+<tr><td>Branch prediction</td><td>BTB, branch history table and return stack disabled</td></tr>
+<tr><td>Instruction cache</td><td>4 KiB, direct mapped, 64-byte lines</td></tr>
+<tr><td>Local data and code</td><td>64 KiB SRAM at <code>0x71000000</code>, also the reset PC</td></tr>
+<tr><td>Local I/O</td><td>32 GPIOs · aligned 32-bit registers · one outstanding work request</td></tr>
+<tr><td>Clock and reset</td><td>Shared prototype clock · independently released by Sage</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="boot">Loading and restarting</h2>
+<p>Enable <code>withMCU=true</code> in Managed or Controller. The MCU has a provisional hart ID of 48, debug slot 12, an instruction cache and a separate 64 KiB SRAM starting at <code>0x71000000</code>.</p>
+<ol>
+<li>Sage writes and verifies the firmware using aligned 64-bit accesses. Each completes two 32-bit scratchpad transfers.</li>
+<li>Sage writes 1 to <code>0x60000018</code>. Execution starts at the SRAM base. After a power outage, startup proceeds as soon as the image is ready, even if the last shutdown was interrupted.</li>
+<li>To inspect a live system, halt the MCU through DMI and wait for acknowledgement. Sage gets a denial and a sticky fault if it accesses a running MCU’s SRAM. To reload, halt, clear release, load, verify and release.</li>
+</ol>
+<p>The MCU sees its local SRAM and <a href="io.html#devices">device pages</a>. It cannot directly access Sage’s control registers, private SRAM, DMI or RPMI. Code needing a Garden service goes through the work mailbox.</p>
+<h2 id="work">One outstanding request</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Operation</th><th scope="col">MCU view</th><th scope="col">Sage view</th></tr></thead>
+<tbody>
+<tr><td>Read state</td><td><code>0x61001000</code></td><td><code>0x60000020</code></td></tr>
+<tr><td>Read or write message</td><td><code>0x61001008</code></td><td><code>0x60000028</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>Use aligned 64-bit accesses. Idle is 0, pending is 1 and answered is 2. The MCU writes the low 32-bit request with the upper half clear. Hardware inserts a sequence number in the upper half and interrupts Sage. Sage echoes the sequence in its reply, raising the MCU’s interrupt. The MCU writes the complete answer back to its status address to consume it.</p>
+<p>Withdrawing MCU release clears the slot but preserves the sequence counter. A Sage-only reset keeps both the slot and its interrupt. A chip reset clears both processors and the counter. A mailbox token can repeat across outages.</p>
+<h2 id="policy">Example firmware policy</h2>
+<p>In <code>managed.demand</code>, service 1 supports two levels. Sage selects the highest acceptable level under its board-specific budget. The table shows requests for level 2.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Minimum</th><th scope="col">Power cap</th><th scope="col">Reply</th><th scope="col">Cores released</th></tr></thead>
+<tbody>
+<tr><td>0</td><td>0</td><td>Power limited</td><td>None</td></tr>
+<tr><td>1</td><td>1</td><td>Level 1</td><td>Lavender</td></tr>
+<tr><td>2</td><td>1</td><td>Power limited</td><td>None</td></tr>
+<tr><td>2</td><td>2</td><td>Level 2</td><td>Lavender and Minion 0</td></tr>
+</tbody>
+</table>
+</div>
+<p>Check the reason code before using the level. A power limit may justify a later retry. Invalid ranges, unknown services or unsupported minimums require a changed request.</p>
+<p class="callout">The grant confirms admission. In the demand test workers execute a loop. A real service also needs a way to signal readiness, exchange data and report completion or timeout.</p>
+<pre><code>make MCU managed-boot Shutdown</code></pre>
+<h2 id="sources">Source files</h2>
+<div class="related">
+<a href="../sage/pyrope/RocketConfig.prp">RocketConfig.prp</a>
+<a href="../mcu/MCU.prp">MCU.prp</a>
+<a href="../soc/Work.prp">Work.prp</a>
+<a href="../soc/MMIO.prp">MMIO.prp</a>
+<a href="../tests/MCU.prp">MCU.prp</a>
+<a href="../soc/LOW_POWER.md">LOW_POWER.md</a>
+</div>
+</main>
+<footer><div><a href="architecture.html">Fragrant architecture</a>
+<a href="memory.html">Cache coherence →</a></div></footer>
+</body>
+</html>

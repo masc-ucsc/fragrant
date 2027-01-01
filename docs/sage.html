@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sage · Fragrant</title>
+<link rel="stylesheet" href="guide.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<nav aria-label="Guide">
+<a class="brand" href="architecture.html"><svg width="25" height="25" viewBox="0 0 28 28" aria-hidden="true" fill="currentColor"><path d="M13 13C4 13 2 9 2 2c7 0 11 2 11 11Zm2 0C15 4 19 2 26 2c0 7-2 11-11 11ZM13 15c0 9-4 11-11 11 0-7 2-11 11-11Z"/><path opacity=".56" d="M15 15c9 0 11 4 11 11-7 0-11-2-11-11Z"/></svg>Fragrant</a>
+<a href="architecture.html">Architecture</a>
+<a href="architecture.html#processors">Processors</a>
+<a href="memory.html">Memory</a>
+<a href="jasmine.html">Jasmine</a>
+<a href="io.html">I/O</a>
+<a href="power.html">Power</a>
+<a href="verification.html">Verification</a>
+<a href="acknowledgements.html">Acknowledgements</a>
+</nav>
+<main id="content">
+<p class="kicker">Chip services  /  Service processor</p>
+<h1>Sage</h1>
+<p class="lead">One machine-mode RV64 Rocket manages the chip. Sage owns the boot decision, core release controls, debug requests and power policy. Its private SRAM and ROM are isolated from Garden traffic.</p>
+<div class="toc" role="navigation" aria-label="On this page">
+<a href="#parameters">Key parameters</a>
+<a href="#boot">Reset to firmware</a>
+<a href="#release">Garden release</a>
+<a href="#debug">Debug reach</a>
+<a href="#mailbox">Management requests</a>
+</div>
+<h2 id="parameters">Key parameters</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Parameter</th><th scope="col">Service tile</th></tr></thead>
+<tbody>
+<tr><td>Instances / hart ID</td><td>1 chip-wide · local ID 0</td></tr>
+<tr><td>Core and privilege</td><td>RV64 Rocket · machine mode · no virtual memory</td></tr>
+<tr><td>Branch prediction</td><td>BTB, branch history table and return stack disabled</td></tr>
+<tr><td>Instruction cache</td><td>4 KiB, direct mapped, 64-byte lines</td></tr>
+<tr><td>Private memory</td><td>64 KiB SRAM · 4 KiB ROM window</td></tr>
+<tr><td>Reset / boot source</td><td><code>0x70010000</code> · SPI or scan-selected SRAM</td></tr>
+<tr><td>Address width</td><td>32-bit tile · 48-bit scan entry register</td></tr>
+<tr><td>Clock</td><td>Shared prototype clock · independent 500 MHz target</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="boot">Reset to firmware</h2>
+<ol>
+<li>Chip reset clears the scan-valid bit and the 48-bit override address. Sage starts at <code>0x70010000</code>. The ROM occupies the first line of its reserved 4 KiB page.</li>
+<li>By default the ROM jumps to <code>0x68000000</code> in external SPI flash. The reader uses mode 0, opcode <code>0x03</code>, a 24-bit byte address and eight bytes per refill.</li>
+<li>For bench bring-up, hold the first refill, preload 32-bit words into the 64 KiB SRAM, and set a valid entry such as <code>0x70000000</code>. An unaligned or above-32-bit override sets a fault and selects flash on the current tile.</li>
+<li>Firmware can load and verify the <a href="mcu.html">MCU</a>, start it immediately, inspect reset history and bring up selected workers. A Sage-only reset preserves Garden control. Check live workers and pending requests before changing it.</li>
+</ol>
+<h2 id="release">Garden release</h2>
+<p>Store the full 11-bit mask at <code>0x60000008</code>. Bit 0 starts the Garden including Lavender. Bits 1–8 enable Minions. Bits 9 and 10 request Smol release, which also needs bit 0. Read, modify and write the mask to preserve already running CPUs.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Mask</th><th scope="col">Built-in workers</th><th scope="col">External Smol release</th></tr></thead>
+<tbody>
+<tr><td><code>0x001</code></td><td>Lavender</td><td>Neither</td></tr>
+<tr><td><code>0x1ff</code></td><td>Lavender and all eight Minions</td><td>Neither</td></tr>
+<tr><td><code>0x3ff</code></td><td>Lavender and all eight Minions</td><td>Smol 0</td></tr>
+<tr><td><code>0x5ff</code></td><td>Lavender and all eight Minions</td><td>Smol 1</td></tr>
+<tr><td><code>0x7ff</code></td><td>Lavender and all eight Minions</td><td>Both</td></tr>
+</tbody>
+</table>
+</div>
+<p>These are startup controls. Clearing a bit can abandon outstanding operations. Use a quiescence and cache-drain protocol for <a href="power.html#suspend">suspend</a>. The current managed top exposes Smol pins for a future connection.</p>
+<h2 id="debug">Debug reach</h2>
+<p>Sage shares a Debug Module with external JTAG. When enabled, external DMI takeover has priority, including while Sage is unresponsive. Debug slots are independent of <code>mhartid</code>.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Slot</th><th scope="col">Target</th><th scope="col">Operations available</th></tr></thead>
+<tbody>
+<tr><td>0</td><td>Sage</td><td>External halt, halt on reset, read debug PC and integer registers, resume</td></tr>
+<tr><td>1</td><td>Lavender</td><td>Present, unavailable for debug</td></tr>
+<tr><td>2–3</td><td>Smol</td><td>Reserved, reported absent</td></tr>
+<tr><td>4–11</td><td>Minions</td><td>Thread 0 halt, reset-halt input, read debug PC, resume</td></tr>
+<tr><td>12</td><td>Optional MCU</td><td>Halt, halt on release, read debug PC, resume</td></tr>
+</tbody>
+</table>
+</div>
+<p>The optional system bus access path (<code>sba=true</code>) accepts aligned 32- and 64-bit transactions in the running Garden’s L2 window. It alternates with the Minion tap. Full coherent memory access from Sage is pending.</p>
+<h2 id="mailbox">Management requests</h2>
+<p>Fragrant reserves one chip-wide machine-mode mailbox for RPMI. A local register transport implements a hart suspend message. Tests supply a trusted Lavender client with identity and effective privilege. A real CPU privilege path, Smol clients, SBI software and the full queue transport remain open. Minions and DMA have no direct management access.</p>
+<p>The MCU’s <a href="mcu.html#work">work mailbox</a> is separate. Its requests carry a service and performance range. Only Sage can change the power policy or select the workers.</p>
+<pre><code>make Sage Service Debug managed-boot</code></pre>
+<h2 id="sources">Source files</h2>
+<div class="related">
+<a href="../sage/pyrope/RocketConfig.prp">RocketConfig.prp</a>
+<a href="../sage/Service.prp">Service.prp</a>
+<a href="../sage/pyrope/RocketTile.prp">RocketTile.prp</a>
+<a href="../soc/Controller.prp">Controller.prp</a>
+<a href="../soc/Debug.prp">Debug.prp</a>
+<a href="../soc/Jtag.prp">Jtag.prp</a>
+<a href="../soc/Mailbox.prp">Mailbox.prp</a>
+<a href="../tests/Managed.prp">Managed.prp</a>
+</div>
+</main>
+<footer><div><a href="architecture.html">Fragrant architecture</a>
+<a href="mcu.html">Application MCU →</a></div></footer>
+</body>
+</html>

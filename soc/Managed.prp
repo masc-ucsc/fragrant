@@ -1,0 +1,134 @@
+const cfg = import("../lavender/performance/common/pyrope/XSConfig")
+const controller = import("Controller.Controller")
+const cluster = import("Cluster.Cluster")
+const fabric = import("../jasmine/GardenBus.GardenBus")
+const tl = import("../jasmine/Link")
+const port = import("../lavender/performance/cache/pyrope/L2Tap")
+const mailbox = import("Mailbox")
+const layout = import("AddressMap")
+const io = import("MMIO")
+const cause = import("ResetCause")
+
+// Single-clock bring-up top. Only the Garden resets when Sage holds
+// release low. Direct boot is a build option for simulation.
+pub mod Managed<direct=false, sba=false, words=16384, lines=256, withMCU=false, divider=4, withProgress=false, C=cfg.standard>(
+  clock:Clock, reset:Reset, sageReset:U1, hold:U1, scanSet:U1, scanValid:U1, scanPC:U48,
+  load:U1, index:U14, word:U32, miso:U1,
+  externalEnable:U1, tck:U1, tms:U1, tdi:U1,
+  reqReady:U1, rspValid:U1, rsp:tl.Packet, client:mailbox.Client=mailbox.idle,
+  smolRetired:U2=0, smolFault:U2=0,
+  pins:U32=0, mcuReply:io.Reply=io.absent,
+  chipCause:U5=cause.powerOn, sageCause:U5=cause.cpuSoftware, powerWarning:U1=0,
+) -> (
+  gpioOut:U32@[], gpioEnable:U32@[], mcuDevice:io.Request@[],
+  csn:U1@[], sck:U1@[], mosi:U1@[], loaded:U1@[],
+  tdo:U1@[], drive:U1@[], owned:U1@[], sageHalted:U1@[], sagePC:U64@[], sageRetired:U1@[],
+  clientData:U64@[], clientDenied:U1@[], suspend:U1@[], resumePC:U48@[],
+  running:U1@[], enabled:U8@[], smolRelease:U2@[], halted:U8@[], timedOut:U13@[],
+  mcuRun:U1@[], mcuHalted:U1@[], mcuPC:U64@[], mcuRetired:U1@[], mcuFault:U1@[],
+  reqValid:U1@[], req:tl.Packet@[], rspReady:U1@[],
+  pc:U64@[], commit:U1@[], trap:U1@[], retired:U8@[], exception:U8@[], fault:U1@[],
+) {
+  wire stopped:U8 = nil
+  wire live:U8 = nil
+  wire debugPC:U512 = nil
+  mut pcs:[11]U64 = nil
+  for i in 0..<8 { pcs[3+i] = debugPC#[64*i..+64] }
+  wire inReset:U1 = nil
+  wire completion:port.Reply = nil
+  wire mailData:U64 = nil
+  wire mailError:U1 = nil
+  const ctl = controller<words=words, sba=sba, withMCU=withMCU, direct=direct, divider=divider, withProgress=withProgress>(
+    clock, reset, sageReset, hold, scanSet, scanValid, scanPC, load, index, word, miso,
+    externalEnable, tck, tms, tdi, present=0x7f9, available=live << 3, stopped=stopped << 3,
+    resetting=if inReset != 0 { 0x7f9 } else { 0 }, pcValid=live << 3, pc=pcs,
+    memory=completion, mailData, mailError, smolRetired, smolFault, pins, mcuReply, chipCause, sageCause, powerWarning)
+  gpioOut = ctl.gpioOut
+  gpioEnable = ctl.gpioEnable
+  mcuDevice = ctl.mcuDevice
+  const box = mailbox.Mailbox(clock, reset, client,
+    sage=(valid=ctl.mailValid, write=ctl.mailWrite, offset=ctl.mailOffset, value=ctl.mailValue))
+  mailData = box.mailData
+  mailError = box.mailError
+  clientData = box.data
+  clientDenied = box.denied
+  suspend = box.suspend#[0]
+  resumePC = box.resumePC
+  running = if direct { 1 } else { ctl.release }
+  enabled = if direct { 255 } elif running != 0 { ctl.minions } else { 0 }
+  // The optional external group takes this mask on its start port.
+  // Direct boot of the nine built-in clients never forces a Smol start.
+  smolRelease = ctl.smolRelease
+  live = enabled
+  inReset = running ^ 1
+  csn = ctl.csn
+  sck = ctl.sck
+  mosi = ctl.mosi
+  loaded = ctl.loaded
+  tdo = ctl.tdo
+  drive = ctl.drive
+  owned = ctl.owned
+  sageHalted = ctl.sageHalted
+  sagePC = ctl.sagePC
+  sageRetired = ctl.sageRetired
+  timedOut = ctl.timedOut
+  mcuRun = ctl.mcuRun
+  mcuHalted = ctl.mcuHalted
+  mcuPC = ctl.mcuPC
+  mcuRetired = ctl.mcuRetired
+  mcuFault = ctl.mcuFault
+
+  wire txr:U9 = nil
+  wire rxv:U9 = nil
+  wire rx:tl.Packet = nil
+  wire tap:port.Request = nil
+  wire gpuReply:port.Reply = nil
+  const group = cluster<C=C, words=words>(
+    clock, reset=reset or inReset != 0, id=0, enable=enabled, vector=layout.minionReset,
+    resetCause=if direct { chipCause } else { cause.sageStart },
+    txr, rxv, rx, tap, cpuReply=port.waiting, gpuReply, halt=ctl.halt#[3..+8],
+    resume=ctl.resume#[3..+8], resetHalt=ctl.resetHalt#[3..+8])
+  mut saved:U512 = 0
+  for i in 0..<8 { saved#[64*i..+64] = group.dpc[i] }
+  debugPC = saved
+  stopped = group.halted
+  halted = group.halted
+
+  // Both sources hold valid and payload until ready. Lock the selection
+  // across a miss. Lavender retains strict priority inside the bank.
+  if sba {
+    reg owner:U2:[ordering="old"] = 0
+    reg preferDebug:U1 = 0
+    if inReset != 0 { owner = 0 }
+    elif owner == 0 {
+      if ctl.request.valid != 0 and (preferDebug != 0 or group.gpu.valid == 0) { owner = 2 }
+      elif group.gpu.valid != 0 { owner = 1 }
+    } elif group.result.ready != 0 {
+      preferDebug = U1(owner == 1)
+      owner = 0
+    }
+    tap = if owner == 1 { group.gpu } elif owner == 2 { ctl.request } else { port.quiet }
+    gpuReply = if owner == 1 { group.result } else { port.waiting }
+    completion = if inReset != 0 { (ready=1, bad=1, bits=0) }
+                 elif owner == 2 { group.result } else { port.waiting }
+  } else {
+    tap = group.gpu
+    gpuReply = group.result
+    completion = port.waiting
+  }
+  const bus = fabric<lines=lines>(
+    clock, reset=reset or inReset != 0, valid=group.valid, tx=group.tx, ready=group.ready,
+    reqReady, rspValid, rsp)
+  txr = bus.grant
+  rxv = bus.reply
+  rx = bus.rx
+  reqValid = bus.reqValid & running
+  req = bus.req
+  rspReady = bus.rspReady & running
+  pc = group.pc
+  commit = group.commit & running
+  trap = group.trap & running
+  retired = group.retired & enabled
+  exception = group.exception & enabled
+  fault = ctl.fault | ((group.fault | bus.fault) & running)
+}

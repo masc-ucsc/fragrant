@@ -1,0 +1,188 @@
+const bus = import("../jasmine/GardenBus.GardenBus")
+const tl = import("../jasmine/Link")
+
+// All ports deliberately reuse the same local source ID. The ROM labels
+// backing transactions by sequence number so stale hits are observable.
+pub mod Harness(clock:Clock, reset:Reset, valid:U9, ready:U9, address:U32, store:U1, stall:U1) ->
+    (grant:U9@[], reply:U9@[], data:U64@[], count:U8@[], fault:U1@[], hit:U1@[], miss:U1@[]) {
+  mut beat:tl.Packet = tl.idle
+  beat.target = 30
+  beat.ch = tl.A
+  beat.opcode = if store != 0 { 0 } else { 4 }
+  beat.tl_source = 5
+  beat.size = 3
+  beat.mask = 255
+  beat.addr = address
+  beat.data = 0xbeef
+  mut tx:[9]tl.Packet = nil
+  for i in 0..<9 { tx[i] = beat }
+  reg pending:U1 = 0
+  reg total:U8 = 0
+  reg response:tl.Packet = nil
+  reg failed:U1 = 0
+  const accept = U1(stall == 0 and pending == 0)
+  const b = bus<lines=2, base=0x1000, limit=0x2000>(
+    clock, reset, valid, ready, tx, reqReady=accept, rspValid=pending, rsp=response)
+  if b.reqValid != 0 and accept != 0 {
+    if b.req.target != 31 or b.req.tl_source != 5 or b.req.addr != address { failed = 1 }
+    if b.req.opcode == 0 and (b.req.data != 0xbeef or b.req.mask != 255) { failed = 1 }
+    mut answer:tl.Packet = tl.idle
+    answer.target = b.req.origin
+    answer.tl_source = b.req.tl_source
+    answer.ch = tl.D
+    answer.opcode = U1(b.req.opcode == 4)
+    answer.data = total + 1
+    response = answer
+    pending = 1
+    wrap total += 1
+  } elif pending != 0 and b.rspReady != 0 { pending = 0 }
+  if b.reply != 0 and b.rx.tl_source != 5 { failed = 1 }
+  // Register the bus events at the edge for the testbench's post-step reads.
+  reg admitted:U9 = 0
+  reg returned:U9 = 0
+  reg stalled:U9 = 0
+  reg payload:U64 = nil
+  reg reused:U1 = 0
+  reg fetched:U1 = 0
+  if stalled != 0 and (stalled != b.reply or b.rx.data != payload) { failed = 1 }
+  count = total
+  data = payload
+  grant = admitted
+  reply = returned
+  hit = reused
+  miss = fetched
+  admitted = b.grant
+  returned = b.reply & ready
+  stalled = b.reply & ~ready
+  payload = b.rx.data
+  reused = b.hit
+  fetched = b.miss
+  fault = b.fault | failed
+}
+
+test cache.sharing {
+  mut dut = Harness
+  mut waiting:U9 = 511
+  mut n:U4 = 0
+  mut hits:U8 = 0
+  mut misses:U8 = 0
+  tick 96 {
+    dut.reset = clock < 2
+    dut.store = 0
+    dut.valid = waiting
+    dut.ready = if clock%3 == 0 { 0 } else { 511 }
+    dut.address = 0x1000
+    dut.stall = U1(clock < 8)
+    step
+    if dut.grant != 0 {
+      assert(dut.grant == 1 << n, "rotate across all nine endpoints")
+      waiting = waiting ^ dut.grant
+    }
+    if dut.reply != 0 {
+      assert(dut.reply == 1 << n and dut.data == 1, "return data to the owner under stalls")
+      wrap n += 1
+    }
+    wrap hits += dut.hit
+    wrap misses += dut.miss
+  }
+  assert(n == 9 and waiting == 0 and dut.fault == 0)
+  assert(dut.count == 1 and hits == 8 and misses == 1, "one shared copy")
+}
+
+test cache.mapping {
+  mut dut = Harness
+  mut n:U8 = 0
+  mut sent:U1 = 0
+  tick 150 {
+    dut.reset = clock < 2
+    dut.valid = if sent == 0 and n < 14 { 1 << (n%9) } else { 0 }
+    dut.ready = 511
+    dut.store = U1(n == 3)
+    // Same word, adjacent sector, store, reload, tag collision, two bypasses
+    // above and below the mapped window, then confirm the prior tag survived.
+    dut.address = if n == 12 { 0x6ffffff8 } elif n == 13 { 0x70011000 }
+                  elif n == 1 { 0x1008 } elif n == 5 or n == 10 { 0x1080 }
+                  elif n == 6 or n == 7 { 0x2000 } elif n == 8 or n == 9 { 0xfc0 } else { 0x1000 }
+    dut.stall = U1(clock % 4 == 0)
+    step
+    if dut.grant != 0 { sent = 1 }
+    if dut.reply != 0 {
+      const expected = if n >= 12 { n - 1 } elif n == 0 or n == 2 { 1 } elif n == 10 { 5 } elif n == 11 { 10 }
+                       elif n == 1 { 2 } else { n }
+      assert(dut.data == expected, "correct word after replacement or bypass")
+      sent = 0
+      wrap n += 1
+    }
+  }
+  assert(n == 14 and dut.count == 12 and dut.fault == 0)
+}
+
+// Simultaneous application requests from two Gardens. Include requests that
+// straddle each edge so a per-beat check would leak a backing transaction.
+pub mod PrivateAccess(clock:Clock, reset:Reset, stall:U1, devices:U1) -> (done:Bool@[], failed:U1@[]) {
+  const addresses:[9]U32 = (0x70000000, 0x7000fff8, 0x70010000, 0x70010fff, 0x6ffffff8,
+                            0x70010ff8, 0x70000000, 0x70010000, 0x70010fc0)
+  const sizes:[9]U4 = (6, 3, 5, 0, 4, 4, 3, 3, 6)
+  const ops:[9]U4 = (4, 0, 4, 1, 4, 4, 0, 0, 4)
+  mut tx:[18]tl.Packet = nil
+  for i in 0..<18 {
+    tx[i] = tl.idle
+    tx[i].target = 30
+    tx[i].addr = if i < 9 { addresses[i%9] }
+                 elif devices != 0 and i == 9 { 0x61001000 }
+                 elif devices != 0 and i == 10 { 0x61001008 }
+                 elif devices != 0 and i == 13 { 0x60fffff8 }
+                 elif devices != 0 and i == 14 { 0x61001ff8 }
+                 elif i == 9 { 0x60000000 } elif i == 10 { 0x60001000 }
+                 elif i == 11 { 0x60010000 } elif i == 12 { 0x68000000 }
+                 elif i == 13 { 0x6000fff8 } elif i == 14 { 0x70fffff8 }
+                 elif i == 15 { 0x71000000 } elif i == 16 { 0x7100fff8 }
+                 else { 0x7100ffe0 }
+    tx[i].size = sizes[i%9]
+    tx[i].opcode = ops[i%9]
+    tx[i].mask = if i%9 == 3 { 128 } else { 255 }
+    tx[i].tl_source = i%9
+  }
+  reg waiting:U18 = 0x3ffff
+  reg owner:U18 = 0
+  reg remaining:U4 = 0
+  reg errors:U1 = 0
+  const b = bus<gardens=2, lines=2>(clock, reset, valid=waiting, tx, ready=if stall != 0 { 0 } else { 0x3ffff },
+    reqReady=1, rspValid=0, rsp=tl.idle)
+  if b.reqValid != 0 or b.rspReady != 0 or b.hit != 0 or b.miss != 0 { errors = 1 }
+  if b.grant != 0 {
+    if owner != 0 { errors = 1 }
+    waiting ^= b.grant
+    owner = b.grant
+    for i in 0..<18 {
+      if b.grant#[i] != 0 {
+        remaining = if sizes[i%9] == 6 { 8 } elif sizes[i%9] == 5 { 4 } elif sizes[i%9] == 4 { 2 } else { 1 }
+      }
+    }
+  }
+  if b.reply != 0 {
+    if b.reply != owner or b.rx.ch != tl.D or b.rx.denied == 0 or b.rx.data != 0 { errors = 1 }
+    for i in 0..<18 {
+      const read = U1(ops[i%9] == 4)
+      if b.reply#[i] != 0 and (b.rx.target != i%9 or b.rx.tl_source != i%9 or b.rx.size != sizes[i%9] or
+         b.rx.opcode != read or b.rx.corrupt != read) { errors = 1 }
+    }
+    if stall == 0 {
+      if remaining == 1 { owner = 0 }
+      wrap remaining -= 1
+    }
+  }
+  done = waiting == 0 and owner == 0 and b.fault != 0
+  failed = errors
+}
+
+test cache.sage {
+  mut dut = PrivateAccess
+  tick 520 {
+    dut.reset = clock%260 < 2
+    dut.stall = U1(clock%3 == 1)
+    dut.devices = U1(clock >= 260)
+    step
+    if clock%260 == 259 { assert(dut.done and dut.failed == 0, "deny all beats without reaching cache or backing memory") }
+  }
+}

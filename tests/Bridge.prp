@@ -1,0 +1,166 @@
+const mem = import("../mimosa/Memory")
+const tl = import("../jasmine/Link")
+const cache = import("../jasmine/SharedCache.SharedCache")
+const et = import("../mimosa/pyrope/minion_pkg")
+const array = import("../mimosa/pyrope/prim_rf_1r1w_diff_preview.prim_rf_1r1w_diff_preview")
+
+// A line fill and a two-half writeback, followed by a stalled instruction
+// fetch. Check the actual beat sequence independently of the cache.
+pub mod Bridge(clock:Clock, reset:Reset, stall:U1) ->
+    (done:U1@[], loads:U4@[], stores:U4@[], failed:U1@[]) {
+  reg phase:U4:[ordering="old"] = 0
+  reg readCount:U4 = 0
+  reg writeCount:U4 = 0
+  reg returning:U1 = 0
+  reg beat:U3 = 0
+  reg op:tl.Packet = nil
+  reg errors:U1 = 0
+  reg delay:U4:[ordering="old"] = 0
+  const load:mem.Miss = (id=3, source=1, wdata=0, opcode=1, address=0x80000000,
+                         data=0, size=6, qwen=0, subopcode=0)
+  mut half:U256 = 0
+  for i in 0..<4 { half#[i*64..+64] = if phase == 3 { 10+i } else { 14+i } }
+  const write:mem.Evict = (id=7, source=0, wdata=1, opcode=0, address=0x80000000,
+                           data=half, size=6, qwen=15, subopcode=0)
+  mut rx = tl.idle
+  rx.ch = tl.D
+  rx.tl_source = op.tl_source
+  rx.opcode = U1(op.opcode == 4)
+  rx.data = 10 + beat
+  const txr = U1(returning == 0 and stall == 0)
+  const rxv = returning & (stall ^ 1)
+  // Request a fetch during the split write. It must wait for both halves.
+  const port = mem.Memory(clock, reset, fetch=U1(phase == 4 or phase == 5), pc=0x80000104, flush=0,
+    loadValid=if phase == 0 { 4 } else { 0 }, load, writeValid=if phase == 3 or phase == 4 { 2 } else { 0 },
+    write, dataReady=stall ^ 1, txr, rxv, rx)
+  if phase == 0 and port.loadReady != 0 {
+    phase = 1
+  } elif port.dataValid != 0 and stall == 0 {
+    if phase != 1 and phase != 2 { errors = 1 }
+    if port.response.id != 3 or port.response.dest != 1 or port.response.opcode != 1 or port.response.size != 6 {
+      errors = 1
+    }
+    for i in 0..<4 {
+      if port.response.data#[i*64..+64] != (if phase == 1 { 10+i } else { 14+i }) { errors = 1 }
+    }
+    wrap phase += 1
+  } elif (phase == 3 or phase == 4) and port.writeReady != 0 {
+    wrap phase += 1
+  } elif phase == 5 and port.fetchReady != 0 {
+    delay = 4
+    phase = 6
+  } elif phase == 6 {
+    if delay == 1 {
+      if port.fetched == 0 or port.fetchFault != 0 { errors = 1 }
+      for i in 0..<4 {
+        if port.instruction#[i*64..+64] != 10+i { errors = 1 }
+      }
+      phase = 7
+    }
+    wrap delay -= 1
+  }
+  if port.fetched != 0 and delay != 1 { errors = 1 }
+  if txr != 0 and port.txv != 0 {
+    op = port.tx
+    returning = 1
+    beat = 0
+    if port.tx.opcode == 0 {
+      if port.tx.addr != 0x80000000 + writeCount*8 or port.tx.data != 10 + writeCount or port.tx.size != 3 {
+        errors = 1
+      }
+      wrap writeCount += 1
+    } elif port.tx.opcode == 4 {
+      if port.tx.size == 5 and writeCount != 8 { errors = 1 }
+      if port.tx.addr != (if port.tx.size == 6 { 0x80000000 } else { 0x80000100 }) { errors = 1 }
+      wrap readCount += 1
+    } else { errors = 1 }
+  } elif rxv != 0 and port.rxr != 0 {
+    if op.opcode == 0 or beat == (if op.size == 6 { 7 } else { 3 }) { returning = 0 }
+    wrap beat += 1
+  }
+  done = U1(phase == 7)
+  loads = readCount
+  stores = writeCount
+  failed = errors | port.fault
+}
+
+test bridge.lines {
+  mut dut = Bridge
+  tick 180 {
+    dut.reset = clock < 2
+    dut.stall = U1(clock%4 == 2)
+    step
+  }
+  assert(dut.done != 0 and dut.failed == 0)
+  assert(dut.loads == 2 and dut.stores == 8)
+}
+
+// A denied ROM fetch must complete at F5. A denied 64-byte SRAM fill must
+// return both ET-Link halves, even with backpressure between them.
+pub mod SageFault(clock:Clock, reset:Reset, stall:U1) -> (done:Bool@[], failed:U1@[]) {
+  reg phase:U3:[ordering="old"] = 0
+  reg errors:U1 = 0
+  const load:mem.Miss = (id=3, source=1, wdata=0, opcode=1, address=0x70000000,
+                         data=0, size=6, qwen=0, subopcode=0)
+  const write:mem.Evict = (id=0, source=0, wdata=0, opcode=0, address=0,
+                           data=0, size=0, qwen=0, subopcode=0)
+  wire txr:U1 = nil
+  wire rxv:U1 = nil
+  wire rx:tl.Packet = nil
+  const port = mem.Memory(clock, reset, fetch=U1(phase == 0), pc=0x70010000, flush=0,
+    loadValid=if phase == 2 { 4 } else { 0 }, load, writeValid=0, write,
+    dataReady=stall ^ 1, txr, rxv, rx)
+  const b = cache<lines=2>(clock, reset, valid=port.txv, beat=port.tx, ready=port.rxr,
+    reqReady=1, rspValid=0, rsp=tl.idle)
+  txr = b.accept
+  rxv = b.reply
+  rx = b.result
+  if b.reqValid != 0 { errors = 1 }
+  if phase == 0 and port.fetchReady != 0 {
+    phase = 1
+  } elif port.fetched != 0 {
+    if phase != 1 or port.fetchFault == 0 or port.instruction != 0 { errors = 1 }
+    phase = 2
+  } elif phase == 2 and port.loadReady != 0 {
+    phase = 3
+  } elif port.dataValid != 0 and stall == 0 {
+    if (phase != 3 and phase != 4) or port.response.opcode != et.EtLinkRspErr or
+       port.response.data != 0 or port.response.id != 3 { errors = 1 }
+    wrap phase += 1
+  }
+  done = phase == 5 and port.fault != 0
+  failed = errors
+}
+
+test bridge.sage {
+  mut dut = SageFault
+  tick 100 {
+    dut.reset = clock < 2
+    dut.stall = U1(clock%3 != 0)
+    step
+  }
+  assert(dut.done and dut.failed == 0, "Sage fetch and data faults reach the Minion")
+}
+
+// Preview the enable in F5, present two distinct instructions in F6,
+// then read them back at halfword offsets 0 and 2 after the fill.
+pub mod Preview(clock:Clock, reset:Reset, enable:U8, offset:U5) -> (word:U32@[]) {
+  reg fill:U8:[ordering="old"] = 0
+  reg line:U256:[ordering="old"] = 0
+  word = array(preview_clk_i=clock, rf_clk_i=clock, wr_data_en_1p_next_i=enable, rd_addr_i=offset,
+    wr_data_i=line, wr_addr_i=0, wr_en_i=fill)
+  fill = enable
+  line = if enable != 0 { 0x0021011300108093 } else { 0 }
+}
+
+test mimosa.preview {
+  mut dut = Preview
+  tick 9 {
+    dut.reset = clock < 2
+    dut.enable = if clock == 3 { 255 } else { 0 }
+    dut.offset = if clock == 5 { 0 } else { 2 }
+    step
+    if clock == 5 { assert(dut.word == 0x00108093) }
+    if clock >= 6 { assert(dut.word == 0x00210113) }
+  }
+}

@@ -1,0 +1,129 @@
+const boot = import("../sage/sim/BootROM.BootROM")
+const config = import("../sage/pyrope/RocketConfig.selected")
+const regions = import("../sage/pyrope/PhysicalMap")
+
+// Adapted from lhdsuite's scratchpad_geometry test. Store 64-bit values
+// above 2^32 so losing either the upper data bits or address bit 15 fails.
+pub mod Sage(clock:Clock, reset:Reset) -> (retired:Bool@[], trap:U1@[], pc:U64@[], cause:U64@[], address:U64@[]) {
+  cassert(config.xLen == 64 and config.useDataScratchpad)
+  cassert(config.dcacheSets*config.dcacheBlockBytes == 65536)
+  const program:[16]U32 = (
+    0x700000b7, // lui x1,0x70000   (SRAM base)
+    0x70010137, // lui x2,0x70010   (first byte of ROM)
+    0x700081b7, // lui x3,0x70008   (midpoint)
+    0x0010b023, // sd x1,0(x1)
+    0x0000b303, // ld x6,0(x1)
+    0x02131463, // bne x6,x1,fail
+    0x00909213, // slli x4,x1,9
+    0xfe41bc23, // sd x4,-8(x3)
+    0x01d20293, // addi x5,x4,29
+    0xfe513c23, // sd x5,-8(x2)
+    0xff81b303, // ld x6,-8(x3)
+    0x00431863, // bne x6,x4,fail
+    0xff813303, // ld x6,-8(x2)
+    0x00531463, // bne x6,x5,fail
+    0x00413023, // sd x4,0(x2)      (expected store access fault)
+    0x00100073, // fail: ebreak
+  )
+  const tile = boot<config>(clk=clock, rst=reset, program, successPC=0x70010000)
+  retired = tile.traceValid
+  trap = tile.trap
+  pc = tile.tracePC
+  cause = tile.cause
+  address = tile.trapValue
+}
+
+test sage.scratchpad {
+  mut dut = Sage
+  mut started = false
+  tick 200 {
+    dut.reset = clock < 4
+    step
+    if clock > 4 and dut.retired and !started {
+      assert(dut.pc == 0x70010000, "Sage must start in its private ROM")
+      started = true
+    }
+    if clock > 4 and dut.trap != 0 { break }
+  }
+  assert(started and dut.trap != 0 and dut.pc == 0x70010038, "all RV64 scratchpad loads must match")
+  assert(dut.cause == 7 and dut.address == 0x70010000, "a store past SRAM must fault on read-only ROM")
+}
+
+pub mod SageMap(address:U32) -> (
+  local:Bool@[0], mapped:U1@[0], read:U1@[0], write:U1@[0], execute:U1@[0],
+  effects:U1@[0], atomic:U1@[0], partial:U1@[0],
+) {
+  local = regions.dtim<SETS=config.dcacheSets, BLOCK=config.dcacheBlockBytes>(address)
+  const region = regions.attributes<SETS=config.dcacheSets, BLOCK=config.dcacheBlockBytes,
+      SCRATCH=config.useDataScratchpad, IO_ONLY=config.useAtomicsOnlyForIO>(address, debug=0)
+  mapped = region.mapped
+  read = region.read
+  write = region.write
+  execute = region.execute
+  effects = region.effects
+  atomic = region.atomic
+  partial = region.partial
+}
+
+test sage.map {
+  mut dut = SageMap
+  dut.address = 0x10040
+  step
+  assert(dut.mapped == 0, "the old Rocket boot address is free for Fragrant")
+  for a in (0x6fffffff, 0x70011000, 0x7fffffff) {
+    dut.address = a
+    step
+    assert(!dut.local and dut.effects != 0 and dut.write != 0, "surrounding I/O stays external")
+  }
+  for a in (0x70000000, 0x7000ffff) {
+    dut.address = a
+    step
+    assert(dut.local and dut.read != 0 and dut.write != 0 and dut.effects == 0, "private SRAM")
+  }
+  for a in (0x70010000, 0x70010fff) {
+    dut.address = a
+    step
+    assert(!dut.local and dut.read != 0 and dut.execute != 0 and dut.effects == 0, "executable ROM")
+    assert(dut.write == 0 and dut.partial == 0 and dut.atomic == 0, "no writes to ROM")
+  }
+  for a in (0x80000000, 0x8000ffff, 0x80010000) {
+    dut.address = a
+    step
+    assert(!dut.local and dut.read != 0 and dut.write != 0 and dut.effects == 0, "application DRAM")
+  }
+}
+
+// Store each base address at itself. The second store must leave private SRAM intact.
+pub mod SageDRAM(clock:Clock, reset:Reset) -> (success:Bool@[], trap:U1@[], bad:Bool@[]) {
+  const program:[16]U32 = (
+    0x700000b7, // lui x1,0x70000
+    0x00100113, // li x2,1
+    0x01f11113, // slli x2,x2,31   (zero-extended DRAM base)
+    0x0010b023, // sd x1,0(x1)
+    0x00213023, // sd x2,0(x2)
+    0x0000b183, // ld x3,0(x1)
+    0x00013203, // ld x4,0(x2)
+    0x00119663, // bne x3,x1,fail
+    0x00221463, // bne x4,x2,fail
+    0x0000006f, // success: j success
+    0x00100073, // fail: ebreak
+    0, 0, 0, 0, 0,
+  )
+  const tile = boot<config>(clk=clock, rst=reset, program, successPC=0x70010024)
+  success = tile.success
+  trap = tile.trap
+  bad = tile.badFetch
+}
+
+test sage.dram {
+  mut dut = SageDRAM
+  tick 200 {
+    dut.reset = clock < 4
+    step
+    if clock > 4 {
+      assert(!dut.bad and dut.trap == 0, "unexpected TileLink transaction or trap")
+      if dut.success { break }
+    }
+  }
+  assert(dut.success, "application DRAM and private SRAM must retain distinct values")
+}

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2t-coherence · One coherent Garden L2</title>
+<link rel="stylesheet" href="../docs/guide.css">
+</head>
+<body>
+<nav aria-label="Project"><a class="brand" href="index.html">← Fragrant TODO</a>
+<a href="../docs/memory.html">Memory</a><a href="../docs/mimosa.html#handoff">Minion handoff</a></nav>
+<main>
+<h1><strong class="tag test">2t-coherence</strong> One coherent Garden L2</h1>
+<p class="lead">A speculative Lavender load can hit a stale private copy while Smol owns newer bytes. Extend the existing permission checks to the executing pipeline, including hits, replays and killed requests.</p>
+
+<h2>Depends on</h2>
+<p>Start with the existing cache fixture. The final race tests need <a href="2t-smol.html#D">both Smol pipelines in Managed</a>.</p>
+
+<h2>Subtasks — pending</h2>
+<ul class="subtasks">
+<li id="C"><strong>C — Validate speculative hits.</strong>
+  <ul><li>Connect <a href="../soc/L1Fabric.prp">L1Fabric</a> to the live <a href="../soc/Performance.prp">Lavender path</a>. Replay a conflicting load before retirement. Release permissions on squash, fault or retry.</li>
+  <li>Keep strict Lavender priority on new requests. An accepted transaction retains its grant. Permit the writebacks and fills needed to finish a pending probe.</li></ul></li>
+<li id="D"><strong>D — Serialize every ownership transition.</strong>
+  <ul><li>Recall dirty Smol data on L2 replacement and external probes. Wait for the data and acknowledgements before reusing a line. Exercise errors during writeback.</li>
+  <li>Order LR/SC, AMOs and masked DMA writes against both write-back caches. Check reservation loss, instruction invalidation and unchanged neighboring bytes.</li></ul></li>
+<li id="E"><strong>E — Test the software boundary.</strong>
+  <ul><li>Keep all eight Minion L1s outside the directory. Execute a producer flush and wait, then evict any stale consumer copy before reading. Race maintenance with a delayed DMA completion.</li></ul></li>
+</ul>
+
+<h2>Subtasks — landed</h2>
+<ul class="subtasks">
+<li id="A"><strong>A — Local directory.</strong> <a href="../soc/L1Directory.prp">L1Directory</a> tracks two possible sharers and a dirty owner per line.</li>
+<li id="B"><strong>B — Cache and DMA fixture.</strong> <a href="../tests/SmolCaches.prp.in">SmolCaches</a> drives host traffic and DMA. <a href="../formal/L1Directory.verify.prp">Directory properties</a> cover selected transitions.</li>
+</ul>
+<h2>Completion check</h2>
+<p>Extend <code>make Ownership Shared MinionISA smol-caches formal</code>. Start a word at 40, let Smol store 41 privately, then have Lavender load it and atomically increment it. DMA must observe 42 before its own update. Repeat with eviction, rollback and stalls. Check eventual drain once Lavender yields. Continuous strict priority has no starvation bound.</p>
+</main>
+</body>
+</html>

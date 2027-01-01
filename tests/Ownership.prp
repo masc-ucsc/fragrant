@@ -1,0 +1,151 @@
+const fabric = import("../soc/L1Fabric.L1Fabric")
+const directory = import("../soc/L1Directory.L1Directory")
+
+// Sample the signals that the caches saw on the edge. Exercise delayed
+// probe responses independently of the large external cache test.
+pub mod Model(clock:Clock, reset:Reset, valid:U4, write:U4, complete:U4, advance:U1,
+  ack:U2, dropAck:U1, other:U1, high:U1, fail:U1) -> (
+  grants:U4@[], pending:U2@[], keep:U1@[], release:U2@[], revoke:U1@[],
+  invalidate:U1@[], denied:U4@[],
+) {
+  const base = 0x2000000
+  const dma = base + other + (high << 40)
+  const keys = (dma << 174) | (base << 116) | (base << 58) | base
+  const dir = directory<words=32>(clock, reset, advance, valid, write, keys, complete,
+    oxAck=ack, dropAck, fault=fail)
+  reg sampled:U15:[ordering="old"] = 0
+  sampled = dir.grant | (dir.oxReq << 4) | (dir.oxKeep << 6) | (dir.oxRel << 7) |
+    (dir.drop.valid << 9) | (dir.invalidate << 10) | (dir.denied << 11)
+  grants = sampled#[0..+4]
+  pending = sampled#[4..+2]
+  keep = sampled#[6]
+  release = sampled#[7..+2]
+  revoke = sampled#[9]
+  invalidate = sampled#[10]
+  denied = sampled#[11..+4]
+}
+
+test ownership.handshakes {
+  mut d = Model
+  tick 42 {
+    d.reset = clock < 2
+    d.valid = if clock <= 4 { 15 } elif clock <= 7 { 2 } elif clock <= 10 { 4 }
+              elif clock <= 19 { 8 } elif clock <= 26 { 2 } elif clock <= 29 { 8 }
+              elif clock <= 33 { 4 } elif clock <= 38 { 1 } else { 8 }
+    d.write = if clock >= 11 and clock <= 19 { 8 } elif clock >= 20 and clock <= 26 { 2 }
+              elif clock >= 34 and clock <= 38 { 1 } else { 0 }
+    d.complete = if clock == 4 or clock == 38 { 1 } elif clock == 7 or clock == 17 or clock == 26 { 2 }
+                 elif clock == 10 or clock == 33 { 4 } elif clock == 19 or clock == 29 { 8 } else { 0 }
+    d.advance = U1(clock%2 == 0)
+    d.ack = if clock == 13 or clock == 36 { 3 } elif clock == 14 { 2 }
+            elif clock == 16 or clock == 32 { 1 } else { 0 }
+    d.dropAck = U1(clock == 25)
+    d.other = U1(clock >= 27 and clock <= 29)
+    d.high = U1(clock >= 39)
+    d.fail = 0
+    step
+    if clock == 4 { assert(d.grants == 1, "Lavender wins simultaneous requests") }
+    if clock == 13 or clock == 14 { assert(d.pending == 3 and d.keep == 0, "both copies must flush") }
+    if clock == 15 or clock == 16 { assert(d.pending == 1, "independent acknowledgements") }
+    if clock >= 17 and clock <= 19 { assert(d.grants == 8 and d.release == 0, "hold until DMA completes") }
+    if clock == 20 or clock == 40 { assert(d.release == 3, "release both copies on one Smol edge") }
+    else { assert(d.release == 0) }
+    if clock >= 23 and clock <= 25 { assert(d.revoke == 1 and d.grants == 0, "wait for Lavender L1s") }
+    if clock == 26 { assert(d.grants == 2 and d.revoke == 0) }
+    if clock == 29 { assert(d.grants == 8 and d.pending == 0, "other line unaffected") }
+    if clock == 32 { assert(d.pending == 1 and d.keep == 1, "clean a dirty owner before sharing") }
+    if clock == 36 { assert(d.pending == 3 and d.keep == 0, "both readers retained their copies") }
+    if clock == 41 { assert(d.denied == 8 and d.grants == 0, "high addresses cannot alias") }
+    if clock == 14 or clock == 24 or clock == 36 { assert(d.invalidate == 1, "one I-cache probe per store") }
+    else { assert(d.invalidate == 0) }
+  }
+}
+
+// While a DMA read waits on the dirty owner, both Smol back-side ports
+// can offer a request. Hold a stalled writeback and route a failing
+// completion only to the cache that owns the tap.
+pub mod Backpressure(clock:Clock, reset:Reset) ->
+  (clean:U1@[], stable:U1@[], returned:U2@[], blocked:U1@[], bad:U1@[]) {
+  reg t:U5:[ordering="old"] = 0
+  reg held:U1 = 0
+  reg seen:U1 = 0
+  reg issue:U1 = 0
+  reg count:U3 = 0
+  reg replies:U2 = 0
+  wrap t += 1
+  const k = 0x2000000
+  const hub = fabric<words=32>(clock, reset,
+    lavender=(valid=0, write=0, key=k),
+    smol0=(valid=U1(t < 4), write=1, key=k),
+    smol1=(valid=0, write=0, key=k),
+    complete=U3(t == 3) << 1,
+    dma=(valid=U1(t >= 4), write=0, key=k, mask=0, bits=0),
+    left=(valid=U1(t >= 7 and t <= 11), key=k, write=1, mask=255, bits=42),
+    right=(valid=U1(t >= 8), key=k+1, write=0, mask=0, bits=0),
+    reply=(ready=U1(t == 11), bad=U1(t == 11), bits=0),
+    oxAck=0, dropAck=1)
+  if hub.oxReq == 1 and hub.oxKeep == 1 { seen = 1 }
+  if hub.dmaReply.ready != 0 or hub.oxRel != 0 { issue = 1 }
+  if t >= 8 and t <= 11 {
+    if hub.tap.valid == 0 or hub.tap.key != k or hub.tap.write == 0 or hub.tap.bits != 42 { issue = 1 }
+    wrap count += 1
+  }
+  if hub.leftReply.ready != 0 and hub.leftReply.bad != 0 { replies#[0] = 1 }
+  if hub.rightReply.ready != 0 { replies#[1] = 1 }
+  if t > 11 and (hub.tap.valid != 0 or hub.fault == 0) { issue = 1 }
+  if count == 4 { held = 1 }
+  clean = seen
+  stable = held
+  returned = replies
+  blocked = hub.fault
+  bad = issue
+}
+
+test ownership.backpressure {
+  mut d = Backpressure
+  tick 22 {
+    d.reset = clock < 3
+    step
+  }
+  assert(d.clean == 1 and d.stable == 1 and d.bad == 0)
+  assert(d.returned == 1 and d.blocked == 1, "preserve ownership on failed writeback")
+}
+
+// Sweep all lanes of the first and last directory rows. The two rows
+// have opposite dirty owners. A DMA read cleans each owner, then a
+// Lavender store must still flush that same clean copy.
+pub mod Rows(clock:Clock, reset:Reset, advance:U1) -> (done:U1@[], failed:U1@[]) {
+  reg n:U7:[ordering="old"] = 0
+  reg error:U1 = 0
+  reg seen:U2:[ordering="old"] = 0
+  const round = n >> 5
+  const key = 0x2000000 + (if n#[4] != 0 { 2032 } else { 0 }) + n#[0..+4]
+  const owner:U2 = if n#[4] == n#[0] { 1 } else { 2 }
+  const valid:U4 = if round == 0 { owner << 1 } elif round == 1 { 8 } elif round == 2 { 1 } else { 0 }
+  const dir = directory(clock, reset, advance, valid, write=if round == 1 { 0 } else { valid },
+    keys=(key << 174) | (key << 116) | (key << 58) | key, complete=valid,
+    oxAck=3, dropAck=1)
+  if dir.denied != 0 { error = 1 }
+  if dir.oxReq != 0 and advance != 0 {
+    if dir.oxReq != owner or dir.oxKeep != U1(round == 1) or seen != 0 { error = 1 }
+    seen = dir.oxReq
+  }
+  if dir.grant != 0 {
+    if dir.grant != valid or seen != (if round == 0 { 0 } else { owner }) { error = 1 }
+    seen = 0
+    wrap n += 1
+  }
+  done = U1(n == 96)
+  failed = error
+}
+
+test ownership.rows {
+  mut d = Rows
+  tick 1000 {
+    d.reset = clock < 3
+    d.advance = U1(clock%2 == 0)
+    step
+    if d.done != 0 { break }
+  }
+  assert(d.done != 0 and d.failed == 0, "no loss of adjacent ownership bits or alias across rows")
+}

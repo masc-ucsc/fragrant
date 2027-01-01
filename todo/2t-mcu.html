@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2t-mcu · Local I/O and worker wake</title>
+<link rel="stylesheet" href="../docs/guide.css">
+</head>
+<body>
+<nav aria-label="Project"><a class="brand" href="index.html">← Fragrant TODO</a>
+<a href="../docs/mcu.html">Application MCU</a><a href="../soc/LOW_POWER.md">Low-power design</a></nav>
+<main>
+<h1><strong class="tag test">2t-mcu</strong> Local I/O and worker wake</h1>
+<p class="lead">Keep a local control loop running while the Garden sleeps. When a sample needs more compute, let Sage authorize one worker and return the result to the MCU.</p>
+<h2>Depends on</h2>
+<p>Start the timer and service protocol with the existing test firmware. A fast Smol-only wake needs <a href="2t-smol.html#D">independent release</a> and <a href="2t-suspend.html#D">short idle</a>.</p>
+<h2>Subtasks — pending</h2>
+<ul class="subtasks">
+<li id="C"><strong>C — Keep local devices available.</strong>
+  <ul><li>Add a timer and watchdog on the <a href="../soc/MMIO.prp">MCU expansion port</a>. Exercise timer and GPIO wake with the Garden stopped. Use the same request and reply rules for future UART and I²C pages.</li>
+  <li>Keep direct access within MCU SRAM and authorized MMIO. Use Sage for outside services. Restart the MCU after its image is verified even when Sage is still recovering a task.</li></ul></li>
+<li id="D"><strong>D — Complete an actual service.</strong>
+  <ul><li>Have the MCU provide a sample and a performance range. Sage selects a worker under the current power limit. Distinguish admission, first retirement, service readiness and a tagged result.</li>
+  <li>Bound waiting in firmware and keep a local fallback. Reconcile pending work after a Sage reset. Reject stale results, duplicate replies and responses to a timed-out job.</li></ul></li>
+</ul>
+<h2>Subtasks — landed</h2>
+<ul class="subtasks">
+<li id="A"><strong>A — Local execution.</strong> <a href="../mcu/MCU.prp">MCU</a> runs from a separate 64 KiB SRAM with 32 GPIOs and its own entry point.</li>
+<li id="B"><strong>B — Admission policy.</strong> <a href="../soc/Work.prp">Work</a> tracks mailbox ownership. <a href="../tests/Managed.prp">Managed</a> exercises power limits, grants and denials with workers running loops.</li>
+</ul>
+<h2>Completion check</h2>
+<p>Extend <code>make MCU managed-boot</code>. Service a timer while the Garden sleeps, wake one worker, verify exactly one computed result and keep unrelated workers asleep. Repeat with a full mailbox, a denied request, stalled DMA and a wake during shutdown. Report each wake interval separately.</p>
+</main>
+</body>
+</html>

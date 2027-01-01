@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2t-directory · Coherence across Gardens</title>
+<link rel="stylesheet" href="../docs/guide.css">
+</head>
+<body>
+<nav aria-label="Project"><a class="brand" href="index.html">← Fragrant TODO</a>
+<a href="../docs/jasmine.html#scale">Chip sizes</a><a href="../docs/memory.html">Local coherence</a></nav>
+<main>
+<h1><strong class="tag test">2t-directory</strong> Coherence across Gardens</h1>
+<p class="lead">After the single Garden works, give each Garden its own L2. Map each physical cache line to one directory home that can find its latest data even when the home Garden’s CPUs sleep.</p>
+<h2>Depends on</h2>
+<ul>
+<li><a href="2t-coherence.html#D">Local recalls</a> must reach a dirty private owner before an L2 can answer another Garden.</li>
+<li><a href="2t-memory.html#B">Full physical addresses</a> identify the home and line without aliasing.</li>
+<li><a href="2t-clocks.html">Clock crossings</a> carry probes, data and acknowledgements between independently clocked Gardens.</li>
+</ul>
+<h2>Subtasks — pending</h2>
+<ul class="subtasks">
+<li id="B"><strong>B — Build the two-Garden path first.</strong>
+  <ul><li>Instantiate a local L2 at each <a href="../soc/Cluster.prp">Cluster</a>. The current <a href="../soc/Home.prp">Home</a> assumes a single exclusive client. Evaluate the existing <a href="../lavender/performance/cache/pyrope/ChiHome.prp">ChiHome</a> and <a href="../lavender/performance/cache/pyrope/ChiNetwork.prp">ChiNetwork</a> interfaces for reuse.</li>
+  <li>Specify the physical line bits that select a directory slice for 1, 2, 4 and 16 Gardens. Preserve the full tag and unique requester identity when local transaction IDs repeat.</li></ul></li>
+<li id="C"><strong>C — Track inter-Garden ownership.</strong>
+  <ul><li>Track sharers and dirty ownership per L2. Send directed probes and collect data and acknowledgements before granting a conflicting request. Route coherent DMA and Sage accesses through the same home.</li>
+  <li>Keep homes reachable when cores stop. Drain an L2 before it goes offline, preserving directory state needed by other Gardens. Leave private Minion maintenance to software.</li></ul></li>
+<li id="D"><strong>D — Scale the checks.</strong>
+  <ul><li>Race ownership transfers, eviction, DMA and a sleeping home. Verify one writer, current data, correct response routing and progress under finite contention. Exercise address distribution and repeated local IDs at all supported sizes.</li></ul></li>
+</ul>
+<h2>Subtasks — landed</h2>
+<ul class="subtasks">
+<li id="A"><strong>A — Comparison path.</strong> <a href="../soc/Chip.prp">Chip</a> forwards remote L1 traffic to Garden 0’s L2. <a href="../tests/Chip.prp">Chip</a> boots two Gardens and <a href="../tests/Network.prp">Network</a> checks routing at all four sizes.</li>
+</ul>
+<h2>Completion check</h2>
+<p>Keep <code>make chip-boot Network</code> as the shared-L2 baseline. In a separate test with two active L2s, cache the same word in both Gardens, transfer write ownership twice, then read through DMA while the home CPUs are stopped. Check the returned word and all invalidations before scaling to four and sixteen Gardens.</p>
+</main>
+</body>
+</html>

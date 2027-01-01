@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2t-timing · Garden timing at 250 ps</title>
+<link rel="stylesheet" href="../docs/guide.css">
+</head>
+<body>
+<nav aria-label="Project"><a class="brand" href="index.html">← Fragrant TODO</a>
+<a href="../docs/lavender-perf.html#pipeline">Profiles</a><a href="../docs/verification.html#next">Validation</a></nav>
+<main>
+<h1><strong class="tag test">2t-timing</strong> Garden timing at 250 ps</h1>
+<p class="lead">Find which paths limit the 4 GHz Garden goal on lhdfake2n. The recorded 267.3 ps result covers the standalone local fabric before placement. CPU and cache paths still need measurement.</p>
+<h2>Depends on</h2>
+<p>None for block measurements. The final integrated run needs <a href="2t-smol.html#D">both Smol slots</a> and the <a href="2t-clocks.html">clock definitions</a>.</p>
+<h2>Subtasks — pending</h2>
+<ul class="subtasks">
+<li id="B"><strong>B — Reproduce the baseline.</strong>
+  <ul><li>Use <a href="../tools/synth.py">LiveHD synthesis</a> with the same sized library, memory policy and clock target. Report worst path, setup slack, timing coverage, cell area and memory assumptions per block.</li>
+  <li>Measure the Minion, Lavender, local directory and joined Garden. Use <code>cfg.standard</code> for the performance result. Label any small-profile debugging separately.</li></ul></li>
+<li id="C"><strong>C — Shorten the limiting paths.</strong>
+  <ul><li>Inspect directory row selection, probe decisions and return routing before changing pipeline boundaries. Recheck backpressure, writeback progress, arbitration priority and load replay after each change.</li>
+  <li>Constrain the actual clock and enable relationships. Audit any multicycle exception against both launching and capturing registers. Include the paths crossing the CPU and cache boundaries.</li></ul></li>
+</ul>
+<h2>Subtasks — landed</h2>
+<ul class="subtasks">
+<li id="A"><strong>A — Packed directory rows.</strong> The <a href="../soc/MANAGED.md#local-l1-coherence">recorded comparison</a> reduced the standalone estimate from 337.2 ps to 267.3 ps, leaving a 17.3 ps miss.</li>
+</ul>
+<h2>Completion check</h2>
+<pre><code>make synth DESIGN=l1fabric TECH=lhdfake2n PERIOD_PS=250
+make synth DESIGN=minion TECH=lhdfake2n PERIOD_PS=250
+make synth DESIGN=performance TECH=lhdfake2n PERIOD_PS=250
+make synth DESIGN=garden TECH=lhdfake2n PERIOD_PS=250</code></pre>
+<p>Require passing functional checks and nonnegative setup slack across the intended 250 ps paths with no unexplained unconstrained endpoints. Report the implementation stage for every number. Keep netlists, logs and timing reports under <code>build/</code>.</p>
+</main>
+</body>
+</html>

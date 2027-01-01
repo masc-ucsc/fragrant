@@ -1,0 +1,72 @@
+const cfg  = import("../../common/pyrope/XSConfig")
+const line = import("Line")
+
+// Line port for a requester outside the core. Hold a request stable until
+// ready. A write updates the bytes in mask. A read ignores mask and bits.
+pub type Request = (valid:U1, write:U1, key:line.Key, mask:U64, bits:U512)
+pub type Reply   = (ready:U1, bad:U1, bits:U512)
+pub const waiting:Reply = (bits=0, bad=0, ready=0)
+pub const quiet:Request = (bits=0, key=0, mask=0, valid=0, write=0)
+
+// The performance core owns every shared resource. SharedL2 admits a tap
+// read to a bank only when the core has nothing for it, and a tap write
+// waits for an edge without a core store. The priority is strict, so a
+// core that never leaves a gap can hold the tap off indefinitely.
+//
+// The tap keeps one line, valid only while the L2 holds the same bytes.
+// Core stores, L2 victims and probes all revoke it. The L1D writes through,
+// so an L2 copy is always current. A write drops the L1D copy on one edge
+// and stores on the next. The L1D cannot hit or refill that line on either
+// edge, so no core store can merge with bytes that the tap replaces.
+pub mod L2Tap<C=cfg.standard, words=512>(
+  clock:Clock,
+  dropping:U1,
+  fill:line.Block,
+  locked:line.Query,
+  permitted:U1,
+  probe:line.Query,
+  request:Request,
+  reset:Reset,
+  room:U1,
+  run:U1,
+  store:line.Block,
+  victims:[C.l2Banks]line.Query,
+) -> (drop:line.Query@[], read:line.Query@[], reply:Reply@[], upgrade:line.Query@[], write:line.Block@[]) {
+  reg saved:line.Block:[reset_pin=reset] = line.empty
+  reg armed:U1:[reset_pin=reset]         = 0
+  const copy   = saved
+  const ready  = armed
+  const key    = request.key
+  const inside = (key - (C.resetVector >> 6))#[0..+58] < words/8
+  const active = run != 0 and request.valid != 0 and inside
+  const held   = copy.valid != 0 and copy.key == key
+  read    = (key=key, valid=U1(active and !held))
+  upgrade = (key=key, valid=U1(active and request.write != 0))
+
+  // LR/SC forward progress also applies to writers outside the core.
+  const reserved = locked.valid != 0 and locked.key == key
+  const permit = active and held and request.write != 0 and permitted != 0 and room != 0 and store.valid == 0 and probe.valid == 0 and !reserved
+  const commit = permit and ready != 0
+  const merged = copy.bits ^ ((copy.bits ^ request.bits) & line.enables<N=64>(lanes=request.mask))
+  const full = request.mask == (1 << 64) - 1
+  const poison = copy.corrupt & U1(!full)
+  write = (bits=merged, corrupt=poison, key=key, valid=U1(commit))
+  drop  = (key=key, valid=U1(permit and !commit and dropping == 0))
+  armed = drop.valid
+
+  const refused = run != 0 and request.valid != 0 and !inside
+  const loaded  = active and held and request.write == 0
+  reply = (bad=U1(refused) | (U1(loaded) & copy.corrupt), bits=copy.bits, ready=U1(refused or loaded or commit))
+
+  mut revoked = (store.valid != 0 and store.key == copy.key) or (probe.valid != 0 and probe.key == copy.key)
+  for i in 0..<C.l2Banks {
+    revoked = revoked or (victims[i].valid != 0 and victims[i].key == copy.key)
+  }
+  if read.valid != 0 and fill.valid != 0 and fill.key == key {
+    saved = fill
+  } elif commit {
+    saved = (bits=merged, corrupt=poison, key=key, valid=1)
+  } elif revoked {
+    saved.valid = 0
+  }
+}

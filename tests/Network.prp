@@ -1,0 +1,143 @@
+const link = import("../lavender/performance/cache/pyrope/L1Link.L1Link")
+const line = import("../lavender/performance/cache/pyrope/Line")
+const network = import("../jasmine/Network.Network")
+const bus = import("../jasmine/GardenBus.GardenBus")
+const port = import("../lavender/performance/cache/pyrope/L2Tap")
+const tl = import("../jasmine/Link")
+
+// Contend on the L2 port and the backing fabric at the same time. Keep
+// the local source ID identical, including across the two beats of a Get.
+pub mod Traffic<gardens=2>(clock:Clock, reset:Reset, stall:U1) -> (done:U1@[], failed:U1@[]) {
+  reg errors:U1 = 0
+  reg cores:Unsigned(bits=gardens) = (1 << gardens) - 2
+  reg minions:Unsigned(bits=gardens) = (1 << gardens) - 1
+  mut cpu:[gardens]port.Request = nil
+  mut gpu:[gardens]port.Request = nil
+  for g in 0..<gardens {
+    cpu[g] = (valid=cores#[g], write=1, key=g, mask=255, bits=g + 100)
+    gpu[g] = (valid=minions#[g], write=0, key=g, mask=0, bits=0)
+  }
+  wire accepted:U1 = nil
+  const net = network<gardens=gardens>(clock, reset, cpu, gpu, result=(ready=accepted, bits=0, bad=0))
+  const req = net.request
+  accepted = req.valid & (stall ^ 1)
+  reg held:port.Request = port.quiet
+  if held.valid != 0 and (req.valid == 0 or held.key != req.key or held.write != req.write or held.bits != req.bits) {
+    errors = 1
+  }
+  held = if stall != 0 { req } else { port.quiet }
+  if accepted != 0 {
+    const target = (1 << req.key#[0..+4])#[0..+gardens]
+    if req.key >= gardens or (net.cpuReady | net.gpuReady) != target { errors = 1 }
+    if req.write != 0 {
+      if net.cpuReady != target or (cores & target) == 0 or req.bits != req.key + 100 { errors = 1 }
+    } elif net.gpuReady != target or (minions & target) == 0 or (cores & target) != 0 { errors = 1 }
+  } elif (net.cpuReady | net.gpuReady) != 0 { errors = 1 }
+  cores ^= net.cpuReady
+  minions ^= net.gpuReady
+
+  comptime const ports = 9*gardens
+  reg waiting:Unsigned(bits=ports) = (1 << ports) - 1
+  reg owner:Unsigned(bits=ports) = 0
+  reg served:Unsigned(bits=ports) = 0
+  reg beat:U1 = 0
+  reg pending:U1 = 0
+  reg response:tl.Packet = tl.idle
+  mut tx:[ports]tl.Packet = nil
+  for i in 0..<ports {
+    tx[i] = tl.idle
+    tx[i].addr = 0x80000000 + 16*i
+    tx[i].opcode = 4
+    tx[i].size = 4
+    tx[i].tl_source = 31
+  }
+  const ready = if stall != 0 { 0 } else { (1 << ports) - 1 }
+  const fabric = bus<gardens=gardens, lines=2>(clock, reset, valid=waiting, tx, ready,
+    reqReady=U1(stall == 0 and pending == 0), rspValid=pending, rsp=response)
+  if fabric.grant != 0 {
+    if owner != 0 or (fabric.grant & waiting) != fabric.grant { errors = 1 }
+    owner = fabric.grant
+    waiting ^= fabric.grant
+  }
+  if fabric.reqValid != 0 and stall == 0 and pending == 0 {
+    response.ch = tl.D
+    response.target = fabric.req.origin
+    response.tl_source = fabric.req.tl_source
+    response.opcode = 1
+    response.data = fabric.req.addr
+    pending = 1
+  } elif pending != 0 and fabric.rspReady != 0 { pending = 0 }
+  if fabric.reply != 0 {
+    if fabric.reply != owner or fabric.rx.tl_source != 31 { errors = 1 }
+    for i in 0..<ports {
+      if fabric.reply#[i] != 0 and (fabric.rx.target != i%9 or fabric.rx.data != 0x80000000 + 16*i + 8*beat) {
+        errors = 1
+      }
+    }
+    if stall == 0 {
+      if beat != 0 {
+        served |= owner
+        owner = 0
+      }
+      beat ^= 1
+    }
+  }
+  done = U1(cores == 0 and minions == 0 and served == (1 << ports) - 1)
+  failed = errors | fabric.fault
+}
+
+pub mod Sizes(clock:Clock, reset:Reset, stall:U1) -> (done:U4@[], failed:U1@[]) {
+  const one = Traffic<gardens=1>(clock, reset, stall)
+  const two = Traffic<gardens=2>(clock, reset, stall)
+  const four = Traffic<gardens=4>(clock, reset, stall)
+  const sixteen = Traffic<gardens=16>(clock, reset, stall)
+  done = one.done | (two.done << 1) | (four.done << 2) | (sixteen.done << 3)
+  failed = one.failed | two.failed | four.failed | sixteen.failed
+}
+
+test network.sizes {
+  mut dut = Sizes
+  tick 2400 {
+    dut.reset = clock < 3
+    dut.stall = U1(clock%5 == 1 or clock%7 == 2)
+    step
+    assert(dut.failed == 0, "stalled request or response routed to the wrong port")
+  }
+  assert(dut.done == 15, "all clients completed at every supported chip size")
+}
+
+// A write arrives during a D miss. Hold the returning fill until the
+// write completes, just as DCache does for a store merged into a refill.
+pub mod Refill(clock:Clock, reset:Reset, load:U1, store:U1, answer:U1, consume:U1) -> (
+  reading:U1@[], writing:U1@[], room:U1@[], filled:U1@[], fault:U1@[],
+) {
+  mut data:[1]line.Query = nil
+  data[0] = (key=1, valid=load)
+  const client = link(clock, reset, fetch=line.idle, data, store=(valid=store, key=2, corrupt=0, bits=123),
+    iGrant=0, dGrant=consume, reply=(ready=answer, bad=0, bits=456))
+  const req = client.request
+  reading = U1(req.valid != 0 and req.write == 0 and req.key == 1 and req.bits == 0)
+  writing = U1(req.valid != 0 and req.write != 0 and req.key == 2 and req.bits == 123)
+  room = client.storeRoom
+  filled = U1(client.dFill.valid != 0 and client.dFill.key == 1 and client.dFill.bits == 456)
+  fault = client.fault
+}
+
+test network.refill {
+  mut dut = Refill
+  tick 10 {
+    dut.reset = clock < 2
+    dut.load = U1(clock == 2)
+    dut.store = U1(clock == 3)
+    dut.answer = U1(clock == 5 or clock == 7)
+    dut.consume = U1(clock == 8)
+    step
+    if clock >= 2 {
+      assert(dut.fault == 0)
+      assert((dut.reading != 0) == (clock < 5))
+      assert((dut.writing != 0) == (clock >= 5 and clock < 7))
+      assert((dut.room == 0) == (clock >= 3 and clock < 7))
+      assert((dut.filled != 0) == (clock >= 5 and clock < 8))
+    }
+  }
+}

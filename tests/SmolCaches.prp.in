@@ -1,0 +1,234 @@
+const peers = import("SmolPeers.SmolPeers")
+const icache = import("rv_icache/rv_icache.rv_icache")
+const dcache = import("rv_dcache/rv_dcache.rv_dcache")
+const bridge = import("@ROOT@/soc/SmolPort.SmolPort")
+const port = import("@ROOT@/lavender/performance/cache/pyrope/L2Tap")
+const line = import("@ROOT@/lavender/performance/cache/pyrope/Line")
+const cfg = import("@ROOT@/lavender/performance/common/pyrope/XSConfig")
+const hierarchy = import("@ROOT@/lavender/performance/cache/pyrope/Hierarchy.Hierarchy")
+
+// Load a word into the real Lavender hierarchy. Read it through Smol's
+// D-cache, dirty it, then fetch through its I-cache. The shared L2 has
+// the old value until the external clean has written the D-cache line.
+pub mod Pair(clock:Clock, reset:Reset, run:U1, index:U9, start:U1) ->
+  (done:U1@[], failed:U1@[], progress:U3@[], writes:U1@[]) {
+  reg phase:U3:[ordering="old"] = 0
+  reg wrong:U1 = 0
+  reg stored:U1 = 0
+  wire accepted:U1 = nil
+  wire fill:U1 = nil
+  wire id:U4 = nil
+  wire beat:U2 = nil
+  wire last:U1 = nil
+  wire payload:U128 = nil
+  wire ack:U1 = nil
+  wire written:U4 = nil
+  wire clean:U1 = nil
+  wire address:U64 = nil
+  wire iData:U512 = nil
+  wire iAck:U1 = nil
+  wire response:port.Reply = nil
+  const read = U1(phase == 0 and start != 0)
+  const d = dcache(clk=clock, reset=U1(reset),
+    rd_req=read, rd_pa=0x80000000, rd_tag=3, rd_nc=0, rd_quiet=~read,
+    f_hint=0, f_req=0, f_pa=0, f_tag=0, f_cancel=0,
+    wr_req=U1(phase == 2), wr_pa=0x80000000, wr_data=0x1122334455667788, wr_mask=255,
+    wr_nc=0, cbo_req=0, cbo_zero=0, cbo_keep=0, ox_req=clean, ox_pa=address,
+    ox_keep=1, ox_rel=0, inv_req=0, cq_ready=accepted, cr_valid=fill, cr_slot=id,
+    cr_beat=beat, cr_last=last, cr_data=payload, cw_valid=ack, cw_slot=written)
+  const i = icache(clk=clock, reset=U1(reset),
+    rd_req=U1(phase == 3), rd_addr=0x80000000, rd_pa=0x80000000, rd_tag=0x10007,
+    inv_req=0, ep_bump=0, fill_hold=0, fill_cancel=0, pb_v=0, pb_pa=0,
+    l2_rdata=iData, l2_ack=iAck)
+  const b = bridge<words=512>(clock, reset, l2_req=i.l2_req, l2_addr=i.l2_addr,
+    ox_ack=d.ox_ack, cq_valid=d.cq_valid, cq_slot=d.cq_slot, cq_addr=d.cq_addr,
+    cq_we=d.cq_we, cq_wmask=d.cq_wmask, cq_wdata=d.cq_wdata, reply=response)
+  accepted = b.cq_ready
+  fill = b.cr_valid
+  id = b.cr_slot
+  beat = b.cr_beat
+  last = b.cr_last
+  payload = b.cr_data
+  ack = b.cw_valid
+  written = b.cw_slot
+  clean = b.ox_req
+  address = b.ox_pa
+  iData = b.l2_rdata
+  iAck = b.l2_ack
+  const C = cfg.params(sets=8, ways=2, iSets=8, iWays=2, l2Banks=2, l2Sets=8, l2Ways=2,
+    l2Misses=4, llcSets=2, llcClientSets=2, llcClientWays=4, llcWays=2, nMissEntries=4,
+    dPrefetch=1, iPrefetch=1, ramCycles=4, prefetch=false, loadPipelineWidth=2)
+  mut reads:[2]line.Read = nil
+  mut predicted:[2]line.Query = nil
+  for j in 0..<2 {
+    reads[j] = (address=0, age=0, covered=0, size=3, valid=0)
+    predicted[j] = line.idle
+  }
+  const l2 = hierarchy<C=C>(clock, reset, run, load=~run, slot=index, word=42,
+    mem=(address=0, command=0, compare=0, data=0, size=3, store=0), predicted,
+    update=line.noUpdate, reads, sample=reads, pc=0, fetchValid=0, serial=0,
+    enable=1, injectFault=0, probe=line.idle, tap=b.request)
+  response = l2.tapReply
+  if read != 0 and d.rd_ack != 0 { phase = 1 }
+  if phase == 1 and d.rd_valid != 0 {
+    if d.rd_data != 42 or d.rd_resp_tag != 3 { wrong = 1 }
+    phase = 2
+  }
+  if phase == 2 and d.wr_room != 0 { phase = 3 }
+  if phase == 3 and i.rd_ack != 0 { phase = 4 }
+  if phase == 4 and i.rd_valid != 0 {
+    if i.rd_data#[0..+64] != 0x1122334455667788 or i.rd_resp_tag != 0x10007 { wrong = 1 }
+    phase = 5
+  }
+  if b.cw_valid != 0 { stored = 1 }
+  done = U1(phase == 5)
+  failed = U1(wrong != 0 or b.fault != 0 or i.err != 0 or d.err != 0)
+  writes = stored
+  progress = phase
+}
+
+test smol.caches {
+  mut d = Pair
+  tick 1500 {
+    d.reset = clock < 8
+    d.run = U1(clock >= 520)
+    d.index = (clock - 8)#[0..+9]
+    d.start = U1(clock >= 600)
+    step
+    if clock >= 600 { assert(d.failed == 0, "cache, tag or data error") }
+    if d.done != 0 { break }
+  }
+  assert(d.progress == 5 and d.writes == 1, "Smol I-cache saw the dirty D-cache line via Lavender L2")
+}
+
+// Access the same physical line through the actual serial Lavender L1D,
+// two external Smol write-back D-caches, an I-cache and a DMA master.
+pub mod Sharing(clock:Clock, reset:Reset, run:U1, index:U9, start:U1, advance:U1) ->
+  (failed:U1@[], progress:U5@[], writes:U8@[], cleans:U8@[], flushes:U8@[], fetched:U8@[]) {
+  reg phase:U5:[ordering="old"] = 0
+  reg wrong:U1 = 0
+  reg stores:U8:[ordering="old"] = 0
+  reg retained:U8 = 0
+  reg dropped:U8 = 0
+  reg fetches:U8 = 0
+  // 0 Lavender, 1 and 2 Smol, 3 DMA, 4 instruction fetch.
+  // First read the same line into both private caches. Then alternate
+  // local hit stores, peer reads, DMA, code fetches and Lavender requests.
+  // Finish with two independent write-allocate misses and cross-reads.
+  const ids:[30]U3 = (0,1,2,1,1,1,2,1,3,4,1,4,2,0,2,3,2,1,0,2,1,1,0,3,1,2,2,0,3,1)
+  const client = ids[if phase < 30 { phase } else { 0 }]
+  const active = start != 0 and phase < 30
+  const store = U1(phase == 3 or phase == 4 or phase == 7 or phase == 10 or
+                   phase == 12 or phase == 14 or phase == 15 or phase == 18 or phase == 21 or
+                   phase == 24 or phase == 25)
+  const payload = if phase == 4 { 0xaa00 } elif phase == 14 { 0x1122334455667788 }
+                  elif phase == 15 { 0xbb } else { 0x1000 + phase }
+  const mask:U8 = if phase == 4 { 2 } elif phase == 15 { 1 } else { 255 }
+  const expected = if phase < 3 { 42 } elif phase < 7 { 0xaa03 }
+                   elif phase < 10 { 0x1007 } elif phase < 12 { 0x100a }
+                   elif phase < 15 { 0x100c } elif phase < 18 { 0x11223344556677bb }
+                   elif phase < 21 { 0x1012 } elif phase < 24 { 0x1015 } else { 0x1018 + phase#[0] }
+  const pa:U64 = if phase < 24 { 0x80000000 } else { 0x80000080 + (phase#[0] << 6) }
+  const key = pa >> 6
+  wire probe:U64 = nil
+  wire invalidate:U1 = nil
+  wire iAck:U1 = nil
+  wire iBits:U512 = nil
+  reg sent:U1 = 0
+  const fetch = U1(active and client == 4 and sent == 0)
+  const ic = icache(clk=clock, reset=U1(reset),
+    rd_req=fetch, rd_addr=pa, rd_pa=pa, rd_tag=0x10000 | phase,
+    inv_req=0, ep_bump=0, fill_hold=0, fill_cancel=0, pb_v=invalidate, pb_pa=probe,
+    l2_rdata=iBits, l2_ack=iAck)
+  if fetch != 0 and ic.rd_ack != 0 { sent = 1 }
+  if ic.rd_valid != 0 {
+    if sent == 0 or ic.rd_resp_tag != (0x10000 | phase) { wrong = 1 }
+    sent = 0
+  }
+
+  // The I-cache pulses its requests, including speculative next-line
+  // reads. Capture them even if DMA already owns the coherent line port.
+  reg pending:line.Query:[ordering="old"] = line.idle
+  reg shared:port.Request:[ordering="old"] = port.quiet
+  reg instruction:U1:[ordering="old"] = 0
+  if ic.l2_req != 0 { pending = (valid=1, key=ic.l2_addr) }
+  if shared.valid == 0 {
+    if pending.valid != 0 {
+      shared = (valid=1, write=0, key=pending.key, mask=0, bits=0)
+      instruction = 1
+      pending = line.idle
+    } elif active and client == 3 {
+      shared = (valid=1, write=store, key=key, mask=mask, bits=payload)
+      instruction = 0
+    }
+  }
+  wire completion:port.Reply = nil
+  wire revoked:U1 = nil
+  wire committed:U1 = nil
+  const hub = peers<words=512>(clock, reset, advance,
+    host=(valid=U1(active and client == 0), write=store, key=key), hostDone=committed,
+    left=(valid=U1(active and client == 1), write=store, address=pa, mask=mask, bits=payload),
+    right=(valid=U1(active and client == 2), write=store, address=pa, mask=mask, bits=payload),
+    uncached=shared, tapReply=completion, dropAck=revoked)
+  probe = hub.probe.key << 6
+  invalidate = hub.probe.valid
+  iAck = hub.response.ready & instruction
+  iBits = hub.response.bits
+  if hub.response.ready != 0 { shared = port.quiet }
+
+  const C = cfg.params(sets=8, ways=2, iSets=8, iWays=2, l2Banks=2, l2Sets=8, l2Ways=2,
+    l2Misses=4, llcSets=2, llcClientSets=2, llcClientWays=4, llcWays=2, nMissEntries=4,
+    dPrefetch=1, iPrefetch=1, ramCycles=4, prefetch=false, loadPipelineWidth=2)
+  mut reads:[2]line.Read = nil
+  mut predicted:[2]line.Query = nil
+  for j in 0..<2 {
+    reads[j] = (address=0, age=0, covered=0, size=3, valid=0)
+    predicted[j] = line.idle
+  }
+  const l2 = hierarchy<C=C>(clock, reset, run, load=~run, slot=index, word=42,
+    mem=(address=pa, command=store, compare=0, data=payload, size=3, store=store), predicted,
+    update=line.noUpdate, reads, sample=reads, pc=pa, fetchValid=0, serial=hub.grant,
+    enable=1, injectFault=0, probe=line.idle, tap=hub.tap, peerDrop=hub.drop)
+  completion = l2.tapReply
+  revoked = l2.peerDropAck
+  committed = l2.commit.ready
+  if hub.clean != 0 { wrap retained += 1 }
+  if hub.flush != 0 { wrap dropped += 1 }
+  if hub.writeback != 0 { wrap stores += 1 }
+  if iAck != 0 and hub.tap.key == 0x2000000 { wrap fetches += 1 }
+  const done = committed | hub.leftReply.ready | hub.rightReply.ready | (hub.response.ready & ~instruction) | ic.rd_valid
+  const value = if client == 0 { l2.commit.data } elif client == 1 { hub.leftReply.data }
+                elif client == 2 { hub.rightReply.data } elif client == 3 { hub.response.bits#[0..+64] }
+                else { ic.rd_data#[0..+64] }
+  if active and done != 0 {
+    if store == 0 and value != expected { wrong = 1 }
+    // Two local stores and a load must complete without write-through.
+    if phase == 5 and stores != 0 { wrong = 1 }
+    wrap phase += 1
+  }
+  failed = U1(wrong != 0 or hub.denied != 0 or hub.fault != 0 or ic.err != 0 or
+              hub.leftReply.bad != 0 or hub.rightReply.bad != 0 or
+              (committed != 0 and l2.commit.bad != 0) or hub.response.bad != 0)
+  progress = phase
+  writes = stores
+  cleans = retained
+  flushes = dropped
+  fetched = fetches
+}
+
+test smol.ownership {
+  mut d = Sharing
+  tick 3600 {
+    d.reset = clock < 8
+    d.run = U1(clock >= 520)
+    d.index = (clock - 8)#[0..+9]
+    d.start = U1(clock >= 600)
+    d.advance = U1(clock%2 == 0)
+    step
+    if clock >= 600 { assert(d.failed == 0, "ownership or data mismatch") }
+    if d.progress == 30 { break }
+  }
+  assert(d.progress == 30, "all CPU and DMA operations completed")
+  assert(d.cleans == 7 and d.flushes == 6 and d.writes == 8, "clean, flush and writeback counts")
+  assert(d.fetched == 2, "a local hit store invalidated the instruction line")
+}

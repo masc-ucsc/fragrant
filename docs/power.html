@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Power and recovery · Fragrant</title>
+<link rel="stylesheet" href="guide.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<nav aria-label="Guide">
+<a class="brand" href="architecture.html"><svg width="25" height="25" viewBox="0 0 28 28" aria-hidden="true" fill="currentColor"><path d="M13 13C4 13 2 9 2 2c7 0 11 2 11 11Zm2 0C15 4 19 2 26 2c0 7-2 11-11 11ZM13 15c0 9-4 11-11 11 0-7 2-11 11-11Z"/><path opacity=".56" d="M15 15c9 0 11 4 11 11-7 0-11-2-11-11Z"/></svg>Fragrant</a>
+<a href="architecture.html">Architecture</a>
+<a href="architecture.html#processors">Processors</a>
+<a href="memory.html">Memory</a>
+<a href="jasmine.html">Jasmine</a>
+<a href="io.html">I/O</a>
+<a href="power.html" aria-current="page">Power</a>
+<a href="verification.html">Verification</a>
+<a href="acknowledgements.html">Acknowledgements</a>
+</nav>
+<main id="content">
+<p class="kicker">Chip services  /  Power management</p>
+<h1>Power and recovery</h1>
+<p class="lead">Sage chooses when to run workers. Short sleep, suspend to powered SRAM and recovery after an outage each require different hardware. External SPI flash is the only persistent store in this design.</p>
+<div class="toc" role="navigation" aria-label="On this page">
+<a href="#reset">Power warnings and reset</a>
+<a href="#suspend">Suspend with power available</a>
+<a href="#flash">Recovery after a complete outage</a>
+</div>
+<h2 id="reset">Power warnings and reset</h2>
+<p>The board supplies a synchronized <code>powerWarning</code> and a five-bit reset cause. Sage reads the warning at <code>0x60000038</code>. Bit 1 is the live level. Bit 0 is sticky, drives a machine external interrupt and clears on a write of 1 unless the warning is still asserted. Check the work mailbox as well, since it shares this interrupt.</p>
+<p>Board-specific Sage firmware estimates the available energy and chooses whether to start work or issue a flash erase. No extra sensor or numerical energy input is required. An outage can arrive without warning.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Reset evidence</th><th scope="col">Interpretation</th></tr></thead>
+<tbody>
+<tr><td><code>mcause</code> at entry</td><td>Power-on is <code>0x01</code>, brownout <code>0x0f</code> and a Sage-controlled start <code>0x1e</code>. Traps can later change this CSR.</td></tr>
+<tr><td>Sage slot history</td><td>Latest and previous causes plus a saturating count. A Sage-only reset preserves other records. Chip reset clears history.</td></tr>
+<tr><td>Optional SPI session marker</td><td>An open record indicates an interrupted session. A crash or reset can produce the same evidence as an outage.</td></tr>
+</tbody>
+</table>
+</div>
+<p>The <a href="mcu.html#boot">MCU restarts</a> immediately after image verification. It can run local I/O during Sage’s recovery. Actions that depend on recovered state must wait for it.</p>
+<h2 id="suspend">Suspend with power available</h2>
+<p>The target divides each Garden into five independently managed domains. Lavender and each Smol have their own domains. The eight Minions form a fourth. The shared L2 is the fifth. Short idle intervals favor clock gating with the snoop path kept live.</p>
+<ol>
+<li>For deep suspend, software requests a transition through the <a href="sage.html#mailbox">management mailbox</a>. Save the PC, privilege, integer and extension state to powered SRAM outside the affected domain.</li>
+<li>Quiesce execution, drain traffic, complete all required Minion flushes and release cache ownership. Leave the L2 available to active clients.</li>
+<li>Stop the clock. A wake during entry can cancel the save. On wake, restore the clock and the architectural state before releasing the worker.</li>
+</ol>
+<p class="callout"><b>Prototype boundary.</b> The suspend controller gates a test counter and restores a test image. Its default store holds 256 doublewords. Real CPU state adapters, L2 shutdown, independent clocks and physical power removal remain open. The management acknowledgement alone cannot switch off a core.</p>
+<h2 id="flash">Recovery after a complete outage</h2>
+<p>Both features below default to off. Exclude selected 4 KiB sectors from the firmware image and provision them erased. The same external SPI pins serve boot, diagnostics and task progress.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Sector base</th><th scope="col">Use</th></tr></thead>
+<tbody>
+<tr><td><code>0x68ffd000</code></td><td>Task slot A with <code>withProgress=true</code></td></tr>
+<tr><td><code>0x68ffe000</code></td><td>Task slot B with <code>withProgress=true</code></td></tr>
+<tr><td><code>0x68fff000</code></td><td>Optional firmware shutdown history</td></tr>
+</tbody>
+</table>
+</div>
+<p>Sage writes 1 to <code>0x60000200</code> to recover a task. It stages three 64-bit words at offsets 8, 16 and 24, orders the writes and issues command 2 to publish. The adapter verifies the inactive sector and payload, then programs the generation and its complement last. A warning blocks new program and erase commands. Recover after any uncertain result.</p>
+<p>The previous slot remains intact. The flash model assumes a torn operation changes only a subset of the intended bits within its target. It cannot establish endurance or protection against unrelated corruption. Normal reuse can require a sector erase and up to eight page programs, so commit infrequently.</p>
+<p>A future battery-backed SRAM adapter could preserve the firmware interface. Its supervisor would need independent evidence that the rail is available and that the data survived the outage. See the <a href="../soc/INTERMITTENT.md">recovery contract</a> and <a href="acknowledgements.html#intermittent">research sources</a>.</p>
+<pre><code>make Power Shutdown Progress</code></pre>
+<h2 id="sources">Source files</h2>
+<div class="related">
+<a href="../soc/Suspend.prp">Suspend.prp</a>
+<a href="../soc/ResetCause.prp">ResetCause.prp</a>
+<a href="../soc/Progress.prp">Progress.prp</a>
+<a href="../sage/SpiProgress.prp">SpiProgress.prp</a>
+<a href="../sage/SpiNor.prp">SpiNor.prp</a>
+<a href="../sage/firmware/Intermittent.prp">Intermittent.prp</a>
+<a href="../sage/firmware/Shutdown.prp">Shutdown.prp</a>
+</div>
+</main>
+<footer><div><a href="architecture.html">Fragrant architecture</a>
+<a href="verification.html">Verification →</a></div></footer>
+</body>
+</html>

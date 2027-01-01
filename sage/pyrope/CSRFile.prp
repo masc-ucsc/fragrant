@@ -1,0 +1,471 @@
+const csrAddr = import("../../lavender/chipyard/pyrope/CSRMap.address")
+const debugCSRs = import("DebugCSR.DebugCSR")
+const performance = import("Performance")
+const triggers = import("BreakpointUnit.BreakpointUnit")
+const trapVector = import("TrapVector.vector")
+const protection = import("PhysicalProtection")
+const supervisor = import("SupervisorCSR")
+const legalPrivilege = import("UserPrivilege.legal")
+const UserPrivilege = import("UserPrivilege.UserPrivilege")
+const defaultConfig = import("RocketConfig.selected")
+enum Prv:U2 = (user=0, supervisor=1, machine=3)
+enum SystemOp:U12 = (ecall=0, ebreak=1, sret=0x102, wfi=0x105, mret=0x302, cease=0x305, dret=0x7b2)
+
+// Local interrupts override the standard priority order. Debug has final priority.
+comb interruptCauseCode<C>(debug:Bool, enabledIRQs:Unsigned(bits=C.xLen)) -> (irqNumber:U6) {
+  irqNumber = if enabledIRQs#[13] != 0 { 13 }
+    elif enabledIRQs#[11] != 0 { 11 }
+    elif enabledIRQs#[3] != 0 { 3 }
+    elif enabledIRQs#[7] != 0 { 7 }
+    elif enabledIRQs#[9] != 0 { 9 }
+    elif enabledIRQs#[1] != 0 { 1 }
+    elif enabledIRQs#[5] != 0 { 5 }
+    else { 4 }
+  for i in 0..<C.nLocalInterrupts {
+    if enabledIRQs#[16 + i] != 0 {
+      irqNumber = 16 + i
+    }
+  }
+  if debug {
+    irqNumber = 14
+  }
+}
+
+pub mod CSRFile<C=defaultConfig>::[timecheck=false](resetCause:U5=0, clock:Clock, fpFlags:U5=0, io_cause:U32, io_decode_0_inst:U32, io_exception:U1, io_gva:U1, io_hartid:Unsigned(bits=C.xLen), io_htval:U32, io_inst_0:U32, io_interrupts_debug:U1, io_interrupts_meip:U1, io_interrupts_msip:U1, io_interrupts_mtip:U1, io_interrupts_seip:U1=0, io_pc:Unsigned(bits=C.xLen), io_retire:U1, io_rw_addr:U12, io_rw_cmd:U3, io_rw_wdata:Unsigned(bits=C.xLen), io_tval:Unsigned(bits=C.xLen), io_ungated_clock:Clock, localInterrupts:Unsigned(bits=C.localIRQBits)=0, perfAdvance:U3=0, perfID:U18=0, perfMem:U6=0, perfPipe:U11=0, reset:Reset, roccIRQ:U1=0, triggerEA:Unsigned(bits=C.xLen)=0, triggerPC:Unsigned(bits=C.xLen)=0, vectorCSRRead:Unsigned(bits=C.xLen)=0, vectorCommit:Bool=false) -> (haltPC:Unsigned(bits=C.xLen)@[], flushBTB:Bool@[], fpEnabled:Bool@[], interrupt:Bool@[], io_csr_stall:U1@[], io_customCSRs_0_value:U32@[], io_decode_0_read_illegal:U1@[], io_decode_0_system_illegal:U1@[], io_decode_0_virtual_access_illegal:U1@[], io_decode_0_virtual_system_illegal:U1@[], io_decode_0_write_flush:U1@[], io_decode_0_write_illegal:U1@[], io_eret:U1@[], io_evec:Unsigned(bits=C.xLen)@[], io_fcsr_rm:U3@[], io_inhibit_cycle:U1@[], io_interrupt_cause:U32@[], io_rw_rdata:Unsigned(bits=C.xLen)@[], io_singleStep:U1@[], io_status_cease:U1@[], io_status_debug:U1@[], io_status_dprv:U2@[], io_status_dv:U1@[], io_status_gva:U1@[], io_status_isa:U32@[], io_status_mie:U1@[], io_status_mpie:U1@[], io_status_mpp:U2@[], io_status_mpv:U1@[], io_status_prv:U2@[], io_status_v:U1@[], io_status_wfi:U1@[], io_time:Unsigned(bits=C.xLen)@[], io_trace_0_cause:Unsigned(bits=C.xLen)@[], io_trace_0_exception:U1@[], io_trace_0_iaddr:Unsigned(bits=C.xLen)@[], io_trace_0_insn:U32@[], io_trace_0_interrupt:U1@[], io_trace_0_priv:U3@[], io_trace_0_tval:Unsigned(bits=C.xLen)@[], io_trace_0_valid:U1@[], mxr:Bool@[], pmpTable:protection.Entries@[], satp:Unsigned(bits=C.xLen)@[], staticPrediction:Bool@[], sum:Bool@[], triggerDebug:U3@[], triggerTrap:U3@[], vectorCSRData:Unsigned(bits=C.xLen)@[], vectorCSRWrite:Bool@[], vectorEnabled:Bool@[], watchAction:Unsigned(bits=3*C.triggerSlots)@[], watchFetch:Unsigned(bits=C.triggerSlots)@[], watchLoad:Unsigned(bits=C.triggerSlots)@[], watchStore:Unsigned(bits=C.triggerSlots)@[])
+  ensures(true, "closed")  // no claim of the core depends on what is inside
+{
+  reg virtualMode:U1:[clock_pin=clock, ordering="old"] = 0
+  reg mpv:U1:[clock_pin=clock] = 0
+  reg gva:U1:[clock_pin=clock] = 0
+  reg mpp:Prv:[clock_pin=clock, ordering="old"] = Prv.machine
+  reg mpie:U1:[clock_pin=clock, ordering="old"] = 0
+  reg mieEnabled:U1:[clock_pin=clock] = 0
+  reg mie:Unsigned(bits=C.xLen):[clock_pin=clock] = nil
+  reg mepc:Unsigned(bits=C.xLen):[clock_pin=clock] = nil
+  reg mcause:Unsigned(bits=C.xLen):[clock_pin=clock, reset_pin=false] = nil
+  reg mtval:Unsigned(bits=C.xLen):[clock_pin=clock] = nil
+  reg mscratch:Unsigned(bits=C.xLen):[clock_pin=clock] = nil
+  reg mtvecValue:U32:[clock_pin=clock] = C.mtvecInit
+  reg waitingForInterrupt:U1:[clock_pin=io_ungated_clock] = 0
+  reg mcountinhibit:Unsigned(bits=C.counterBits):[clock_pin=clock] = 0
+  reg cycles:U64:[clock_pin=io_ungated_clock, ordering="old"] = 0
+  reg retired:U64:[clock_pin=clock] = 0
+  comptime const baseISA = if C.useRVE { 0x10 } else { csrAddr.sstatus }
+  reg misa:U32:[clock_pin=clock, ordering="old"] = 0x40800000 | (U1(C.vLen > 0) << 21) | (U1(C.fLen >= 32) << 5) | (U1(C.fLen == 64) << 3) | (U1(C.useSupervisor) << 18) | (U1(C.useUser) << 20) | baseISA | (U1(C.useMulDiv) << 12) | (U1(C.useCompressed) << 2) | U1(C.useAtomics)
+  comptime const controlMask = (if C.clockGate { 14 } else { 8 }) | (if C.icachePrefetch { 1 << 17 } else { 0 }) | U1(C.dcacheClockGate)
+  reg fetchControl:Unsigned(max=controlMask):[clock_pin=clock, ordering="old"] = controlMask
+  io_status_dv = virtualMode
+  io_status_v = virtualMode
+  io_status_mpv = mpv
+  io_status_gva = gva
+  io_status_mpp = mpp
+  io_status_mpie = mpie
+  io_status_mie = mieEnabled
+  wire inDebug:U1 = nil
+  io_status_debug = inDebug
+  io_status_wfi = waitingForInterrupt
+  comptime const localMask = ((1 << C.nLocalInterrupts) - 1) << 16
+  comptime const roccMask = U1(C.roccOpcodes != 0) << 13
+  comptime const machineMask = 0x888 | (if C.useSupervisor { 0 } else { localMask | roccMask })
+  const localPending = ((localInterrupts << 16) & localMask) | ((roccIRQ << 13) & roccMask)
+  wire sPending:U12 = nil
+  const mip:Unsigned(bits=C.xLen) = localPending | (io_interrupts_meip << 11) | (io_interrupts_mtip << 7) | (io_interrupts_msip << 3) | sPending
+  wire sEnabled:Unsigned(bits=C.xLen) = nil
+  const enables = (mie & machineMask) | sEnabled
+  const pendingIRQs = enables & mip
+  wire iDeleg:Unsigned(bits=C.xLen) = nil
+  wire privilege:Prv = nil
+  const machineIRQs = if privilege != Prv.machine or mieEnabled != 0 { pendingIRQs & ~iDeleg } else { 0 }
+  wire sie:U1 = nil
+  const supervisorIRQs = if privilege == Prv.user or (privilege == Prv.supervisor and sie != 0) { pendingIRQs & iDeleg } else { 0 }
+  const enabledIRQs = if machineIRQs != 0 { machineIRQs } else { supervisorIRQs }
+  const interruptPending = enabledIRQs != 0 or io_interrupts_debug != 0
+  const irqNumber = interruptCauseCode<C>(debug=io_interrupts_debug != 0, enabledIRQs=enabledIRQs#[0..<C.xLen])
+  io_status_isa = misa
+  const systemInsn = io_rw_cmd == 4
+  const ecall = U1(systemInsn and io_rw_addr == SystemOp.ecall)
+  const ebreak = U1(systemInsn and io_rw_addr == SystemOp.ebreak)
+  const sret = C.useSupervisor and systemInsn and io_rw_addr == SystemOp.sret
+  const dret = C.useDebug and systemInsn and io_rw_addr == SystemOp.dret
+  const returning = U1(sret or dret or (systemInsn and io_rw_addr == SystemOp.mret))
+  const addr = io_decode_0_inst#[20..<32]
+  const countBank = addr#[5..<12]
+  const lowBank = countBank == 0x58 or countBank == 0x60
+  const highBank = countBank == 0x5c or countBank == 0x64
+  const counterCSR = C.haveBasicCounters and (((lowBank or (C.xLen == 32 and highBank)) and addr#[0..<5] != 1) or addr == csrAddr.mcountinhibit or (addr >= csrAddr.mhpmevent3 and addr <= csrAddr.mhpmevent31))
+  const pmpConfig = addr >= csrAddr.pmpcfg0 and addr <= csrAddr.pmpcfg3 and (C.xLen == 32 or addr#[0] == 0)
+  wire fpStatus:Unsigned(bits=C.xLen) = nil
+  const fpCSR = C.fLen > 0 and fpStatus#[13..<15] != 0 and misa#[5] != 0 and addr >= 1 and addr <= 3
+  const userCSR = C.useUser and (addr == csrAddr.menvcfg or (C.xLen == 32 and addr == csrAddr.menvcfgh) or (C.haveBasicCounters and addr == csrAddr.mcounteren))
+  const pmpCSR = C.nPMPs > 0 and (pmpConfig or (addr >= csrAddr.pmpaddr0 and addr <= csrAddr.pmpaddr15))
+  wire unitStatus:Unsigned(bits=C.xLen) = nil
+  const csrExists = U1((C.vLen > 0 and unitStatus#[9..<11] != 0 and misa#[21] != 0 and addr in (8, 9, 10, 15, csrAddr.vl, csrAddr.vtype, csrAddr.vlenb)) or fpCSR or userCSR or pmpCSR or counterCSR or (C.useSupervisor and supervisor.exists(addr=addr)) or (C.mcontextWidth > 0 and addr == csrAddr.mcontext) or (C.scontextWidth > 0 and addr == csrAddr.scontext) or (addr >= csrAddr.tselect and addr <= csrAddr.tdata3) or (C.useDebug and addr >= csrAddr.dcsr and addr <= csrAddr.dscratch0) or (addr >= csrAddr.mvendorid and addr <= csrAddr.mconfigptr) or (addr >= csrAddr.mscratch and addr <= csrAddr.mip) or addr == csrAddr.mstatus or addr == csrAddr.misa or addr == csrAddr.mie or addr == csrAddr.mtvec or addr == csrAddr.fetchControl or (C.branchPredictionModeCSR and addr == csrAddr.branchMode))
+  const debugCSR = addr >= csrAddr.dcsr and addr <= 0x7bf
+  const illegalCSR = U1(csrExists == 0 or (debugCSR and inDebug == 0))
+  const machineAlias = addr | (3 << 8)
+  const illegalSystem = U1(io_decode_0_inst == 0x7b200073 and inDebug == 0)
+  const ecallPrivilege = if virtualMode != 0 and privilege#[0] != 0 { 2 } else { privilege }
+  const cause:U32 = if ecall != 0 { 8 + ecallPrivilege } elif ebreak != 0 { 3 } else { io_cause }
+  const causeNumber = cause#[0..<8]
+  const interruptCause = cause#[31..<32]
+  const architecturalCause = (interruptCause << (C.xLen - 1)) | cause#[0..<31]
+  const exception = ecall | ebreak | io_exception
+  wire debugPrivilege:U2 = nil
+  wire stepped:U1 = nil
+  wire singleStep:U1 = nil
+  wire trapToDebug:U1 = nil
+  wire debugPC:Unsigned(bits=C.xLen) = nil
+  wire debugRead:Unsigned(bits=C.xLen) = nil
+  if C.useDebug {
+    (inDebug=active, singleStep=stepEnabled, stepped, trapToDebug=trap, debugPC=returnPC, debugPrivilege=returnPrv, debugRead=read) = debugCSRs<C>(clk=clock, addr=io_rw_addr, cmd=io_rw_cmd, operand=io_rw_wdata, pc=io_pc, privilege=privilege, virtualized=virtualMode, compressed=misa#[2], cause=cause, exception=exception, ebreak=ebreak, retire=io_retire, dret=U1(dret))
+  } else {
+    inDebug = 0
+    singleStep = 0
+    stepped = 0
+    trapToDebug = 0
+    debugPC = 0
+    debugPrivilege = 3
+    debugRead = 0
+  }
+  haltPC = debugPC
+  const debugTarget = if inDebug != 0 and ebreak == 0 { 0x808 } else { 0x800 }
+  const mtvec = trapVector<W=C.xLen>(tvec=mtvecValue, interrupt=interruptCause != 0, number=causeNumber)
+  const systemTrap = ecall | ebreak
+  const redirect = systemTrap | returning
+  const epc = io_pc#[1..<C.xLen] << 1
+  const trapValue = if ebreak != 0 { epc } else { io_tval }
+  const returnMask = ((1 << C.xLen) - 4) | (misa#[2] << 1)
+  const savedPC = if dret { debugPC } else { mepc & returnMask }
+  const machineVector = if returning != 0 { savedPC } elif trapToDebug != 0 { debugTarget } else { mtvec.target }
+  wire ceased:U1 = nil
+  if C.haveCease {
+    reg halted:U1:[clock_pin=clock, ordering="old"] = 0
+    if systemInsn and io_rw_addr == SystemOp.cease {
+      halted = 1
+    }
+    ceased = halted
+  } else {
+    ceased = 0
+  }
+  const csrWriteEnable = io_rw_cmd >= 5
+  const traceValid = io_retire | exception
+  const inhibitCycle = mcountinhibit#[0]
+  const tracePrivilege = (inDebug << 2) | privilege
+  interrupt = ((interruptPending and singleStep == 0) or stepped != 0) and inDebug == 0 and ceased == 0
+  const stalled = waitingForInterrupt | ceased
+  mut pmpRead:Unsigned(bits=C.xLen) = 0
+  if C.nPMPs > 0 {
+    const pmp = protection.registers<N=C.nPMPs, XLEN=C.xLen>(clk=clock, index=io_rw_addr, cmd=io_rw_cmd, data=io_rw_wdata)
+    pmpTable = pmp.table
+    pmpRead = pmp.value
+  } else {
+    pmpTable.cfg = 0
+    pmpTable.addr = 0
+  }
+  mut triggerRead:Unsigned(bits=C.xLen) = 0
+  triggerTrap = 0
+  triggerDebug = 0
+  watchFetch = 0
+  watchLoad = 0
+  watchStore = 0
+  watchAction = 0
+  wire mcontext:Unsigned(bits=C.xLen) = nil
+  wire scontext:Unsigned(bits=C.xLen) = nil
+  if C.nBreakpoints > 0 {
+    (triggerRead=read, triggerTrap=exception, triggerDebug=enterDebug, watchFetch=fetch, watchLoad=load, watchStore=store, watchAction=actions) = triggers<C>(clk=clock, index=io_rw_addr, cmd=io_rw_cmd, data=io_rw_wdata, debug=inDebug, privilege=privilege, pc=triggerPC, ea=triggerEA, mcontext=mcontext, scontext=scontext)
+  }
+  mut hpmRead:Unsigned(bits=C.xLen) = 0
+  if C.haveBasicCounters and C.nPerfCounters > 0 {
+    hpmRead = performance.bank<C>(clk=clock, addr=io_rw_addr, cmd=io_rw_cmd, data=io_rw_wdata, inhibit=mcountinhibit, instruction=perfID, interlock=perfPipe, memory=perfMem, advance=perfAdvance, retire=io_retire, trap=io_exception)
+  }
+  const contextRead = if C.mcontextWidth > 0 and io_rw_addr == csrAddr.mcontext { mcontext }
+    elif C.scontextWidth > 0 and io_rw_addr == csrAddr.scontext { scontext }
+    else { 0 }
+  wire mode:U1 = nil
+  wire sRead:Unsigned(bits=C.xLen) = nil
+  wire fcsr:U8 = nil
+  wire sStatus:Unsigned(bits=C.xLen) = nil
+  wire sFlags:U32 = nil
+  wire machineFIOM:U1 = nil
+  wire mprv:U1 = nil
+  wire counterEnable:Unsigned(bits=C.counterBits) = nil
+  const csrRead:Unsigned(bits=C.xLen) = match io_rw_addr {
+    == 1 { fcsr#[0..<5] }
+    == 2 { fcsr#[5..<8] }
+    == 3 { fcsr }
+    in (8, 9, 10, 15, csrAddr.vl, csrAddr.vtype) { if C.vLen > 0 { vectorCSRRead } else { 0 } }
+    == csrAddr.vlenb { C.vLen/8 }
+    == csrAddr.sstatus { sRead | unitStatus | fpStatus }
+    == csrAddr.mstatus { unitStatus | fpStatus | sStatus | sFlags | (if C.useSupervisor and C.xLen == 64 { 2 << 34 } else { 0 }) | (if C.useUser and C.xLen == 64 {
+            2 << 32
+          } else {
+            0
+          }) | (mprv << 17) | (mpp << 11) | (mpie << 7) | (mieEnabled << 3) }
+    == csrAddr.misa { ((C.xLen/32) << (C.xLen - 2)) | misa#[0..<26] }
+    == csrAddr.menvcfg { machineFIOM }
+    == csrAddr.mcounteren { counterEnable }
+    == csrAddr.mie { enables }
+    == csrAddr.mtvec { mtvec.readback }
+    == csrAddr.mscratch { mscratch }
+    == csrAddr.mepc { mepc & returnMask }
+    == csrAddr.mcause { mcause }
+    == csrAddr.mtval { mtval }
+    == csrAddr.mip { mip }
+    == csrAddr.branchMode { mode }
+    == csrAddr.fetchControl { fetchControl }
+    == csrAddr.mvendorid { C.mvendorid }
+    == csrAddr.marchid { 1 }
+    == csrAddr.mimpid { C.mimpid }
+    == csrAddr.mhartid { io_hartid }
+    == csrAddr.mcountinhibit { mcountinhibit }
+    == csrAddr.mcycle { cycles#[0..<C.xLen] }
+    == csrAddr.cycle { cycles#[0..<C.xLen] }
+    == csrAddr.minstret { retired#[0..<C.xLen] }
+    == csrAddr.instret { retired#[0..<C.xLen] }
+    == csrAddr.mcycleh { cycles#[32..<64] }
+    == csrAddr.cycleh { cycles#[32..<64] }
+    == csrAddr.minstreth { retired#[32..<64] }
+    == csrAddr.instreth { retired#[32..<64] }
+    else { debugRead | pmpRead | sRead | triggerRead | contextRead | hpmRead }
+  }
+  const csrWrite:Unsigned(bits=C.xLen) = match io_rw_cmd#[0..<2] {
+    == 2 { csrRead | io_rw_wdata }
+    == 3 { csrRead & ~io_rw_wdata }
+    else { io_rw_wdata }
+  }
+  vectorCSRWrite = C.vLen > 0 and csrWriteEnable and io_rw_addr in (8, 9, 10, 15)
+  vectorCSRData = if C.vLen > 0 { csrWrite } else { 0 }
+  mut vs:U2 = 0
+  if C.vLen > 0 {
+    reg state:U2:[clock_pin=clock, ordering="old"] = 0
+    if csrWriteEnable and (io_rw_addr == csrAddr.mstatus or (C.useSupervisor and io_rw_addr == csrAddr.sstatus)) {
+      state = csrWrite#[9..<11]
+    } elif vectorCommit or vectorCSRWrite {
+      state = 3
+    }
+    vs = state
+  }
+  vectorEnabled = C.vLen > 0 and vs != 0 and misa#[21] != 0
+  unitStatus = (vs << 9) | (if C.roccOpcodes != 0 { 3 << 15 } else { 0 }) | (U1(vs == 3 or C.roccOpcodes != 0) << (C.xLen - 1))
+  if C.mcontextWidth > 0 {
+    reg machineID:Unsigned(bits=C.mcontextWidth):[clock_pin=clock] = 0
+    mcontext = machineID
+    if csrWriteEnable and io_rw_addr == csrAddr.mcontext {
+      machineID = csrWrite#[0..<C.mcontextWidth]
+    }
+  } else {
+    mcontext = 0
+  }
+  if C.scontextWidth > 0 {
+    reg supervisorID:Unsigned(bits=C.scontextWidth):[clock_pin=clock] = 0
+    scontext = supervisorID
+    if csrWriteEnable and io_rw_addr == csrAddr.scontext {
+      supervisorID = csrWrite#[0..<C.scontextWidth]
+    }
+  } else {
+    scontext = 0
+  }
+  flushBTB = C.branchPredictionModeCSR and csrWriteEnable and io_rw_addr == csrAddr.branchMode
+  if C.branchPredictionModeCSR {
+    reg bpm:U1:[clock_pin=clock, ordering="old"] = 0
+    if flushBTB {
+      bpm = csrWrite#[0]
+    }
+    mode = bpm
+  } else {
+    mode = 0
+  }
+  staticPrediction = mode != 0
+  if C.useSupervisor or C.fLen > 0 {
+    reg fs:U1:[clock_pin=clock, ordering="old"] = 0
+    if csrWriteEnable and (io_rw_addr == csrAddr.mstatus or (C.useSupervisor and io_rw_addr == csrAddr.sstatus)) {
+      fs = U1(csrWrite#[13..<15] != 0)
+    }
+    // Rocket's formFS implements Off and Dirty. FS and SD are shared by mstatus and sstatus.
+    fpStatus = (fs << (C.xLen - 1)) | (if fs != 0 { 3 << 13 } else { 0 })
+  } else {
+    fpStatus = 0
+  }
+  if C.fLen > 0 {
+    reg rounding:U3:[clock_pin=clock, ordering="old"] = 0
+    reg accrued:U5:[clock_pin=clock, ordering="old"] = 0
+    const writeFP = csrWriteEnable and io_rw_addr >= 1 and io_rw_addr <= 3
+    if writeFP and io_rw_addr != 2 {
+      accrued = csrWrite#[0..<5]
+    } else {
+      accrued |= fpFlags
+    }
+    if writeFP and io_rw_addr != 1 {
+      rounding = if io_rw_addr == 2 { csrWrite#[0..<3] } else { csrWrite#[5..<8] }
+    }
+    fcsr = (rounding << 5) | accrued
+  } else {
+    fcsr = 0
+  }
+  const writeLow = csrWrite#[0..<32]
+  const writeEnabled = csrWriteEnable and C.haveBasicCounters
+  if writeEnabled and io_rw_addr == csrAddr.mcycle {
+    cycles#[0..<C.xLen] = csrWrite
+  } elif C.xLen == 32 and writeEnabled and io_rw_addr == csrAddr.mcycleh {
+    cycles#[32..<64] = writeLow
+  } elif (stalled | mcountinhibit#[0]) == 0 {
+    wrap cycles += 1
+  }
+  if writeEnabled and io_rw_addr == csrAddr.minstret {
+    retired#[0..<C.xLen] = csrWrite
+  } elif C.xLen == 32 and writeEnabled and io_rw_addr == csrAddr.minstreth {
+    retired#[32..<64] = writeLow
+  } elif io_retire != 0 and mcountinhibit#[2] == 0 {
+    wrap retired += 1
+  }
+  wire delegate:Bool = nil
+  const machineTrap:U1 = exception & ~trapToDebug & U1(!delegate)
+  wire sVector:Unsigned(bits=C.xLen) = nil
+  wire sEpc:Unsigned(bits=C.xLen) = nil
+  wire spp:U1 = nil
+  wire sCounters:Unsigned(bits=C.counterBits) = nil
+  if C.useSupervisor {
+    const sv = supervisor.SupervisorCSR<C>(localPending=localPending, clk=clock, prv=privilege, csr=io_rw_addr, cmd=io_rw_cmd, writeData=csrWrite, operand=io_rw_wdata, seip=io_interrupts_seip, compressed=misa#[2], trap=exception != 0 and trapToDebug == 0, sret=sret, cause=architecturalCause, pc=io_pc, tval=trapValue)
+    sRead = sv.rdata
+    sStatus = sv.status
+    sFlags = sv.flags
+    sPending = sv.pending
+    sEnabled = sv.enabled
+    iDeleg = sv.ideleg
+    delegate = sv.delegated
+    satp = sv.satp
+    sVector = sv.vector
+    sEpc = sv.returnPC
+    spp = sv.spp
+    sie = sv.sie
+    sCounters = sv.counters
+  } else {
+    sRead = 0
+    sStatus = 0
+    sFlags = 0
+    sPending = 0
+    sEnabled = 0
+    iDeleg = 0
+    delegate = false
+    satp = 0
+    sVector = 0
+    sEpc = 0
+    spp = 0
+    sie = 0
+    sCounters = 0
+  }
+  if C.useUser {
+    const returnPrv = if dret { debugPrivilege } elif sret { spp } else { mpp }
+    const u = UserPrivilege<COUNTERS=C.counterBits, S=C.useSupervisor>(clk=clock, returnPrv=returnPrv, write=csrWriteEnable, csr=io_rw_addr, data=writeLow, exception=exception != 0, returning=returning != 0, delegated=delegate and trapToDebug == 0, basicCounters=C.haveBasicCounters)
+    privilege = u.prv
+    mprv = u.mprv
+    counterEnable = u.counters
+    machineFIOM = u.fiom
+  } else {
+    privilege = Prv.machine
+    mprv = 0
+    counterEnable = 0
+    machineFIOM = 0
+  }
+  const machineReturn:U1 = returning & U1(!dret) & U1(!sret)
+  virtualMode &= ~returning & (~exception | (trapToDebug & inDebug))
+  mpv = ~machineReturn & (if machineTrap != 0 { virtualMode } else { mpv })
+  if machineTrap != 0 {
+    gva = io_gva
+  }
+  if C.useUser and csrWriteEnable and io_rw_addr == csrAddr.mstatus {
+    mpp = legalPrivilege<S=C.useSupervisor>(mode=writeLow#[11..<13])
+  } elif returning != 0 and !dret and !sret {
+    mpp = if C.useUser { Prv.user } else { Prv.machine }
+  } elif exception != 0 and trapToDebug == 0 and !delegate {
+    mpp = privilege
+  }
+  if csrWriteEnable and io_rw_addr == csrAddr.mstatus {
+    mpie = writeLow#[7..<8]
+    mieEnabled = writeLow#[3..<4]
+  } else {
+    mpie = machineReturn | (if machineTrap != 0 { mieEnabled } else { mpie })
+    if machineReturn != 0 {
+      mieEnabled = mpie
+    } else {
+      mieEnabled &= ~machineTrap
+    }
+  }
+  if reset {
+    mcause = resetCause
+  } elif csrWriteEnable and io_rw_addr == csrAddr.mcause {
+    mcause = csrWrite & ((1 << (C.xLen - 1)) | ((1 << std.clog2(16 + C.nLocalInterrupts)) - 1))
+  } elif machineTrap != 0 {
+    mcause = architecturalCause
+  }
+  if C.mtvecWritable and csrWriteEnable and io_rw_addr == csrAddr.mtvec {
+    mtvecValue = writeLow
+  }
+  if writeEnabled and io_rw_addr == csrAddr.mcountinhibit {
+    mcountinhibit = writeLow#[0..<C.counterBits] & ((1 << C.counterBits) - 3)
+  }
+  if C.misaWritable and csrWriteEnable and io_rw_addr == csrAddr.misa and (misa#[2] == 0 or io_pc#[1] == 0 or writeLow#[2] != 0) {
+    const writable = (U1(C.vLen > 0) << 21) | (U1(C.fLen >= 32) << 5) | (U1(C.fLen == 64) << 3) | (U1(C.useMulDiv) << 12) | (U1(C.useCompressed) << 2) | U1(C.useAtomics)
+    const extensions = if writeLow#[5] == 0 { writeLow & 0xfffffff7 } else { writeLow }
+    misa = (misa & (0xffffffff ^ writable)) | (extensions & writable)
+  }
+  if csrWriteEnable and io_rw_addr == csrAddr.fetchControl {
+    fetchControl = csrWrite & controlMask
+  }
+  if csrWriteEnable and io_rw_addr == csrAddr.mie {
+    mie = csrWrite & machineMask
+  }
+  if csrWriteEnable and io_rw_addr == csrAddr.mepc {
+    mepc = csrWrite#[1..<C.xLen] << 1
+  } elif machineTrap != 0 {
+    mepc = epc
+  }
+  if csrWriteEnable and io_rw_addr == csrAddr.mtval {
+    mtval = csrWrite
+  } elif machineTrap != 0 {
+    mtval = trapValue
+  }
+  if csrWriteEnable and io_rw_addr == csrAddr.mscratch {
+    mscratch = csrWrite
+  }
+  if !reset {
+    const wake:U1 = U1(pendingIRQs != 0) | io_interrupts_debug | exception
+    const waitForInterrupt = U1(systemInsn and io_rw_addr == SystemOp.wfi and singleStep == 0 and inDebug == 0)
+    waitingForInterrupt = ~wake & (waitForInterrupt | waitingForInterrupt)
+  }
+  io_rw_rdata = csrRead
+  const badPrivilege = privilege < addr#[8..<10]
+  const userCounter = (countBank == 0x60 or countBank == 0x64) and privilege != Prv.machine
+  const permittedCounters = if C.useSupervisor and privilege == Prv.user { counterEnable & sCounters } else { counterEnable }
+  const counterAllowed = ((permittedCounters >> addr#[0..<5]) & 1) != 0
+  io_decode_0_read_illegal = illegalCSR | U1(badPrivilege or (privilege == Prv.supervisor and addr == csrAddr.satp and sFlags#[20] != 0) or (userCounter and !counterAllowed))
+  io_decode_0_write_illegal = U1(addr#[10..<12] == 3)
+  io_decode_0_write_flush = U1(machineAlias < csrAddr.mscratch or machineAlias > csrAddr.mtval)
+  sum = sStatus#[18] != 0
+  mxr = sStatus#[19] != 0
+  const restrictedSystem = (addr#[5..<12] == 9 and sFlags#[20] != 0) or (addr == SystemOp.sret and sFlags#[22] != 0) or (addr == SystemOp.wfi and sFlags#[21] != 0)
+  io_decode_0_system_illegal = illegalSystem | U1(badPrivilege or (privilege < Prv.machine and restrictedSystem))
+  io_decode_0_virtual_access_illegal = 0
+  io_decode_0_virtual_system_illegal = 0
+  io_csr_stall = stalled
+  io_eret = redirect
+  io_singleStep = singleStep
+  io_status_prv = privilege
+  io_status_dprv = if mprv != 0 and inDebug == 0 { mpp } else { privilege }
+  io_status_cease = ceased
+  io_evec = if sret { sEpc } elif returning == 0 and delegate and trapToDebug == 0 { sVector } else { machineVector }
+  io_time = cycles#[0..<C.xLen]
+  io_fcsr_rm = fcsr#[5..<8]
+  fpEnabled = fpStatus#[13..<15] != 0 and misa#[5] != 0
+  io_interrupt_cause = 0x80000000 | irqNumber
+  io_inhibit_cycle = inhibitCycle
+  io_trace_0_valid = traceValid
+  io_trace_0_iaddr = io_pc
+  io_trace_0_insn = io_inst_0
+  io_trace_0_priv = tracePrivilege
+  io_trace_0_exception = exception
+  io_trace_0_interrupt = interruptCause
+  io_trace_0_cause = architecturalCause
+  io_trace_0_tval = io_tval
+  io_customCSRs_0_value = fetchControl
+}

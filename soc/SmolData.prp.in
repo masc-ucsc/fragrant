@@ -1,0 +1,53 @@
+const cache = import("rv_dcache/rv_dcache.rv_dcache")
+const bridge = import("@ROOT@/soc/SmolPort.SmolPort")
+const port = import("@ROOT@/lavender/performance/cache/pyrope/L2Tap")
+
+// Serial admission for the external write-back D-cache. Present one
+// aligned doubleword until done. A store completes on entry to the FIFO.
+// The cache orders an external probe behind stores already accepted.
+pub mod SmolData<words=16384>(
+  clock:Clock, reset:Reset, advance:U1, grant:U1, write:U1, pa:U64, data:U64, mask:U8,
+  oxReq:U1, oxKeep:U1, oxRel:U1, probePA:U64, reply:port.Reply,
+) -> (
+  done:U1@[], readData:U64@[], oxAck:U1@[], request:port.Request@[], fault:U1@[],
+) {
+  const coreClock = Clock(clock_pin=clock, enable=advance != 0 or reset)
+  reg sent:U1:[clock_pin=coreClock, ordering="old"] = 0
+  wire accepted:U1 = nil
+  wire fill:U1 = nil
+  wire id:U4 = nil
+  wire beat:U2 = nil
+  wire last:U1 = nil
+  wire payload:U128 = nil
+  wire ack:U1 = nil
+  wire written:U4 = nil
+  const read = grant & ~write & ~sent
+  const d = cache(clk=coreClock, reset=U1(reset),
+    rd_req=read, rd_pa=pa, rd_tag=3, rd_nc=0, rd_quiet=~read,
+    f_hint=0, f_req=0, f_pa=0, f_tag=0, f_cancel=0,
+    wr_req=grant & write, wr_pa=pa, wr_data=data, wr_mask=mask, wr_nc=0,
+    cbo_req=0, cbo_zero=0, cbo_keep=0, ox_req=oxReq, ox_pa=probePA,
+    ox_keep=oxKeep, ox_rel=oxRel, inv_req=0, cq_ready=accepted, cr_valid=fill, cr_slot=id,
+    cr_beat=beat, cr_last=last, cr_data=payload, cw_valid=ack, cw_slot=written)
+  // The fabric orders instruction fills through the coherent reader.
+  // Reserve the external maintenance port for the directory.
+  const b = bridge<words=words>(clock, reset, advance, l2_req=0, l2_addr=0, ox_ack=0,
+    cq_valid=d.cq_valid, cq_slot=d.cq_slot, cq_addr=d.cq_addr, cq_we=d.cq_we,
+    cq_wmask=d.cq_wmask, cq_wdata=d.cq_wdata, reply)
+  accepted = b.cq_ready
+  fill = b.cr_valid
+  id = b.cr_slot
+  beat = b.cr_beat
+  last = b.cr_last
+  payload = b.cr_data
+  ack = b.cw_valid
+  written = b.cw_slot
+  if read != 0 and d.rd_ack != 0 { sent = 1 }
+  if d.rd_valid != 0 { sent = 0 }
+  done = advance & grant & (if write != 0 { d.wr_room } else { d.rd_valid })
+  readData = d.rd_data
+  oxAck = d.ox_ack
+  request = b.request
+  fault = U1(b.fault != 0 or d.err != 0 or
+    (d.rd_valid != 0 and (sent == 0 or d.rd_resp_tag != 3)))
+}

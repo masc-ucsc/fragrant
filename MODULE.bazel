@@ -1,0 +1,20 @@
+module(
+    name = "fragrant",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "rules_shell", version = "0.10.0")
+bazel_dep(name = "livehd", version = "0.2.0")
+local_path_override(
+    module_name = "livehd",
+    path = "../livehd",
+)
+
+# Lazy alternative for developers who already built both tools next door.
+new_local_repository = use_repo_rule("@bazel_tools//tools/build_defs/repo:local.bzl", "new_local_repository")
+
+new_local_repository(
+    name = "livehd_bin",
+    build_file_content = 'exports_files(["lhd", "lhd_simrt"])',
+    path = "../livehd/bazel-bin/lhd",
+)

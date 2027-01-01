@@ -1,0 +1,99 @@
+const cfg     = import("../../common/pyrope/XSConfig")
+const micro   = import("MicroRas")
+const control = import("RasControl.RasControl")
+const stack   = import("RasStack")
+const pd      = import("PreDecode")
+const u       = import("../../backend/pyrope/IntUop")
+
+type Checkpoint<C> = (snapshot:stack.Meta<C>, action:U2, pc:micro.Addr<C>)
+
+// Save the stack cursor at each FTQ boundary. An EXU redirect keeps
+// older unretired calls, including the redirecting call itself.
+pub mod Ras<C=cfg.standard>(
+  arch:[C.retireWidth]u.Retire<C>,
+  clock:Clock,
+  fire1:U1,
+  fire2:U1,
+  fire3:U1,
+  first:micro.Prediction<C>,
+  emptyPrefix:U1=0,
+  repair:u.Cursor<C>=(offset=0, tag=0, taken=0, valid=0),
+  tag:Unsigned(bits=C.ftqBits)=0,
+  offset:Unsigned(bits=std.clog2(C.halfwords))=0,
+  flush:U1,
+  override2:U1,
+  override3:U1,
+  reset:Reset,
+  second:micro.Prediction<C>,
+  third:micro.Prediction<C>,
+) -> (early:U64@[], late:U64@[], ready:U1@[], usable:U1@[]) {
+  comptime const q = C.rasQueue
+  reg history:[q]Checkpoint<C>               = nil
+  reg head:stack.Ptr<C>:[reset_pin=reset]    = 0
+  reg retired:stack.Ptr<C>:[reset_pin=reset] = 0
+  reg tail:stack.Ptr<C>:[reset_pin=reset]    = 0
+  const room  = (tail - head)#[0..+(std.clog2(q) + 1)] < q - 2
+  const track = C.ras and (third.action == micro.push or third.action == micro.pop)
+  reg recovering:U1:[reset_pin=reset] = 0
+  ready = U1((room or !track) and recovering == 0)
+  mut after = retired
+  for i in 0..<C.retireWidth {
+    const item    = arch[i]
+    const decoded = pd.decode<C>(inst=item.x, rvc=0, valid=item.valid)
+    if C.ras and item.valid != 0 and (decoded.ras == micro.push or decoded.ras == micro.pop) {
+      wrap after += 1
+    }
+  }
+  const oldest = history[head%q]
+  reg cursors:[C.ftqSize]stack.Ptr<C>                            = nil
+  reg positions:[C.ftqSize]Unsigned(bits=std.clog2(C.halfwords)) = nil
+  reg actions:Unsigned(bits=C.ftqSize)                           = nil
+  const index    = repair.tag%C.ftqSize
+  const keep     = actions#[index] & U1(emptyPrefix == 0 and positions[index] <= repair.offset)
+  const boundary = if repair.valid != 0 { (cursors[index] + keep)#[0..+(std.clog2(q) + 1)] } else { after }
+  // Restore the cursor immediately before the redirecting call or
+  // return and replay that operation on the registered repair port.
+  const redo    = repair.valid & keep
+  const undo    = history[(boundary - redo)#[0..<std.clog2(q)]]
+  const recover = flush != 0 and (boundary != tail or redo != 0)
+  recovering = U1(recover)
+  if fire3 != 0 {
+    cursors[tag%C.ftqSize]   = tail
+    actions#[tag%C.ftqSize]  = U1(track)
+    positions[tag%C.ftqSize] = offset
+  }
+  const save = fire3 != 0 and track
+  const main = control<C>(
+    clock,
+    reset,
+    enable=U1(C.ras),
+    fire=fire3,
+    start=third.start << 1,
+    position=third.position,
+    specAction=if save { third.action } else { 0 },
+    commit=U1(retired != head),
+    action=oldest.action,
+    commitPtr=oldest.snapshot.tosw,
+    commitSp=oldest.snapshot.ssp,
+    redirect=U1(recover),
+    redirectPc=undo.pc,
+    redirectAction=if redo != 0 { undo.action } else { 0 },
+    restore=undo.snapshot,
+  )
+  const fast = micro.MicroRas<C>(clock, reset, first, second, third, fire1, fire2, fire3, override2, override3, redirect=flush, top=main.top)
+  early  = (fast.target#sext[0..<C.vaBits] << 1)#[0..+64]
+  late   = (main.top#sext[0..<C.vaBits] << 1)#[0..+64]
+  usable = U1(C.ras and fast.usable != 0)
+  // The commit port drains one operation per cycle even when several
+  // retire together. Backpressure preserves every live checkpoint.
+  if head != retired {
+    wrap head += 1
+  }
+  retired = after
+  if flush != 0 {
+    tail = boundary
+  } elif save {
+    history[tail%q] = (action=third.action, snapshot=main.meta, pc=(micro.link<C>(p=third).addr - 1)#[0..<C.vaBits])
+    wrap tail += 1
+  }
+}

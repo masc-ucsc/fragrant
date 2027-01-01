@@ -1,0 +1,43 @@
+const route = import("../jasmine/Jasmine.Jasmine")
+
+// Under full contention, rotate once per accepted beat. Post-step grant
+// shows who would own the next opportunity with the same inputs.
+test jasmine.rotation {
+  mut dut = route
+  mut cursor:U4 = 0
+  tick 80 {
+    dut.reset = clock < 2
+    dut.valid = 511
+    dut.accept = U1(clock % 7 >= 2)
+    dut.rspValid = 0
+    dut.target = 0
+    dut.ready = 0
+    step
+    if clock >= 2 and dut.accept != 0 {
+      cursor = (cursor + 1)%9
+      assert(dut.grant == 1 << cursor)
+    } else { assert(dut.grant == 0) }
+  }
+}
+
+test jasmine.replay {
+  mut dut = route
+  mut seed:U32 = 237
+  tick 512 {
+    wrap seed = seed*1664525 + 1013904223
+    dut.reset = clock < 2
+    dut.valid = seed#[0..+9]
+    dut.accept = seed#[16]
+    dut.target = clock%16
+    dut.rspValid = U1(clock%7 != 3)
+    dut.ready = seed#[23..+9]
+    step
+    assert((dut.grant & dut.valid) == dut.grant)
+    if clock < 2 or dut.target >= 9 or dut.rspValid == 0 {
+      assert(dut.reply == 0 and dut.receive == 0)
+    } else {
+      assert(dut.reply == 1 << dut.target)
+      assert((dut.receive != 0) == ((dut.reply & dut.ready) != 0))
+    }
+  }
+}

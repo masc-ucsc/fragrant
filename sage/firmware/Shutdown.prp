@@ -1,0 +1,96 @@
+// Optional position-independent Sage RV64 firmware. No stack or external
+// assembler required. Link all words together at any word-aligned SRAM
+// address. The test harness calls these same entry points with jal ra.
+// Clobbers t0-t4 and a0-a7. See soc/MANAGED.md for the calling convention.
+pub comptime const begin = 0
+pub comptime const finish = 4
+pub comptime const words = 70
+
+pub comb image(index:U7) -> (word:U32) {
+  const code:[words]U32 = (
+    // begin — Start the MCU first. Call once before tracked Garden work.
+    0x0340006f,  // jal zero, start
+    // finish — Call finish(a1) only after quiescing the system. Validate the odd page address.
+    0x600002b7,  // lui t0, 0x60000
+    0x68fff337,  // lui t1, 0x68fff
+    0x1065e063,  // bltu a1, t1, fail
+    0x690003b7,  // lui t2, 0x69000
+    0x0e75fc63,  // bgeu a1, t2, fail
+    0x1ff5fe13,  // andi t3, a1, 511
+    0x10000e93,  // addi t4, zero, 256
+    0x0fde1663,  // bne t3, t4, fail
+    0x00000513,  // addi a0, zero, 0
+    0x2468b637,  // lui a2, 0x2468b
+    0xce060613,  // addi a2, a2, -800
+    0x0a00006f,  // jal zero, program
+    // start — t0 = service base, [t1,t2) = sector. a2 = open, a3 = clean, a4 = erased.
+    0x600002b7,  // lui t0, 0x60000
+    0x68fff337,  // lui t1, 0x68fff
+    0x690003b7,  // lui t2, 0x69000
+    0x1357a637,  // lui a2, 0x1357a
+    0xbdf60613,  // addi a2, a2, -1057
+    0x2468b6b7,  // lui a3, 0x2468b
+    0xce068693,  // addi a3, a3, -800
+    0xfff00713,  // addi a4, zero, -1
+    0x02075713,  // srli a4, a4, 32
+    0x00000513,  // addi a0, zero, 0
+    0x00000893,  // addi a7, zero, 0
+    // scan — Read the first word of all 16 pages. a1 advances only over a valid prefix.
+    0x00030593,  // addi a1, t1, 0
+    0x00030793,  // addi a5, t1, 0
+    // next — Reject gaps, partial words and any leftover record after sector erase.
+    0x04f2b023,  // sd a5, 64(t0)
+    0x0ff0000f,  // fence iorw, iorw
+    0x0402be03,  // ld t3, 64(t0)
+    0x02ee0663,  // beq t3, a4, skip
+    0x08089a63,  // bne a7, zero, fail
+    0x08b79863,  // bne a5, a1, fail
+    0x1007fe93,  // andi t4, a5, 256
+    0x000e9863,  // bne t4, zero, clean
+    0x08ce1263,  // bne t3, a2, fail
+    0x00200513,  // addi a0, zero, 2
+    0x00c0006f,  // jal zero, advance
+    // clean — Only a matching pair certifies a deliberate shutdown.
+    0x06de1c63,  // bne t3, a3, fail
+    0x00100513,  // addi a0, zero, 1
+    // advance
+    0x10058593,  // addi a1, a1, 256
+    // skip
+    0x10078793,  // addi a5, a5, 256
+    0xfc7792e3,  // bne a5, t2, next
+    // Only a full, clean sector rolls over. Check every slot again before use.
+    0x02759063,  // bne a1, t2, room
+    0x00230e13,  // addi t3, t1, 2
+    0x05c2b023,  // sd t3, 64(t0)
+    0x0ff0000f,  // fence iorw, iorw
+    0x0402be83,  // ld t4, 64(t0)
+    0x040e9863,  // bne t4, zero, fail
+    0x00100893,  // addi a7, zero, 1
+    0xf9dff06f,  // jal zero, scan
+    // room — An interrupted session already has a durable open record. Reuse it.
+    0x00200e13,  // addi t3, zero, 2
+    0x03c50a63,  // beq a0, t3, done
+    // program — Program a single fresh page, then issue an independent read to verify it.
+    0x02061e13,  // slli t3, a2, 32
+    0x00be6e33,  // or t3, t3, a1
+    0x001e6e13,  // ori t3, t3, 1
+    0x05c2b023,  // sd t3, 64(t0)
+    0x0ff0000f,  // fence iorw, iorw
+    0x0402be83,  // ld t4, 64(t0)
+    0x020e9263,  // bne t4, zero, fail
+    0x04b2b023,  // sd a1, 64(t0)
+    0x0ff0000f,  // fence iorw, iorw
+    0x0402be83,  // ld t4, 64(t0)
+    0x00ce9a63,  // bne t4, a2, fail
+    0x10058593,  // addi a1, a1, 256
+    // done — Leave the sticky warning for the interrupt handler.
+    0x0382be03,  // ld t3, 56(t0)
+    0x000e1463,  // bne t3, zero, fail
+    0x00008067,  // ret
+    // fail — No valid cookie on failure. The caller decides how to recover.
+    0xfff00513,  // addi a0, zero, -1
+    0x00000593,  // addi a1, zero, 0
+    0x00008067   // ret
+  )
+  word = code[if index < words { index } else { 0 }]
+}

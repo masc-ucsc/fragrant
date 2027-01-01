@@ -1,0 +1,445 @@
+const rq  = import("../frontend/pyrope/ResolveQueue")
+const cfg = import("../common/pyrope/XSConfig")
+const ft  = import("../frontend/pyrope/WideFtq")
+const btb = import("../frontend/pyrope/MicroBtb")
+const u   = import("../backend/pyrope/IntUop")
+
+pub mod ftq(
+  clock:Clock,
+  reset:Reset,
+  push:U1,
+  reserveOnly:U1=0,
+  publishOnly:U1=0,
+  lookValid:U1=0,
+  tailPC:U64=0,
+  lookBad:U1=0,
+  pubTag:U3=0,
+  late:U1=0,
+  ready:U1,
+  flush:U1,
+  hold:U1,
+  pc:U64,
+  retire:U1,
+  cursor:U3,
+  end:U3,
+  redirect:U1,
+  ex:U1=0,
+  attr:U4=1,
+  checked:U1=0,
+  taken:U1,
+) -> (
+  count:U4@[],
+  direction:U1@[],
+  first:U64@[],
+  headPC:U64@[],
+  nextPC:U64@[],
+  pair:U1@[],
+  restore:U16@[],
+  second:U64@[],
+  sent:U2@[],
+  space:U1@[],
+  tag:U3@[],
+  target:U64@[],
+  training:U1@[],
+  used:U3@[],
+  valid:U1@[],
+  where:U3@[],
+) {
+  const C                     = cfg.params(ftqSize=4, fetchBlockSize=16, decodeWidth=2)
+  const progress:u.Cursor<C>  = (valid=retire, tag=cursor, offset=end, taken=taken)
+  const branch:btb.Update<C>  = (attr=attr, position=3, start=pc, taken=1, target=(pc + 32)#[0..+64], valid=1)
+  const resolve:btb.Update<C> = (valid=redirect, start=pc, position=end, attr=1, target=256, taken=taken)
+  const meta:ft.Meta<C>       = (
+    banks=(
+      bias=0,
+      chain=0,
+      directions=0,
+      early=0,
+      earlyBase=0,
+      even=0,
+      micro=0,
+      odd=0,
+      provider=0,
+      sc=(backward=0, globalBits=0, iteration=0),
+      scTaken=0,
+      scUsed=0,
+      tagged=0,
+    ),
+    history=5,
+    branch=branch,
+    matches=10,
+    conditional=10,
+    base=8,
+    strong=0,
+    miss=U1(attr != 1),
+    ways=0,
+    endOffset=3,
+  )
+  const packet:ft.Packet<C>   = (data=0, faults=0, size=2, start=pc, taken=1)
+  mut resolutions:[C.branches]rq.Resolve<C> = nil
+  for i in 0..<C.branches {
+    resolutions[i] = (
+      valid=U1(i == 0 and ex != 0),
+      tag=cursor,
+      pc=pc#[1..<C.vaBits],
+      offset=end,
+      target=128,
+      taken=taken,
+      miss=redirect,
+      kind=1,
+      ras=0,
+    )
+  }
+  const q = ft.WideFtq<C>(
+    resolutions,
+    ifuFire=checked,
+    ifuTag=cursor,
+    clock,
+    reset,
+    push,
+    reserve=reserveOnly | (push & (late ^ 1) & (publishOnly ^ 1)),
+    decodeTags=1 << C.ftqBits,
+    start=pc,
+    position=end,
+    override2=0,
+    at2=(pubTag + 1)#[0..+3],
+    override3=late,
+    at3=pubTag,
+    pairedRead=lookValid,
+    lookValid,
+    lookEnd=3,
+    lookWays=0,
+    look=(data=0x1234, faults=lookBad, size=2, start=tailPC, taken=0),
+    ready,
+    flush,
+    hold,
+    progress,
+    resolve,
+    meta,
+    packet,
+  )
+  reg transfer:U2:[reset_pin=reset] = 0
+  sent      = transfer
+  transfer  = if ready == 0 or q.valid == 0 { 0 } else { 1 + q.bundle.pair }
+  pair      = q.bundle.pair
+  nextPC    = q.bundle.second.start
+  count     = q.bundle.size
+  valid     = q.valid
+  headPC    = q.out.start
+  first     = q.targets[0]
+  second    = q.targets[1]
+  tag       = q.tag
+  used      = q.occupancy
+  space     = q.space
+  training  = q.train.branch.valid
+  where     = q.train.branch.position
+  direction = q.train.branch.taken
+  target    = q.train.branch.target
+  restore   = q.restore#[0..+16]
+}
+
+test ftq.recover {
+  mut d = ftq
+  d.ex       = 0
+  d.reset    = true
+  d.push     = 0
+  d.ready    = 0
+  d.hold     = 0
+  d.flush    = 0
+  d.retire   = 0
+  d.cursor   = 0
+  d.end      = 3
+  d.redirect = 0
+  d.taken    = 0
+  d.pc       = 32
+  step
+  d.reset = false
+  d.push  = 1
+  step
+  d.pc = 48
+  step
+  assert(d.used == 2 and d.headPC == 32 and d.valid == 1 and d.tag == 0)
+  d.ready = 1
+  d.pc    = 80
+  step
+  assert(d.tag == 1 and d.headPC == 48)
+  assert(d.first == 64 and d.second == 80)
+  d.pc = 96
+  step
+  assert(d.space == 0 and d.used == 4)
+  d.push   = 0
+  d.retire = 1
+  d.cursor = 0
+  d.hold   = 1
+  step
+  // Retirement alone does not synthesize a second training event.
+  assert(d.training == 0 and d.space == 1 and d.used == 3)
+  // Trap out of the next packet after its first branch. Younger packets die.
+  d.cursor = 1
+  d.end    = 1
+  step
+  d.retire = 0
+  d.flush  = 1
+  step
+  assert(d.used == 0 and d.valid == 0 and d.restore == 5)
+  d.flush = 0
+  d.hold  = 0
+  step
+  assert(d.tag == 2 and d.training == 0)
+  d.pc   = 32
+  d.push = 1
+  step
+  d.push     = 0
+  d.ready    = 0
+  d.flush    = 1
+  d.retire   = 1
+  d.cursor   = 2
+  d.redirect = 1
+  d.taken    = 1
+  // Prior history 5, final parcel at 34, actual target 256.
+  step
+  assert(d.restore == ((5 << 2) ^ (17 << 4) ^ 64))
+  d.flush    = 0
+  d.retire   = 0
+  d.redirect = 0
+  assert(d.training == 0 and d.used == 0)
+  step
+  assert(d.used == 0 and d.tag == 3)
+}
+
+test ftq.pair {
+  mut d = ftq
+  d.attr     = 1
+  d.ex       = 0
+  d.reset    = true
+  d.push     = 0
+  d.ready    = 0
+  d.hold     = 0
+  d.flush    = 0
+  d.retire   = 0
+  d.cursor   = 0
+  d.end      = 3
+  d.redirect = 0
+  d.taken    = 0
+  d.pc       = 32
+  step
+  d.reset = false
+  d.push  = 1
+  step
+  d.pc = 64
+  step
+  assert(d.pair == 1 and d.nextPC == 64 and d.count == 4)
+  d.push = 0
+  step
+  assert(d.tag == 0 and d.pair == 1)
+  d.ready = 1
+  step
+  assert(d.tag == 2 and d.valid == 0)
+}
+
+test ftq.early {
+  mut d = ftq
+  d.ex       = 0
+  d.reset    = true
+  d.push     = 0
+  d.ready    = 0
+  d.hold     = 0
+  d.flush    = 0
+  d.retire   = 0
+  d.cursor   = 0
+  d.end      = 3
+  d.redirect = 0
+  d.taken    = 1
+  d.pc       = 32
+  step
+  d.reset = false
+  d.push  = 1
+  step
+  d.push = 0
+  d.ex   = 1
+  step
+  d.ex   = 0
+  d.hold = 1
+  step
+  step
+  assert(d.training == 1 and d.where == 3 and d.target == 256)
+  // A held update survives release of its FTQ entry and a redirect
+  // at its own tag. Only a younger update would be squashed.
+  d.retire = 1
+  d.flush  = 1
+  step
+  d.retire = 0
+  d.flush  = 0
+  assert(d.training == 1 and d.used == 0 and d.space == 1 and d.target == 256)
+  d.hold = 0
+  step
+  assert(d.training == 0)
+  step
+  assert(d.used == 0 and d.training == 0)
+}
+
+test ftq.page {
+  mut d = ftq
+  d.ex       = 0
+  d.reset    = true
+  d.push     = 0
+  d.ready    = 0
+  d.hold     = 0
+  d.flush    = 0
+  d.retire   = 0
+  d.cursor   = 0
+  d.end      = 3
+  d.redirect = 0
+  d.taken    = 0
+  d.pc       = 4080
+  step
+  d.reset = false
+  d.push  = 1
+  step
+  d.pc = 4112
+  step
+  assert(d.pair == 0 and d.valid == 1 and d.count == 2)
+  d.push  = 0
+  d.ready = 1
+  step
+  assert(d.valid == 1 and d.tag == 1 and d.headPC == 4112)
+}
+
+test ftq.writeback {
+  mut d = ftq
+  tick 19 {
+    d.reset    = clock == 0
+    d.attr     = if clock == 1 { 7 } else { 10 }
+    d.pc       = if clock == 1 { 32 } else { 80 }
+    d.ex       = 0
+    d.push     = U1(clock == 1 or clock == 10)
+    d.ready    = 1
+    d.hold     = 0
+    d.flush    = U1(clock == 14)
+    d.retire   = 0
+    d.cursor   = U3(clock != 5)
+    d.end      = 3
+    d.redirect = 0
+    d.taken    = 1
+    d.checked  = U1(clock == 5 or clock == 13)
+    step
+    if clock > 0 {
+      assert(d.training == U1(clock == 8))
+      if d.training != 0 {
+        assert(d.target == 64 and d.where == 3)
+      }
+    }
+  }
+}
+
+test ftq.reissue {
+  mut d = ftq
+  tick 12 {
+    const phase      = clock%6
+    const predecoded = clock >= 6
+    d.attr        = if predecoded { 2 } else { 1 }
+    d.reset       = phase == 0
+    d.pc          = 32
+    d.reserveOnly = U1(phase == 1)
+    d.late        = U1(phase == 3)
+    d.push        = U1(phase == 3)
+    d.ready       = U1(phase >= 4)
+    d.hold        = 0
+    d.flush       = 0
+    d.retire      = 0
+    d.cursor      = 0
+    d.end         = 3
+    d.redirect    = 0
+    d.taken       = 0
+    step
+    // S3 rewinds the prefetch pointer while saving the corrected packet.
+    // An immediately ready IFU must wait for the replacement lookup.
+    // Repeat with a PredChecker miss. This time IFU already has the bytes.
+    if predecoded and phase == 3 {
+      assert(d.tag == 0 and d.valid == 1 and d.headPC == 32)
+    } elif predecoded and phase == 4 {
+      assert(d.tag == 1 and d.valid == 0)
+    } elif phase == 3 {
+      assert(d.tag == 0 and d.valid == 0)
+    } elif phase == 4 {
+      assert(d.tag == 0 and d.valid == 1 and d.headPC == 32)
+    } elif phase == 5 {
+      assert(d.tag == 1 and d.valid == 0)
+    }
+  }
+}
+
+// Reserve both packets before publication. Transfer both on the
+// first S3 edge, then publish the younger metadata without replay.
+test ftq.bypass {
+  mut d = ftq
+  d.reset       = true
+  d.ready       = 0
+  d.push        = 0
+  d.reserveOnly = 0
+  d.publishOnly = 1
+  d.lookValid   = 0
+  d.flush       = 0
+  d.hold        = 0
+  d.pc          = 32
+  d.tailPC      = 64
+  d.attr        = 1
+  d.end         = 3
+  d.retire      = 0
+  d.cursor      = 0
+  d.redirect    = 0
+  d.taken       = 0
+  step
+  d.reset       = false
+  d.reserveOnly = 1
+  step
+  d.pc = 64
+  step
+  d.reserveOnly = 0
+  d.pc          = 32
+  d.push        = 1
+  d.lookValid   = 1
+  d.lookBad     = 0
+  d.ready       = 1
+  step
+  assert(d.sent == 2)
+  d.push      = 0
+  d.lookValid = 0
+  assert(d.tag == 2 and d.valid == 0 and d.used == 1)
+  d.pubTag = 1
+  d.pc     = 64
+  d.push   = 1
+  step
+  d.push = 0
+  assert(d.used == 2 and d.valid == 0 and d.first == 64 and d.second == 96)
+}
+
+// Repeat a pair with a fault, wrong target, missing grant, and an
+// IFU stall. Only the stalled pair can transfer together at S3.
+test ftq.gates {
+  mut d = ftq
+  tick 24 {
+    const phase = clock%6
+    const round = clock/6
+    d.reset       = phase == 0
+    d.reserveOnly = U1(phase == 1 or phase == 2)
+    d.publishOnly = 1
+    d.pc          = if phase == 2 or phase == 4 { 64 } else { 32 }
+    d.push        = U1(phase == 3 or phase == 4)
+    d.attr        = 1
+    d.pubTag      = U3(phase == 4)
+    d.end         = 3
+    d.lookValid   = U1(phase == 3 and round != 2)
+    d.lookBad     = U1(round == 0)
+    d.tailPC      = if round == 1 { 96 } else { 64 }
+    d.ready       = U1(phase == 4 or (phase == 3 and round != 3))
+    step
+    if phase == 3 {
+      assert(d.sent == if round == 3 { 0 } else { 1 })
+    }
+    if phase == 4 {
+      assert(d.sent == if round == 3 { 2 } else { 1 })
+      assert(d.tag == 2)
+    }
+  }
+}

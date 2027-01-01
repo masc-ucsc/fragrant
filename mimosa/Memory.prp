@@ -1,0 +1,169 @@
+const tl = import("../jasmine/Link")
+const dc = import("pyrope/minion_dcache_pkg")
+const et = import("pyrope/minion_pkg")
+
+pub type Miss = (id:U5, source:U1, wdata:U1, opcode:U5, address:U40, data:U20, size:U3, qwen:U4, subopcode:U7)
+pub type Evict = (id:U5, source:U1, wdata:U1, opcode:U5, address:U40, data:U256, size:U3, qwen:U4, subopcode:U7)
+pub type Response = (id:U8, dest:U1, wdata:U1, opcode:U2, data:U256, size:U3, qwen:U4)
+
+// One 32-byte instruction buffer plus the Minion's own data L1. Each
+// F1 handshake advances the request to F2. Drive the F5 response four
+// cycles after acceptance so the frontend registers data and valid at F6.
+pub mod Memory(
+  clock:Clock, reset:Reset, fetch:U1, pc:U49, flush:U1,
+  loadValid:U3, load:Miss, writeValid:U2, write:Evict, dataReady:U1,
+  txr:U1, rxv:U1, rx:tl.Packet,
+) -> (
+  fetchReady:U1@[], fetched:U1@[], instruction:U256@[], fetchFault:U1@[],
+  loadReady:U3@[], writeReady:U2@[], dataValid:U1@[], response:Response@[],
+  txv:U1@[], tx:tl.Packet@[], rxr:U1@[], fault:U1@[],
+) {
+  comptime const idle = 0
+  comptime const issue = 1
+  comptime const waiting = 2
+  comptime const deliver = 3
+  reg state:U2 = idle
+  reg turn:U2:[ordering="old"] = 0
+  reg addr:U32 = nil
+  reg size:U3 = nil
+  reg source:U5 = nil
+  reg dest:U1 = nil
+  reg writing:U1 = 0
+  reg code:U1 = 0
+  reg another:U1 = 0
+  reg writeHigh:U1 = 0
+  reg writeLine:U26 = nil
+  reg lane:U2:[ordering="old"] = 0
+  reg buffer:U256 = nil
+  reg errorSeen:U1 = 0
+  reg bad:U1 = 0
+  reg tag:U27 = nil
+  reg lineValid:U1 = 0
+  reg line:U256 = nil
+  reg lineError:U1 = 0
+  reg delay:U4:[ordering="old"] = 0
+  reg fetchData:U256:[ordering="old"] = nil
+  reg fetchError:U1:[ordering="old"] = 0
+  const active = U1(reset) == 0
+  const outside = pc >= 1 << 32
+  const found = lineValid != 0 and tag == pc#[5..<32]
+  fetchReady = U1(active and delay == 0 and flush == 0 and (found or outside))
+  const take = fetchReady & fetch
+  delay = ((delay << 1) | take)#[0..+4]
+  if take != 0 {
+    fetchData = line
+    fetchError = U1(outside) | lineError
+    if outside { errorSeen = 1 }
+  }
+  fetched = delay#[3]
+  instruction = fetchData
+  fetchFault = fetchError
+  fault = errorSeen
+
+  // The Minion's request mux drives valid only on a ready lane. Alternate
+  // ready windows so a write and a miss can never be consumed together.
+  // A full eviction arrives as two 32-byte requests. A refill issued
+  // between them can get stale data even after the CPU's TensorWait.
+  // Keep accepting writes until the upper half has drained.
+  const available = state == idle and active
+  const canRead = available and writeHigh == 0
+  loadReady = if canRead and turn == 1 { 7 } else { 0 }
+  writeReady = if available and turn == 2 { 3 } else { 0 }
+  txv = U1(state == issue and active)
+  rxr = U1(state == waiting and active)
+  mut beat:tl.Packet = tl.idle
+  beat.target = 30
+  beat.ch = tl.A
+  beat.opcode = if writing != 0 { 0 } else { 4 }
+  beat.addr = if writing != 0 { (addr + (lane << 3))#[0..+32] } else { addr }
+  beat.size = if writing != 0 { 3 } else { size }
+  beat.mask = 255
+  beat.data = buffer#[(lane << 6)..+64]
+  beat.tl_source = source
+  tx = beat
+  dataValid = U1(active and state == deliver)
+  response = (id=source, dest=dest, wdata=writing, data=buffer, size=size, qwen=15,
+              opcode=if bad != 0 { et.EtLinkRspErr } elif writing != 0 { et.EtLinkRspAck } else { et.EtLinkRspAckData })
+
+  if state == idle {
+    turn = if turn == 2 { 0 } else { (turn + 1)#[0..+2] }
+    lane = 0
+    another = 0
+    bad = 0
+    if canRead and turn == 0 and fetch != 0 and not outside and not found and flush == 0 {
+      addr = pc#[5..<32] << 5
+      size = 5
+      source = 0
+      writing = 0
+      code = 1
+      state = issue
+    } elif (loadValid & loadReady) != 0 {
+      code = 0
+      writing = 0
+      source = load.id
+      dest = load.source
+      size = load.size
+      addr = load.address#[0..<32]
+      if load.opcode == dc.EtLinkReqRead and load.address < 1 << 32 and
+         ((load.size == 6 and load.address#[0..+6] == 0) or (load.size == 5 and load.address#[0..+5] == 0)) {
+        another = U1(load.size == 6)
+        state = issue
+      } else {
+        bad = 1
+        errorSeen = 1
+        state = deliver
+      }
+    } elif (writeValid & writeReady) != 0 {
+      code = 0
+      writing = 1
+      source = write.id
+      dest = write.source
+      size = write.size
+      buffer = write.data
+      // A cache writeback presents the same 64-byte base twice, low half first.
+      const full = write.size == 6 and write.id == dc.EtLinkCoreMissIdWriteBack
+      const second = full and writeHigh != 0
+      addr = write.address#[0..<32] | (U1(second) << 5)
+      if write.opcode == dc.EtLinkReqWrite and write.address < 1 << 32 and write.qwen == 15 and
+         ((full and write.address#[0..+6] == 0 and (not second or write.address#[6..<32] == writeLine)) or
+          (write.size == 5 and write.address#[0..+5] == 0)) {
+        if full {
+          writeLine = write.address#[6..<32]
+          writeHigh = writeHigh ^ 1
+        }
+        state = issue
+      } else {
+        bad = 1
+        errorSeen = 1
+        state = deliver
+      }
+    }
+  } elif state == issue and txr != 0 {
+    state = waiting
+  } elif state == waiting and rxv != 0 {
+    const failed = rx.denied != 0 or rx.corrupt != 0 or rx.ch != tl.D or rx.tl_source != source or rx.opcode != (writing ^ 1)
+    bad = bad | U1(failed)
+    if failed { errorSeen = 1 }
+    mut assembled = buffer
+    assembled#[(lane << 6)..+64] = rx.data
+    if writing == 0 { buffer = assembled }
+    wrap lane += 1
+    if lane != 3 {
+      if writing != 0 { state = issue }
+    } elif code != 0 {
+      tag = addr#[5..<32]
+      line = assembled
+      lineValid = 1
+      lineError = bad | U1(failed)
+      state = idle
+    } elif writing != 0 and size == 6 {
+      state = idle
+    } else { state = deliver }
+  } elif state == deliver and dataReady != 0 {
+    if another != 0 {
+      another = 0
+      state = waiting
+    } else { state = idle }
+  }
+  if flush != 0 { lineValid = 0 }
+}

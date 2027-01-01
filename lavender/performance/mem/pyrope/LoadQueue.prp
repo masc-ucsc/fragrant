@@ -1,0 +1,676 @@
+const pf       = import("Stride.Train")
+const dispatch = import("MemoryDispatch.MemoryDispatch")
+const dtlb     = import("../../cache/pyrope/LoadTranslation")
+const spec     = import("../../backend/pyrope/LoadWake")
+const choose   = import("ReplaySelect.ReplaySelect")
+const cfg      = import("../../common/pyrope/XSConfig")
+const line     = import("../../cache/pyrope/Line")
+const u        = import("../../backend/pyrope/IntUop")
+const order    = import("Order")
+const scalar   = import("ScalarAccess")
+const decision = import("LoadReplay")
+const replay   = import("LoadQueueReplay.LoadQueueReplay")
+const predict  = import("StoreSet.StoreSet")
+
+type Entry<C> = (
+  limit:Unsigned(bits=std.clog2(C.storeQueue) + 1),
+  slot:u.Index<C>,
+  base:u.Tag<C>,
+  dst:u.Tag<C>,
+  hashPc:U25,
+  x:U32,
+  vector:Unsigned(bits=C.opBits + 1),
+  barrier:Unsigned(bits=C.opBits + 1),
+  strict:U1,
+  store:Unsigned(bits=std.clog2(C.storeQueue)),
+)
+
+// Vector execution can overlap scalar address generation. An older
+// vector store must complete before a scalar result is used.
+comb overlap<C>(x:U32) -> (allowed:Bool) {
+  const op = x#[0..+7]
+  allowed = C.hasVPU and C.loadSpeculation and (u.vectorMemory(x) or (op == 0x57 and x#[12..+3] != 7))
+}
+
+// The virtual LQ retains loads through retirement. Each pipe selects its
+// oldest ready load. A response consumes the original slot at S2, even
+// when the next address issued on that pipe belongs to a different load.
+pub mod LoadQueue<C=cfg.standard>(
+  arch:[C.retireWidth]u.Retire<C>,
+  probeLoads:U1=0,
+  truncate:U1=0,
+  translation:dtlb.Reply<C>=(busy=0, cause=0, miss=0, physical=0, va=0),
+  storeDone:U1=0,
+  storeDequeue:U2=0,
+  barrierDone:U1,
+  vectorCommits:Unsigned(bits=std.clog2(C.commitWidth + 1))=0,
+  fpEnabled:U1=0,
+  bankRetry:Unsigned(bits=C.loads),
+  handled:Unsigned(bits=C.loads),
+  wake:[C.l2Banks + 1]line.Query,
+  busy:Unsigned(bits=C.intPregs),
+  clock:Clock,
+  cut:u.Cut<C>=(head=0, slot=0, valid=0),
+  decode:[C.decodeWidth]Unsigned(bits=std.clog2(C.waitTableSize)),
+  enable:Unsigned(bits=C.decodeWidth),
+  fire:Unsigned(bits=C.renameWidth),
+  flush:U1,
+  forward:[C.loads]order.Forward<C>,
+  revoke:Unsigned(bits=C.loads)=0,
+  grant:Unsigned(bits=C.loads),
+  head:u.Index<C>,
+  ops:[C.renameWidth]u.Op<C>,
+  pc:U64,
+  rarFull:U1,
+  rarSpace:Unsigned(bits=C.loads),
+  reply:[C.loads]line.Reply,
+  reset:Reset,
+  resolved:[C.storePipes]order.Address<C>,
+  resolving:Unsigned(bits=C.storeQueue),
+  retry:U1,
+  train:order.Train<C>,
+  unresolved:Unsigned(bits=C.storeQueue),
+  missingData:Unsigned(bits=C.storeQueue),
+  storeTail:Unsigned(bits=std.clog2(C.storeQueue)),
+  room:Unsigned(bits=C.loads),
+  values:[C.loads]U64,
+) -> (
+  again:U1@[],
+  anchored:U1@[],
+  blocked:U1@[],
+  earlyFp:Unsigned(bits=C.loads)@[],
+  earlyInt:spec.Notice<C>@[],
+  forwarded:U1@[],
+  fpWrite:Unsigned(bits=C.loads)@[],
+  issued:U1@[],
+  loads:[C.loads]order.Match<C>@[],
+  lookup:[C.loads]order.Match<C>@[],
+  oldest:Unsigned(bits=C.opBits + 1)@[],
+  probes:dtlb.Probe<C>@[],
+  query:Unsigned(bits=C.loads)@[],
+  reads:[C.loads]line.Read@[],
+  sample:[C.loads]line.Read@[],
+  space:U1@[],
+  speculative:U1@[],
+  strideL1:line.Query@[],
+  strideL2:line.Query@[],
+  tags:[C.loads]u.Operand<C>@[],
+  tlbRetry:U1@[],
+  watch:[C.loads]order.Watch<C>@[],
+  wb:[C.loads]u.Result<C>@[],
+) {
+  comptime const n = C.loadQueue
+  comptime const b = std.clog2(n)
+  comptime const p = C.loads
+  comptime const d = C.dCycles
+  cassert(n >= C.renameWidth and n >= p and n >= 2 and C.decodeWidth == C.renameWidth)
+  // C_SMF waits for the SQ dequeue pointer to reach the load's
+  // allocation boundary, including older stores in the same dispatch.
+  // The extra bit distinguishes a full ring from an empty one. C_FF
+  // waits only for the selected store's data.
+  comptime const s = std.clog2(C.storeQueue)
+  reg allocated:Unsigned(bits=s + 1):[reset_pin=reset] = 0
+  reg dequeued:Unsigned(bits=s + 1):[reset_pin=reset]  = 0
+  reg multi:Unsigned(bits=n):[reset_pin=reset]         = 0
+  reg missing:Unsigned(bits=n):[reset_pin=reset]       = 0
+  reg producer:[n]Unsigned(bits=s)                     = nil
+  mut drain                      = multi
+  mut waitData                   = missing
+  mut storeWait:Unsigned(bits=n) = 0
+  reg queue:[n]Entry<C>                           = nil
+  reg ready:Unsigned(bits=n):[reset_pin=reset]    = 0
+  reg waiting:Unsigned(bits=n):[reset_pin=reset]  = 0
+  reg first:Unsigned(bits=b):[reset_pin=reset]    = 0
+  reg tail:Unsigned(bits=b):[reset_pin=reset]     = 0
+  reg used:Unsigned(bits=b + 1):[reset_pin=reset] = 0
+  // A compressed group can include several loads. Waiting for each
+  // lane to reach the ROB head deadlocks the group. Snapshot the number
+  // of preceding serial operations instead. At most opSlots are live.
+  reg served:Unsigned(bits=C.opBits + 1):[reset_pin=reset]   = 0
+  reg barriers:Unsigned(bits=C.opBits + 1):[reset_pin=reset] = 0
+  reg vectors:Unsigned(bits=C.opBits + 1):[reset_pin=reset]  = 0
+  reg retired:Unsigned(bits=C.opBits + 1):[reset_pin=reset]  = 0
+  reg visible:Unsigned(bits=C.opBits + 1):[reset_pin=reset]  = 0
+  const current = visible
+  visible = if flush != 0 { 0 } else { retired }
+  const retiring      = arch[0].x
+  const orderedVector = overlap<C>(x=retiring)
+  const vectorDone    = U1(orderedVector and retiring#[0..+7] == 0x27) & barrierDone
+  retired = if flush != 0 { 0 } else { (retired + vectorDone + (storeDone & probeLoads))#[0..+(C.opBits + 1)] }
+  space   = U1(used + C.renameWidth <= n)
+  // Only occupied cells participate. ROB slots can recur in stale cells
+  // and the replay may cut across either circular pointer wrap.
+  mut keep:Unsigned(bits=b + 1) = 0
+  mut retained:Unsigned(bits=n) = 0
+  anchored = 0
+  for i in 0..<n {
+    const rank = (i + n - first)%n
+    if rank < used and queue[i].slot == cut.slot {
+      keep     = rank#[0..+b]
+      anchored = 1
+    }
+  }
+  const target = (first + keep)%n
+  const anchor = queue[target%n]
+  const pred   = predict<C>(clock, reset, decode, enable, fire, flush, truncate, limit=anchor.limit, ops, pc, retry, train, tail=storeTail, resolved)
+  // TLB misses retain the virtual queue entry. Coalesce misses while
+  // the walk is active, then recheck the shared TLB on every pipe.
+  // An older mapped store still has a virtual SQ address. Let the
+  // younger load start translation, then wait for the physical store
+  // buffer. A vector memory operation uses the same visibility count.
+  reg park:Unsigned(bits=n):[reset_pin=reset] = 0
+  mut parked = park
+  reg walkWait:Unsigned(bits=n):[reset_pin=reset] = 0
+  mut waitingPage = if translation.busy != 0 { walkWait } else { 0 }
+  // LoadQueueReplay.s1 selects the original VA along with the uop.
+  // Reissuing never consumes an integer RF port or re-reads a stale tag.
+  reg replayVa:[n]U64 = nil
+  wire offers:Unsigned(bits=p*n) = nil
+  wire priority:Unsigned(bits=n) = nil
+  wire bypass:Unsigned(bits=p)   = nil
+  wire defer:Unsigned(bits=n)    = nil
+  // Include in-flight loads in the writeback frontier until S2 succeeds.
+  reg unfinished:Unsigned(bits=n):[reset_pin=reset] = 0
+  mut oldestIndex:Unsigned(bits=b)         = 0
+  mut pending                              = unfinished
+  mut beat:Unsigned(bits=p)                = 0
+  mut lines:[p]line.Key                    = nil
+  mut frontier:Unsigned(bits=C.opBits + 1) = C.opSlots
+  mut waitingNext                          = waiting
+  mut canceled:Unsigned(bits=n)            = 0
+  mut best:[p]Unsigned(bits=C.opBits + 1)  = nil
+  mut replayPort:Unsigned(bits=p)          = 0
+  mut pick:[p]Unsigned(bits=b)             = 0
+  for j in 0..<p {
+    best[j] = C.opSlots
+  }
+  reg bank:[n]Unsigned(bits=std.clog2(p + 1)) = nil
+  const routing = dispatch<N=n, P=p>(clock, reset, flush, bank, waiting=ready & ~defer & ~priority)
+  for i in 0..<n {
+    mut j = bank[i]%p
+    for port in 0..<p {
+      if offers#[port*n + i] != 0 {
+        j = port
+      }
+    }
+    const op   = queue[i]
+    const rank = order.distance<C>(head, slot=op.slot)
+    retained#[i] = U1((i + n - first)%n < keep)
+    canceled#[i] = u.squash<C>(cut, slot=op.slot).kill | U1(truncate != 0 and op.slot == cut.slot)
+    if unfinished#[i] != 0 and canceled#[i] == 0 and rank < frontier {
+      frontier    = rank
+      oldestIndex = i
+    }
+    // Compare the extended pointers. A replay may arrive after its last
+    // older store has already left the queue.
+    const remaining = (op.limit - dequeued)#[0..+(s + 1)]
+    drain#[i]    &= U1(remaining != 0 and remaining <= C.storeQueue)
+    waitData#[i] &= missingData#[producer[i]]
+    // The registered SQ pointer drives S0.
+    storeWait#[i] = drain#[i] | waitData#[i]
+    const dependent = waiting#[i] != 0 and unresolved#[op.store] != 0
+    waitingNext#[i] = U1(dependent)
+    if op.vector == current {
+      parked#[i] = 0
+    }
+    if canceled#[i] == 0
+      and !dependent
+      and storeWait#[i] == 0
+      and ready#[i] != 0
+      and waitingPage#[i] == 0
+      and parked#[i] == 0
+      and defer#[i] == 0
+      and (priority#[i] != 0 or busy#[op.base] == 0)
+      and op.barrier == served
+      and (priority#[i] > replayPort#[j] or (priority#[i] == replayPort#[j] and rank < best[j])) {
+      replayPort#[j] = priority#[i]
+      best[j]        = rank
+      pick[j]        = i
+    }
+  }
+  oldest = frontier
+  mut granted:Unsigned(bits=n)   = 0
+  mut next                       = ready
+  mut finished:Unsigned(bits=p)  = 0
+  mut replaying:Unsigned(bits=p) = 0
+  mut noEntry:Unsigned(bits=p)   = 0
+  mut fast:Unsigned(bits=p)      = 0
+  mut missed:Unsigned(bits=p)    = 0
+  mut fromHead:Unsigned(bits=p)  = 0
+  mut serviced                   = handled
+  mut idx:Unsigned(bits=p*b)     = nil
+  speculative = 0
+  forwarded   = 0
+  blocked     = 0
+  issued      = 0
+  probes      = (tail=0, va=0, valid=0)
+  tlbRetry    = 0
+  mut learn:U1     = 0
+  mut hashPc:U25   = 0
+  mut training:U64 = 0
+  earlyInt = (slots=0, tags=0, valid=0)
+  for j in 0..<p {
+    reg valid:Unsigned(bits=d):[reset_pin=reset] = 0
+    reg stageIdx:[d]Unsigned(bits=b)             = nil
+    reg address:[d]U64                           = nil
+    // Register the winning queue index alongside the RF address.
+    // Keep a blocked request selectable until its bank grants it.
+    const candidate = queue[pick[j]%n]
+    // Reserve the following address cycle for the high word. The
+    // tail uses the same LQ index and needs no second RF read.
+    reg tailPending:U1:[reset_pin=reset]              = 0
+    reg tailVa:U64                                    = nil
+    reg tailBytes:U3                                  = nil
+    reg splitHeads:Unsigned(bits=d):[reset_pin=reset] = 0
+    reg tails:Unsigned(bits=d):[reset_pin=reset]      = 0
+    reg masks:[d]U8                                   = nil
+    reg joinHead:U1:[reset_pin=reset]                 = 0
+    reg savedCauses:decision.Causes                   = nil
+    reg savedAddr:U64                                 = nil
+    reg savedProducer:Unsigned(bits=s)                = nil
+    reg savedFresh:U1                                 = nil
+    reg savedHandled:U1                               = nil
+    const trailing = tailPending
+    reg selected:Unsigned(bits=b)     = nil
+    reg accepted:U1:[reset_pin=reset] = 0
+    // NewLoadUnit S3 sends an accepted fast replay straight to S0.
+    // The unaligned tail owns S0 first.
+    // Save the original VA so a retry cannot observe a recycled RF tag.
+    reg rapid:U1:[reset_pin=reset]  = 0
+    reg retryIndex:Unsigned(bits=b) = nil
+    reg retryVa:U64                 = nil
+    const immediate = rapid != 0 and u.squash<C>(cut, slot=queue[retryIndex%n].slot).kill == 0
+    const liveBase  = accepted != 0 and u.squash<C>(cut, slot=queue[selected%n].slot).kill == 0
+    const queued    = replayPort#[j] != 0 and trailing == 0 and !immediate
+    const start     = queued or immediate or (liveBase and revoke#[j] == 0) or (trailing != 0 and u.squash<C>(cut, slot=queue[selected%n].slot).kill == 0)
+    if liveBase and (queued or immediate or revoke#[j] != 0) {
+      // The RF result was revoked or lost arbitration. Retry without creating
+      // a cache request or consuming a replay queue entry.
+      next#[selected] = 1
+    }
+    const currentIndex = if queued { pick[j] } elif immediate { retryIndex } else { selected }
+    const incoming     = queue[currentIndex%n]
+    const virtual      = if trailing != 0 { tailVa }
+      elif immediate { retryVa }
+      elif queued { replayVa[pick[j]%n] }
+      else { (values[j] + incoming.x#sext[20..+12])#[0..+64] }
+    const endByte      = virtual#[0..+3] + (1 << incoming.x#[12..+2])
+    const headBeat     = C.hardwareLoadMisalign and trailing == 0 and endByte > 8
+    const byteMask     = if trailing != 0 { ((1 << tailBytes) - 1)#[0..+8] } else { order.bytes(address=virtual, size=incoming.x#[12..+2])#[0..+8] }
+    const aligned      = (virtual & ((1 << incoming.x#[12..+2]) - 1)) == 0
+    const translate    = probeLoads & U1(start and (aligned or C.hardwareLoadMisalign))
+    const pause        = translate != 0 and trailing == 0 and incoming.vector != current
+    const launch       = start and !pause
+    const inject       = launch and headBeat
+    tailPending = U1(inject and flush == 0)
+    tailVa      = (((virtual >> 3) + 1)#[0..+61] << 3)#[0..+64]
+    tailBytes   = endByte#[0..+3]
+    if launch and trailing == 0 and !immediate and !queued {
+      replayVa[currentIndex%n] = virtual
+    }
+    if queued {
+      granted#[pick[j]] = 1
+      next#[pick[j]]    = 0
+    }
+    const request = best[j] < C.opSlots and replayPort#[j] == 0 and !inject
+    tags[j] = (slot=candidate.slot, tag=candidate.base, valid=U1(request))
+    if request and grant#[j] != 0 {
+      granted#[pick[j]] = 1
+      next#[pick[j]]    = 0
+    }
+    selected = if inject { currentIndex } else { pick[j] }
+    accepted = U1(request and grant#[j] != 0 and flush == 0)
+    issued   |= U1(launch)
+    if pause {
+      next#[currentIndex]   = 1
+      parked#[currentIndex] = 1
+      tlbRetry              |= translation.miss#[j]
+    }
+    probes.tail#[j]       = trailing
+    probes.valid#[j]      = translate
+    probes.va#[64*j..+64] = virtual
+    const launchAddress = if translate != 0 { translation.physical#[64*j..+64] } else { virtual }
+    const miss          = translate & translation.miss#[j]
+    const failure       = if translate != 0 { translation.cause#[6*j..+6] } else { 0 }
+    reg lookupMiss:Unsigned(bits=d):[reset_pin=reset] = 0
+    reg faults:[d]U6                                  = nil
+    reg original:[d]U64                               = nil
+    // SQ selection is sampled one edge before the load response.
+    comptime const s1 = if d > 1 { d - 2 } else { 0 }
+    const early    = if d == 1 { launchAddress } else { address[s1] }
+    const lookupOp = if d == 1 { incoming } else { queue[stageIdx[s1]%n] }
+    const announce = if d == 1 { U1(launch) } else { valid#[s1] & (u.squash<C>(cut, slot=lookupOp.slot).kill ^ 1) }
+    const checked  = if d == 1 { miss == 0 and failure == 0 } else { lookupMiss#[s1] == 0 and faults[s1] == 0 }
+    sample[j] = (valid=announce & U1(checked), address=early, size=lookupOp.x#[12..+2], age=order.distance<C>(head, slot=lookupOp.slot), covered=0)
+    // Only the last beat can promise a register result.
+    const promise = announce & (if d == 1 { U1(!headBeat) } else { splitHeads#[s1] ^ 1 })
+    earlyFp#[j]                             = promise & U1(lookupOp.x#[0..+7] == 7)
+    earlyInt.valid#[j]                      = promise & U1(lookupOp.x#[0..+7] == 3)
+    earlyInt.tags#[j*C.tagBits..+C.tagBits] = lookupOp.dst
+    earlyInt.slots#[j*C.opBits..+C.opBits]  = lookupOp.slot
+    // Keep a same-sector split in one SQ age comparison. The separate
+    // high-word lookup still supplies its own data on the next beat.
+    const firstHalf = if d == 1 { headBeat } else { splitHeads#[s1] != 0 }
+    const requested = if firstHalf and early#[3] == 0 {
+      order.bytes(address=early, size=lookupOp.x#[12..+2]).mask
+    } elif d == 1 {
+      byteMask
+    } else {
+      masks[s1]
+    }
+    lookup[j] = (mask=requested, slot=lookupOp.slot, word=early#[3..+61])
+    const active               = valid#[d - 1] != 0 and (tails#[d - 1] == 0 or joinHead != 0) and u.squash<C>(cut, slot=queue[stageIdx[d - 1]%n].slot).kill == 0
+    const retryMap             = lookupMiss#[d - 1]
+    const fault                = faults[d - 1]
+    const index                = stageIdx[d - 1]
+    const addr                 = address[d - 1]
+    const op                   = queue[index%n]
+    const size                 = op.x#[12..+2]
+    const fp                   = op.x#[0..+7] == 7
+    const invalid              = fp and (fpEnabled == 0 or (8 << size) > C.fLen or (8 << size) < C.minFLen)
+    const misaligned           = !C.hardwareLoadMisalign and (addr & ((1 << size) - 1)) != 0
+    const entry:order.Match<C> = (mask=masks[d - 1], slot=op.slot, word=addr#[3..+61])
+    const unused               = ((masks[d - 1] >> addr#[0..+3]) ^ 255)#[0..+8]
+    reads[j] = (
+      // A matching SQ address without its data cannot cover a cache miss.
+      covered=unused | (if forward[j].blocked == 0 { (forward[j].mask >> addr#[0..+3])#[0..+8] } else { 0 }),
+      age=order.distance<C>(head, slot=op.slot),
+      valid=U1(active and !misaligned and !invalid and retryMap == 0 and fault == 0),
+      address=addr,
+      size=size,
+    )
+    loads[j] = entry
+    const f = forward[j]
+    // Only an older, overlapping store should revoke this load.
+    // Remove resolving indices before allocating a RAW watch.
+    const remaining = f.unknown & unresolved & (resolving ^ ((1 << C.storeQueue) - 1))
+    const deps      = remaining != 0
+    // Older vector stores must be visible at S1. An older vector
+    // read competes for the cache ports but cannot change their data.
+    mut nuke = f.nuke | U1(op.vector != current)
+    for k in 0..<C.storePipes {
+      const st = resolved[k]
+      if st.valid != 0 and f.unknown#[st.idx] != 0 {
+        nuke |= U1(order.lanes<C>(st=st.entry, ld=entry) != 0)
+      }
+    }
+    const waitingStore = U1(deps and op.strict != 0)
+    const unavailable  = U1(reply[j].ready == 0)
+    const cause        = decision.classify(
+      trouble=1,
+      uncache=0,
+      uncachedRetry=0,
+      nc=0,
+      multiple=f.multiple,
+      ambiguous=waitingStore,
+      tlb=retryMap,
+      special=0,
+      missing=f.blocked,
+      nack=unavailable & (handled#[j] ^ 1) & (bankRetry#[j] ^ 1),
+      miss=unavailable & handled#[j],
+      conflict=bankRetry#[j],
+      rar=rarSpace#[j] ^ 1,
+      raw=U1(deps and room#[j] == 0),
+      nuke,
+      nukeFirst=0,
+      fresh=f.fresh,
+    )
+    // A split request has one replay owner. The head can fault on its
+    // own, but a retry waits for the tail and keeps the head's MSHR key,
+    // store dependency and cause even when the tail also fails.
+    const lead       = splitHeads#[d - 1]
+    const lastHalf   = tails#[d - 1]
+    const route      = choose(
+      valid=U1(active),
+      killed=flush,
+      clean=U1(!misaligned and !invalid),
+      trouble=1,
+      causes=cause.causes,
+      any=U1(cause.causes != 0),
+      fast=cause.fast & (lastHalf ^ 1) & (lead ^ 1),
+      error=0,
+      split=lead,
+      joined=lastHalf,
+      head=savedCauses,
+      headRetry=U1(savedCauses != 0),
+      roundRobin=0,
+      grant=1,
+      ready=1,
+    )
+    const why        = route.selected
+    const replayAddr = if route.fromHead != 0 { savedAddr } else { addr }
+    beat#[j]     = U1(replayAddr#[0..+6] >= C.beatBytes)
+    lines[j]     = replayAddr#[6..+58]
+    fromHead#[j] = route.fromHead
+    serviced#[j] = if route.fromHead != 0 { savedHandled } else { handled#[j] }
+    const hazard = (f.blocked | f.multiple | waitingStore | nuke) != 0 or (deps and room#[j] == 0)
+    const hold   = hazard or rarSpace#[j] == 0
+    const finish = active and route.fromHead == 0 and (invalid or misaligned or fault != 0 or (retryMap == 0 and route.required == 0))
+    const bad    = invalid or misaligned or fault != 0 or reply[j].bad != 0
+    if finish and !bad and lead == 0 and lastHalf == 0 and learn == 0 and f.mask == 0 {
+      learn    = 1
+      hashPc   = op.hashPc
+      training = addr
+    }
+    const track = finish and !bad and deps
+    query#[j] = U1(active and retryMap == 0 and !bad and !hazard and reply[j].ready != 0)
+    const complete = finish and (lead == 0 or bad)
+    joinHead     = U1(active and lead != 0 and !complete and flush == 0)
+    finished#[j] = U1(complete)
+    if complete {
+      pending#[index] = 0
+    }
+    watch[j]    = (valid=U1(track), entry=entry, pending=remaining)
+    speculative |= U1(track)
+    forwarded   |= U1(finish and !bad and f.mask != 0)
+    blocked     |= U1(active and hold)
+    const shift = addr#[0..+3] << 3
+    const prior = (reply[j].data << shift)#[0..+64]
+    const data  = line.overlay(prior, value=f.data, lanes=f.mask)
+    reg low:U64 = nil
+    reg bits:U7 = nil
+    const word   = (data >> shift)#[0..+64]
+    const joined = if tails#[d - 1] != 0 { low | (word << bits)#[0..+64] } else { word }
+    low  = word
+    bits = (64 - shift)#[0..+7]
+    const result = scalar.extend(f=op.x#[12..+3], readData=joined)
+    // LoadPipe returns the cache data at S2. NewLoadUnit drives the
+    // register file and ROB at S3. Suppress the response on recovery.
+    reg resultS3:u.Result<C>         = nil
+    reg validS3:U1:[reset_pin=reset] = 0
+    reg floating:U1                  = nil
+    const live = validS3 & (u.squash<C>(cut, slot=resultS3.slot).kill ^ 1)
+    fpWrite#[j]   = floating & live
+    floating      = U1(fp)
+    wb[j]         = resultS3
+    wb[j].valid   = live
+    validS3       = U1(complete and flush == 0)
+    resultS3      = (
+      cause=if invalid { 2 } elif misaligned { 4 } elif fault != 0 { fault } else { 5 },
+      dst=op.dst,
+      next=0,
+      redirect=0,
+      slot=op.slot,
+      taken=0,
+      trap=U1(bad),
+      tval=if invalid {
+        op.x
+      } else {
+        original[d - 1]
+      },
+      valid=U1(complete),
+      value=if fp and size == 1 { 0xffffffffffff0000 | result#[0..+16] } elif fp and size == 2 { 0xffffffff00000000 | result#[0..+32] } else { result },
+    )
+    idx#[j*b..+b] = index
+    // Resolve S0 contention after the replay bank selects its offer.
+    // A split reserves the next beat, so keep a displaced fast retry
+    // selectable in the load queue instead of losing its request.
+    rapid      = bypass#[j] & U1(!inject)
+    retryIndex = index
+    retryVa    = original[d - 1]
+    if active and lead == 0 and !finish {
+      next#[index] = U1(inject or bypass#[j] == 0)
+      if why#[3] != 0 {
+        waitingPage#[index] = translation.busy
+        tlbRetry            = 1
+      }
+      if op.vector != current {
+        parked#[index] = 1
+      }
+      if why#[3] == 0 {
+        drain#[index]    = why#[1]
+        waitData#[index] = why#[4] & ((if route.fromHead != 0 { savedFresh } else { f.fresh }) ^ 1)
+        producer[index]  = if route.fromHead != 0 { savedProducer } else { f.producer }
+      }
+      replaying#[j] = why#[3] ^ 1
+      noEntry#[j]   = why#[9]
+      missed#[j]    = why#[6]
+      fast#[j]      = route.direct & U1(tails#[d - 1] == 0 and op.vector == current)
+    }
+    savedCauses   = cause.causes
+    savedAddr     = addr
+    savedProducer = f.producer
+    savedFresh    = f.fresh
+    savedHandled  = handled#[j]
+    tails         = ((tails << 1) | trailing)#[0..+d]
+    splitHeads    = ((splitHeads << 1) | U1(inject))#[0..+d]
+    lookupMiss    = ((lookupMiss << 1) | miss)#[0..+d]
+    valid         = if flush != 0 { 0 } else { ((valid << 1) | U1(launch))#[0..<d] }
+    for i in 0..<d {
+      comptime const k = d - 1 - i
+      if k == 0 {
+        masks[k]    = byteMask
+        stageIdx[k] = currentIndex
+        original[k] = if translate != 0 { translation.va#[64*j..+64] } else { virtual }
+        faults[k]   = failure
+        address[k]  = launchAddress
+      } else {
+        masks[k]    = masks[k - 1]
+        stageIdx[k] = stageIdx[k - 1]
+        original[k] = original[k - 1]
+        faults[k]   = faults[k - 1]
+        address[k]  = address[k - 1]
+      }
+    }
+  }
+  strideL1 = line.idle
+  strideL2 = line.idle
+  if C.prefetch and C.stridePrefetch {
+    const stride = pf<C>(clock, reset, clear=flush | probeLoads, valid=learn, pc=hashPc, address=training)
+    strideL1 = stride.l1
+    strideL2 = stride.l2
+  }
+  const replayQ = replay<C>(
+    storeWait,
+    stalled=granted ^ ((1 << n) - 1),
+    canceled,
+    clock,
+    reset,
+    flush,
+    wake,
+    handled=serviced,
+    split=fromHead,
+    keys=lines,
+    lastBeat=beat,
+    again=replaying,
+    direct=fast,
+    finished,
+    miss=missed,
+    index=idx,
+    rejected=noEntry,
+    firstPending=oldestIndex,
+    rarFull,
+  )
+  offers   = replayQ.ports
+  priority = replayQ.priority
+  bypass   = replayQ.bypass
+  defer    = replayQ.defer
+  again    = U1(replaying != 0)
+  mut count = used
+  mut begin = first
+  for i in 0..<C.retireWidth {
+    const x      = arch[i].x
+    const queued = x#[0..+7] == 3 or (x#[0..+7] == 7 and x#[12..+3] >= 1 and x#[12..+3] <= 3)
+    if arch[i].valid != 0 and queued and !(i == 0 and barrierDone != 0) {
+      begin = (begin + 1)%n
+      wrap count -= 1
+    }
+  }
+  mut stores                                              = allocated
+  mut preceding                                           = vectors
+  mut ordered                                             = barriers
+  mut end                                                 = tail
+  mut ordinal:Unsigned(bits=std.clog2(C.renameWidth + 1)) = 0
+  for i in 0..<C.renameWidth {
+    const op = ops[i]
+    if fire#[i] != 0 {
+      if op.unit == u.load {
+        bank[end%n]       = routing.route[ordinal%p]
+        ordinal           += 1
+        queue[end%n]      = (
+          barrier=ordered,
+          base=op.a,
+          dst=op.dst,
+          hashPc=op.inst.pc#[0..+25],
+          limit=stores,
+          slot=op.slot,
+          store=pred.prediction[i].store,
+          strict=pred.prediction[i].strict,
+          vector=preceding,
+          x=op.inst.x,
+        )
+        drain#[end]       = 0
+        waitData#[end]    = 0
+        parked#[end]      = 0
+        pending#[end]     = 1
+        next#[end]        = 1
+        waitingNext#[end] = pred.prediction[i].wait
+        end               = (end + 1)%n
+        wrap count += 1
+      } elif op.unit == u.ordered {
+        if op.inst.x#[0..+7] == 0x23 or u.fpStore(x=op.inst.x) {
+          wrap stores    += 1
+          wrap preceding += probeLoads
+        } elif !overlap<C>(x=op.inst.x) {
+          wrap ordered += 1
+        } elif op.inst.x#[0..+7] == 0x27 {
+          wrap preceding += 1
+        }
+      }
+    }
+  }
+  // The replayed load captured all three allocation frontiers. Keep
+  // the original physical index and pipeline of its predecessor.
+  if truncate != 0 {
+    pending     &= retained
+    next        &= retained
+    waitingNext &= retained
+    drain       &= retained
+    waitData    &= retained
+    parked      &= retained
+    waitingPage &= retained
+    end         = target
+    count       = keep
+    stores      = anchor.limit
+    preceding   = anchor.vector
+    ordered     = anchor.barrier
+  }
+  allocated  = if flush != 0 { 0 } else { stores }
+  dequeued   = if flush != 0 { 0 } else { (dequeued + storeDequeue)#[0..+(s + 1)] }
+  multi      = if flush != 0 { 0 } else { drain }
+  missing    = if flush != 0 { 0 } else { waitData }
+  park       = if flush != 0 { 0 } else { parked }
+  walkWait   = if flush != 0 { 0 } else { waitingPage }
+  unfinished = if flush != 0 { 0 } else { pending }
+  waiting    = if flush != 0 { 0 } else { waitingNext }
+  ready      = if flush != 0 { 0 } else { next }
+  tail       = if flush != 0 { 0 } else { end }
+  first      = if flush != 0 { 0 } else { begin }
+  used       = if flush != 0 { 0 } else { count }
+  vectors    = if flush != 0 { 0 } else { preceding }
+  // Without speculative loads every ordered OP-V allocates a barrier.
+  // A multi-lane retirement returns one credit per such instruction.
+  const released = (barrierDone & U1(!orderedVector)) + (if C.loadSpeculation { 0 } else { vectorCommits })
+  served   = if flush != 0 { 0 } else { (served + released)#[0..+(C.opBits + 1)] }
+  barriers = if flush != 0 { 0 } else { ordered }
+}

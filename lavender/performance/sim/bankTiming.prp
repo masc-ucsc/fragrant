@@ -1,0 +1,128 @@
+const cfg    = import("../common/pyrope/XSConfig")
+const line   = import("../cache/pyrope/Line")
+const data   = import("../cache/pyrope/DCache.DCache")
+const scalar = import("../mem/pyrope/ScalarAccess")
+
+// The second line is in a different way of set zero. The third is
+// in set one. All three request the first four 16-bit banks.
+pub mod bankTiming(clock:Clock, reset:Reset, phase:U3) -> (a:U16@[], b:U16@[], conflict:U1@[], ready:U2@[], retry:U2@[]) {
+  const C                  = cfg.params(sets=8, ways=2, loadPipelineWidth=2, prefetch=false)
+  const second             = phase == 2 or phase == 4
+  const addr               = C.resetVector + (if phase == 1 { 0 } elif second { 512 } elif phase == 7 { 128 } else { 64 })
+  const fill:line.Block    = (bits=phase*101, corrupt=0, key=addr#[6..+58], valid=U1(phase >= 1 and phase <= 3))
+  const mem:scalar.Request = (address=0, command=0, compare=0, data=0, size=0, store=0)
+  mut reads:[2]line.Read = nil
+  reads[0] = (address=C.resetVector, age=if phase == 6 { 1 } else { 9 }, covered=0, size=3, valid=U1(phase >= 4))
+  reads[1] = (address=addr, age=5, covered=if phase == 7 { 255 } else { 0 }, size=3, valid=U1(phase >= 4))
+  const d = data<C>(
+    clock,
+    reset,
+    mem,
+    run=1,
+    enable=1,
+    injectFault=0,
+    drop=line.idle,
+    fill,
+    offer=fill.valid,
+    sample=reads,
+    upcoming=(
+      key=(C.resetVector >> 6) + (
+          if phase == 0 {
+            0
+          } elif phase == 1 {
+            8
+          } else {
+            1
+          }
+        ),
+      valid=U1(phase < 3),
+    ),
+    probe=0,
+    serial=0,
+    reads,
+    update=line.noUpdate,
+  )
+  conflict = d.conflict
+  retry    = d.bankRetry
+  ready    = d.reply[0].ready | (d.reply[1].ready << 1)
+  a        = d.reply[0].data#[0..+16]
+  b        = d.reply[1].data#[0..+16]
+}
+test bankTiming.sameSetAndAge {
+  mut d = bankTiming
+  tick 9 {
+    d.reset = clock == 0
+    d.phase = if clock == 0 { 0 } else { (clock - 1)#[0..+3] }
+    step
+    if clock == 5 {
+      assert(d.retry == 0 and d.ready == 3 and d.conflict == 0 and d.a == 101 and d.b == 202)
+    } elif clock == 6 {
+      assert(d.retry == 1 and d.ready == 2 and d.conflict == 1 and d.b == 303)
+    } elif clock == 7 {
+      assert(d.retry == 2 and d.ready == 1 and d.conflict == 1 and d.a == 101)
+    } elif clock == 8 {
+      // All eight bytes are forwarded. The absent line needs no bank.
+      assert(d.retry == 0 and d.ready == 3 and d.conflict == 0 and d.a == 101)
+    }
+  }
+}
+
+// Hold a committed store to a missing line while an independent load
+// hits the same banks of a resident line, as on the copy loop's retry.
+pub mod storeMiss(clock:Clock, reset:Reset, phase:U4) -> (loadReady:U1@[], miss:U1@[], retry:U1@[], value:U16@[], writes:U1@[]) {
+  const C                  = cfg.params(sets=8, ways=2, loadPipelineWidth=2, prefetch=false)
+  const base               = C.resetVector
+  const key                = base >> 6
+  const mem:scalar.Request = (address=base + 64, command=1, compare=0, data=91, size=3, store=1)
+  mut reads:[2]line.Read = nil
+  for j in 0..<2 {
+    reads[j] = (address=base, age=7, covered=0, size=3, valid=U1(j == 0 and phase >= 3))
+  }
+  const fill:line.Block = (bits=27, corrupt=0, key=key + U1(phase == 12), valid=U1(phase == 1 or phase == 12))
+  reg finished:U1:[reset_pin=reset] = 0
+  const d = data<C>(
+    clock,
+    reset,
+    mem,
+    run=1,
+    enable=1,
+    injectFault=0,
+    drop=line.idle,
+    fill,
+    offer=fill.valid,
+    sample=reads,
+    upcoming=(key=key + U1(phase == 11), valid=U1(phase == 0 or phase == 11)),
+    probe=0,
+    serial=U1(phase >= 2 and finished == 0),
+    reads,
+    update=line.noUpdate,
+  )
+  loadReady = d.reply[0].ready
+  retry     = d.bankRetry#[0]
+  value     = d.reply[0].data#[0..+16]
+  writes    = d.write.valid
+  miss      = d.miss
+  if d.commit.ready != 0 {
+    finished = 1
+  }
+}
+
+test storeMiss.concurrent {
+  mut d          = storeMiss
+  mut issued:U8  = 0
+  mut written:U8 = 0
+  tick 17 {
+    d.reset = clock == 0
+    d.phase = if clock == 0 { 0 } else { (clock - 1)#[0..+4] }
+    step
+    wrap issued  += d.miss
+    wrap written += d.writes
+    if clock >= 7 and clock <= 11 {
+      assert(d.retry == 0 and d.loadReady == 1 and d.value == 27)
+    }
+    if clock <= 12 {
+      assert(written == 0)
+    }
+  }
+  assert(issued == 1 and written == 1)
+}

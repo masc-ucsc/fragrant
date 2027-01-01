@@ -1,0 +1,97 @@
+// Pin-level mode 0 NOR model. Keep the first four wire bytes of each
+// page used in the selected sectors. Only the test fixture reset seeds the array.
+// The system under test can lose power independently.
+pub mod Nor<tasks=false>(clock:Clock, reset:Reset, csn:U1, sck:U1, mosi:U1,
+    seed:U2=0, torn:U1=0, protect:U1=0, stuck:U1=0,
+    interrupt:U1=0, duringRead:U1=0, mask:U32=0) -> (
+    miso:U1@[], fault:U1@[], programs:U8@[], erases:U8@[], first:U64@[],
+    a:U256@[], b:U256@[], cut:U1@[], change:U1@[],
+    enabled:U1@[], busy:U1@[], selected:U1@[]) {
+  reg cells:U512:[reset_pin=false, ordering="old"] = nil
+  reg count:U7:[ordering="old"] = 0
+  reg last:U1:[ordering="old"] = 0
+  reg op:U8:[ordering="old"] = 0
+  reg addr:U24:[ordering="old"] = 0
+  reg payload:U32:[ordering="old"] = 0
+  reg wel:U1:[ordering="old"] = 0
+  reg polls:U2:[ordering="old"] = 0
+  reg bad:U1 = 0
+  reg writes:U8:[ordering="old"] = 0
+  reg cleared:U8:[ordering="old"] = 0
+  reg interrupted:U1:[ordering="old"] = 0
+  const page = addr#[8..+4]
+  const sector = addr >> 12
+  const at = if tasks { (U1(sector == 0xffe) << 3) | page#[0..+3] } else { page }
+  const bytes = cells#[(at << 5)..+32]
+  const finish = csn != 0 and count != 0
+  change = U1(finish and (op == 2 or op == 0x20))
+  const dropped = tasks and ((interrupt != 0 and change != 0) or
+    (duringRead != 0 and finish and op == 3 and addr == 0xffd200))
+  interrupted = U1(dropped)
+  cut = interrupted
+  // Export the logically decoded slots to the scoreboard.
+  for i in 0..<32 {
+    const byte = (4*(i/4)) + (3 - i%4)
+    a#[8*i..+8] = ~cells#[8*byte..+8]
+    b#[8*i..+8] = ~cells#[8*(32+byte)..+8]
+  }
+  const status:U8 = (wel << 1) | U1(polls != 0 or stuck != 0)
+  const xip:U64 = 0xefcdab8967452301
+  miso = if op == 5 { status#[7-count#[0..+3]] }
+         elif addr == 0x100 { xip#[63-(count - 32)#[0..+6]] }
+         else { bytes#[31-count#[0..+5]] }
+  last = sck
+  if reset {
+    // 1 = full clean sector, 2 = hole.
+    for i in 0..<8 {
+      cells#[64*i..+64] = if !tasks and (seed == 1 or (seed == 2 and i == 1)) { 0xe0ac6824df9b5713 }
+                           else { 0xffffffffffffffff }
+    }
+  } elif csn != 0 and count != 0 {
+    count = 0
+    if op == 5 {
+      if count != 16 { bad = 1 }
+      if polls != 0 { wrap polls -= 1 }
+    } elif polls != 0 or stuck != 0 { bad = 1 }
+    elif op == 6 and count == 8 { wel = ~protect }
+    elif op == 4 and count == 8 { wel = 0 }
+    elif op == 3 and addr == 0x100 and count == 96 {
+      // Instruction refill after a cancelled command.
+    }
+    elif addr#[0..+8] != 0 or (!tasks and sector != 0xfff) or
+         (tasks and ((sector != 0xffd and sector != 0xffe) or page >= 8)) { bad = 1 }
+    elif op == 3 and count == 64 {
+      // Read data was shifted out on the final 32 clocks.
+    } elif op == 2 and count == 64 and wel != 0 {
+      cells#[(at << 5)..+32] = bytes & (if dropped { payload | ~mask }
+        elif tasks and torn != 0 { payload | 0xffff0000 }
+        elif torn != 0 { payload | 0xffff } else { payload })
+      wrap writes += 1
+      wel = 0
+      polls = 2
+    } elif op == 0x20 and count == 32 and page == 0 and wel != 0 {
+      for i in 0..<16 {
+        if tasks {
+          if (i < 8 and sector == 0xffd) or (i >= 8 and sector == 0xffe) {
+            cells#[32*i..+32] = if dropped { cells#[32*i..+32] | mask } else { 0xffffffff }
+          }
+        } elif torn == 0 or i < 15 { cells#[32*i..+32] = 0xffffffff }
+      }
+      wrap cleared += 1
+      wel = 0
+      polls = 3
+    } else { bad = 1 }
+  } elif csn == 0 and sck != 0 and last == 0 {
+    if count < 8 { op = ((op << 1) | mosi)#[0..+8] }
+    elif count < 32 { addr = ((addr << 1) | mosi)#[0..+24] }
+    else { payload = ((payload << 1) | mosi)#[0..+32] }
+    wrap count += 1
+  }
+  programs = writes
+  erases = cleared
+  first = cells#[0..+64]
+  fault = bad
+  enabled = wel
+  busy = status#[0]
+  selected = U1(count != 0)
+}

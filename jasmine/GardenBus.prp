@@ -1,0 +1,57 @@
+const layout = import("../soc/AddressMap")
+const tl = import("Link")
+const route = import("Jasmine.Jasmine")
+const llc = import("SharedCache.SharedCache")
+
+// Two levels of round-robin arbitration feed one blocking LLC. The LLC
+// keeps the origin through every beat. Save the local port separately so
+// 16 Gardens can reuse all nine port IDs and all five source bits.
+pub mod GardenBus<gardens=1, lines=256, base=layout.dramBase, limit=0x100000000>(
+  clock:Clock, reset:Reset, valid:Unsigned(bits=9*gardens), tx:[9*gardens]tl.Packet, ready:Unsigned(bits=9*gardens),
+  reqReady:U1, rspValid:U1, rsp:tl.Packet,
+) -> (
+  grant:Unsigned(bits=9*gardens)@[], reply:Unsigned(bits=9*gardens)@[], rx:tl.Packet@[],
+  reqValid:U1@[], req:tl.Packet@[], rspReady:U1@[], hit:U1@[], miss:U1@[], fault:U1@[],
+) {
+  cassert(gardens == 1 or gardens == 2 or gardens == 4 or gardens == 16)
+  wire accept:U1 = nil
+  wire returning:U1 = nil
+  wire target:U5 = nil
+  reg client:U5:[ordering="old"] = 0
+  mut offers:Unsigned(bits=gardens) = 0
+  for g in 0..<gardens {
+    offers#[g] = U1(valid#[9*g..+9] != 0)
+  }
+  const outer = route<N=gardens>(clock, reset, valid=offers, accept, rspValid=returning,
+    target=if gardens == 1 { 0 } else { target }, ready=0)
+  const local = if gardens == 1 { target } else { client }
+  mut packet:tl.Packet = tl.idle
+  mut receive:U1 = 0
+  for g in 0..<gardens {
+    const ports = route(clock, reset, valid=valid#[9*g..+9], accept=outer.grant#[g],
+      rspValid=outer.reply#[g], target=local, ready=ready#[9*g..+9])
+    grant#[9*g..+9] = ports.grant
+    reply#[9*g..+9] = ports.reply
+    receive |= ports.receive
+    for i in 0..<9 {
+      if ports.grant#[i] != 0 {
+        packet = tx[9*g+i]
+        packet.origin = if gardens == 1 { i } else { g }
+        client = i
+      }
+    }
+  }
+  const cache = llc<lines=lines, base=base, limit=limit>(
+    clock, reset, valid=U1(outer.grant != 0), beat=packet, ready=receive, reqReady, rspValid, rsp)
+  accept = cache.accept
+  returning = cache.reply
+  target = cache.result.target
+  rx = cache.result
+  rx.target = local
+  req = cache.req
+  reqValid = cache.reqValid
+  rspReady = cache.rspReady
+  hit = cache.hit
+  miss = cache.miss
+  fault = cache.fault
+}

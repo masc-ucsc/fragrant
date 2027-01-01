@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2t-suspend · Suspend and restore real workers</title>
+<link rel="stylesheet" href="../docs/guide.css">
+</head>
+<body>
+<nav aria-label="Project"><a class="brand" href="index.html">← Fragrant TODO</a>
+<a href="../docs/power.html#suspend">Power domains</a><a href="../soc/GARDEN.md#suspend-to-sram">SRAM context</a></nav>
+<main>
+<h1><strong class="tag test">2t-suspend</strong> Suspend and restore real workers</h1>
+<p class="lead">Move from a gated test counter to a running CPU. Support short idle periods with clock gating and deep suspend with an architectural snapshot in separately powered SRAM.</p>
+<h2>Depends on</h2>
+<ul>
+<li><a href="2t-coherence.html#D">Owner recall</a> keeps data accessible when a private cache stops answering probes.</li>
+<li><a href="2t-rpmi.html#C">Management firmware</a> requests deep suspend. <a href="2t-debug.html#C">Debug controls</a> must wake a stopped worker and hold it halted.</li>
+</ul>
+<h2>Subtasks — pending</h2>
+<ul class="subtasks">
+<li id="B"><strong>B — Connect a real architectural image.</strong>
+  <ul><li>Freeze at an instruction boundary. Save the resume PC, privilege, integer registers, required CSRs and live floating-point, vector and core-specific state. Size and version the image per profile. Validate it before restore.</li>
+  <li>Use SRAM outside the stopped domain. Restore after clearing the core’s volatile state. Keep Sage’s private boot SRAM inaccessible to application code.</li></ul></li>
+<li id="C"><strong>C — Drain before stopping.</strong>
+  <ul><li>Manage Lavender, each Smol, the eight-Minions group and L2 separately. Wait for all eight Minion flushes and completion signals before group shutdown. Evict stale copies or invalidate them before reuse.</li>
+  <li>Drain traffic and release dirty ownership. Keep L2 available to other clients until all dependents quiesce. A firmware acknowledgement alone cannot close the clock gate.</li></ul></li>
+<li id="D"><strong>D — Handle short idle and wake races.</strong>
+  <ul><li>For short idle, leave snoops live or relinquish ownership and skip the image copy. Latch wake and debug events outside the gate. Cancel entry or finish restore before releasing the hart.</li></ul></li>
+</ul>
+<h2>Subtasks — landed</h2>
+<ul class="subtasks">
+<li id="A"><strong>A — Controller prototype.</strong> <a href="../soc/Suspend.prp">Suspend</a> defaults to 256 doublewords. <a href="../tests/Power.prp">Power</a> exercises gating, backpressure and wake races with a test image.</li>
+</ul>
+<h2>Completion check</h2>
+<p>Compare an uninterrupted program with the same program stopped, reset and restored mid-loop. Check final registers and memory, no duplicate stores, continued progress on an unrelated hart and a debug wake during restore.</p>
+<p class="callout">This milestone covers clock gating and state recovery in LiveHD. Physical power switching and isolation depend on future tool support. A full outage requires <a href="2t-recovery.html">persistent recovery</a>.</p>
+</main>
+</body>
+</html>

@@ -1,0 +1,37 @@
+// Fragrant boots the performance core at the start of application DRAM.
+pub comptime const dramBase = 0x80000000
+pub comptime const minionReset = 0x80010000
+
+// Private to Sage. The first byte of the ROM page is its reset vector.
+pub comptime const sageSRAM = 0x70000000
+pub comptime const sageSRAMBytes = 64*1024
+pub comptime const sageROM = 0x70010000
+pub comptime const sageROMBytes = 4096
+
+// Chip-wide application MCU, independent of every Garden and Sage's DTIM.
+pub comptime const mcuSRAM = 0x71000000
+pub comptime const mcuSRAMBytes = 64*1024
+// Local MCU device decode. Unconnected devices return a denial.
+pub comptime const mcuIO = 0x61000000
+pub comptime const mcuIOBytes = 0x1000000
+pub comptime const mcuWork = mcuIO + 4096
+pub comptime const mcuLocalEnd = mcuWork + 4096
+
+// Service tile local MMIO, shared RPMI aperture and SPI flash XIP.
+pub comptime const sageControl = 0x60000000
+pub comptime const smolStatus = sageControl + 16
+pub comptime const mcuControl = sageControl + 24
+pub comptime const sageWork = sageControl + 32
+pub comptime const chipResetCause = sageControl + 48
+pub comptime const powerWarning = sageControl + 56
+pub comptime const flashCommand = sageControl + 64
+pub comptime const resetHistory = sageControl + 128
+// Sage-only task progress. One command/status and three data words.
+pub comptime const progress = sageControl + 0x200
+pub comptime const sageDMI = 0x60001000
+pub comptime const rpmi = 0x60010000
+pub comptime const flash = 0x68000000
+// Separate erase units for the optional shutdown log and two task slots.
+pub comptime const flashSector = flash + 0xfff000
+pub comptime const progressA = flashSector - 8192
+pub comptime const progressB = flashSector - 4096

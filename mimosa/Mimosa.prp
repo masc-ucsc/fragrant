@@ -1,0 +1,24 @@
+const layout = import("../soc/AddressMap")
+const tile = import("Tile.Tile")
+const tl = import("../jasmine/Link")
+
+// Eight independent Minions with their own L1s. Each has its own reply packet,
+// because the shared L2 and the Garden fabric can answer on the same edge.
+pub mod Mimosa(
+  clock:Clock, reset:Reset, shire:U8=1, enable:U8=255, vector:U32=layout.minionReset,
+  txr:U8, rxv:U8, rx:[8]tl.Packet, halt:U8=0, resume:U8=0, resetHalt:U8=0,
+  resetCause:U5=0,
+) -> (txv:U8@[], tx:[8]tl.Packet@[], rxr:U8@[], retired:U8@[], exception:U8@[], fault:U8@[], halted:U8@[], dpc:[8]U64@[]) {
+  for i in 0..<8 {
+    const m = tile(clock, reset, shire, number=i, enable=enable#[i], vector, txr=txr#[i], rxv=rxv#[i], rx=rx[i],
+      halt=halt#[i], resume=resume#[i], stopOnReset=resetHalt#[i], resetCause)
+    halted#[i] = m.halted
+    dpc[i] = m.dpc
+    txv#[i] = m.txv
+    tx[i] = m.tx
+    rxr#[i] = m.rxr
+    retired#[i] = m.retired
+    exception#[i] = m.exception
+    fault#[i] = m.fault
+  }
+}

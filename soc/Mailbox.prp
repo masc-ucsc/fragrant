@@ -1,0 +1,98 @@
+const map = import("AddressMap")
+
+// Trusted sideband from the source decoder. Source 0 is Lavender, 1
+// and 2 are reserved for Smol. Never derive this identity from a packet.
+pub type Client = (valid:U1, source:U4, mode:U2, write:U1, address:U48, value:U64)
+pub const idle:Client = (valid=0, source=0, mode=0, write=0, address=0, value=0)
+pub type Access = (valid:U1, write:U1, offset:U12, value:U64)
+
+// Fragrant transport for one RPMI HSM_HART_SUSPEND transaction per hart.
+// The register window is local to the caller. Replies stay with that hart
+// so a reset or parked caller cannot hold the shared service port.
+pub mod Mailbox<present=1>(clock:Clock, reset:Reset, client:Client, sage:Access) -> (
+  data:U64@[], denied:U1@[], mailData:U64@[], mailError:U1@[],
+  pending:U1@[], suspend:U3@[], resumePC:U48@[],
+) {
+  cassert(present > 0 and present < 8)
+  reg selected:U2:[ordering="old"] = 0
+  reg busy:U1:[ordering="old"] = 0
+  reg accepted:U3 = 0
+  reg vector:U48 = 0
+  const index = client.address#[0..+12]
+  const write = client.write != 0
+  const input = client.value
+  const service = sage.valid != 0 and busy != 0
+  data = 0
+  denied = client.valid
+  mailData = 0
+  mailError = sage.valid
+  pending = busy
+  suspend = accepted
+  resumePC = vector
+  accepted = 0
+  if sage.offset == 24 and sage.write == 0 {
+    mailData = busy | (selected << 8)
+    mailError = 0
+  }
+  for i in 0..<3 {
+    reg phase:U3:[ordering="old"] = 0
+    reg token:U16 = 0
+    reg entry:U48 = 0
+    reg status:U32 = 0
+    const header:U64 = (token << 48) | 0x001000080005
+    const payload:U64 = 0x8000000000000000 | i
+    if client.valid != 0 and client.source == i and client.mode == 3 and (present & (1 << i)) != 0 and
+       client.address >> 12 == map.rpmi >> 12 {
+      if !write and index == 24 {
+        data = phase
+        denied = 0
+      } elif phase == 0 and write and index == 0 and input#[0..+48] == 0x001000080005 {
+        token = input#[48..+16]
+        phase = 1
+        denied = 0
+      } elif phase == 1 and write and index == 8 and input == payload {
+        phase = 2
+        denied = 0
+      } elif phase == 2 and write and index == 16 and input >= map.dramBase and
+             input >> 48 == 0 and input#[0] == 0 {
+        entry = input#[0..+48]
+        phase = 3
+        denied = 0
+      } elif phase == 4 and !write and index == 0 {
+        data = (token << 48) | 0x000402080005
+        denied = 0
+      } elif phase == 4 and !write and index == 8 {
+        data = status
+        denied = 0
+      } elif phase != 3 and write and index == 24 and input == 0 {
+        // Abandon a partial frame, or consume a completed reply.
+        if phase == 4 and status == 0 {
+          accepted = 1 << i
+          vector = entry
+        }
+        phase = 0
+        denied = 0
+      }
+    }
+    if busy == 0 and phase == 3 {
+      selected = i
+      busy = 1
+    } elif service and selected == i {
+      if sage.write == 0 and sage.offset == 0 {
+        mailData = header
+        mailError = 0
+      } elif sage.write == 0 and sage.offset == 8 {
+        mailData = payload
+        mailError = 0
+      } elif sage.write == 0 and sage.offset == 16 {
+        mailData = entry
+        mailError = 0
+      } elif sage.write != 0 and sage.offset == 24 and sage.value#[48..+16] == token {
+        status = sage.value#[0..+32]
+        phase = 4
+        busy = 0
+        mailError = 0
+      }
+    }
+  }
+}

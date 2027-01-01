@@ -1,0 +1,25 @@
+const cfg = import("../../common/pyrope/XSConfig")
+const snap = import("../../backend/pyrope/Snapshot")
+
+// SnapshotGenerator exposes every slot, including the wrap bit.
+pub mod SnapshotPorts<C=cfg.standard, Bits=7>(
+  clock:Clock,
+  data:Unsigned(bits=Bits),
+  deq:U1,
+  enq:U1,
+  flush:Unsigned(bits=C.snapshots),
+  redirect:U1,
+  reset:Reset,
+) -> (
+  slots:[C.snapshots]Unsigned(bits=Bits)@[],
+) {
+  comptime const width = Bits - 1
+  const payload:snap.Pointer<width> = (flag=data#[width], value=data#[0..+width])
+  const r = snap.Snapshot<C=C, T=snap.Pointer<width>>(
+    clock, reset, redirect, data=payload, read=0,
+    control=(select=0, useSaved=0, enq=enq, deq=deq, flush=flush),
+  )
+  for i in 0..<C.snapshots {
+    slots[i] = (r.entries[i].flag << width) | r.entries[i].value
+  }
+}

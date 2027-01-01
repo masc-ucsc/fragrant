@@ -1,0 +1,87 @@
+const port = import("../lavender/performance/cache/pyrope/L2Tap")
+const layout = import("AddressMap")
+
+// One pair of Smol L1s. The I-cache pulses l2_req. The D-cache uses
+// cq_valid/ready with tagged writebacks and four 128-bit fill beats.
+// Keep the Garden side active between synchronous Smol clock enables.
+pub mod SmolPort<words=16384>(
+  clock:Clock, reset:Reset, advance:U1=1,
+  l2_req:U1, l2_addr:U58, ox_ack:U1,
+  cq_valid:U1, cq_slot:U4, cq_addr:U58, cq_we:U1, cq_wmask:U64, cq_wdata:U512,
+  reply:port.Reply,
+) -> (
+  request:port.Request@[], fault:U1@[],
+  l2_ack:U1@[], l2_rdata:U512@[], ox_req:U1@[], ox_pa:U64@[],
+  cq_ready:U1@[], cr_valid:U1@[], cr_slot:U4@[], cr_beat:U2@[], cr_last:U1@[],
+  cr_data:U128@[], cw_valid:U1@[], cw_slot:U4@[],
+) {
+  cassert(words >= 8 and words%8 == 0)
+  comptime const idle = 0
+  comptime const access = 1
+  comptime const send = 2
+  reg phase:U2:[ordering="old"] = idle
+  reg fetch:U1 = 0
+  reg cleaning:U1 = 0
+  reg iKey:U58 = 0
+  reg instr:U1 = 0
+  reg slot:U4 = 0
+  reg txn:port.Request = port.quiet
+  reg bits:U512 = 0
+  reg beat:U2 = 0
+  reg bad:U1 = 0
+  // An instruction miss needs the latest dirty data. Use the D-cache
+  // external clean port (ox_keep=1) and service writebacks while waiting.
+  ox_req = cleaning
+  ox_pa = iKey << 6
+  const readI = fetch != 0 and cleaning == 0
+  const edge = advance != 0 and !reset
+  const valid = edge and phase == send and bad == 0
+  request = if phase == access and bad == 0 { txn } else { port.quiet }
+  cq_ready = U1(edge and phase == idle and !readI and bad == 0)
+  l2_ack = U1(valid and instr != 0)
+  l2_rdata = bits
+  cr_valid = U1(valid and instr == 0 and txn.write == 0)
+  cr_slot = slot
+  cr_beat = beat
+  cr_last = U1(beat == 3)
+  cr_data = bits#[(beat << 7)..+128]
+  cw_valid = U1(valid and txn.write != 0)
+  cw_slot = slot
+  fault = bad
+
+  if edge and l2_req != 0 {
+    if fetch != 0 or l2_addr < layout.dramBase >> 6 or l2_addr >= (layout.dramBase + 8*words) >> 6 {
+      bad = 1
+    } else {
+      fetch = 1
+      cleaning = 1
+      iKey = l2_addr
+    }
+  }
+  if edge and ox_ack != 0 and cleaning != 0 { cleaning = 0 }
+  if phase == idle {
+    if readI {
+      txn = (valid=1, write=0, key=iKey, mask=0, bits=0)
+      instr = 1
+      phase = access
+    } elif cq_ready != 0 and cq_valid != 0 {
+      if cq_addr < layout.dramBase >> 6 or cq_addr >= (layout.dramBase + 8*words) >> 6 {
+        bad = 1
+      } else {
+        txn = (valid=1, write=cq_we, key=cq_addr, mask=cq_wmask, bits=cq_wdata)
+        instr = 0
+        slot = cq_slot
+        phase = access
+      }
+    }
+  } elif phase == access and reply.ready != 0 {
+    if reply.bad != 0 { bad = 1 }
+    bits = reply.bits
+    beat = 0
+    phase = send
+  } elif valid {
+    if instr != 0 { fetch = 0 }
+    if instr != 0 or txn.write != 0 or beat == 3 { phase = idle }
+    else { wrap beat += 1 }
+  }
+}

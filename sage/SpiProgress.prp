@@ -1,0 +1,64 @@
+const map = import("../soc/AddressMap")
+const io = import("../soc/MMIO")
+const journal = import("../soc/Progress")
+
+// Drive the existing serial engine. Each slot uses an independent
+// erase sector. Each 32-bit fragment occupies the start of a fresh
+// page. Invert logical data so an erased tag decodes as invalid (0).
+pub mod SpiProgress(clock:Clock, reset:Reset, access:journal.Access, rx:io.Reply) ->
+    (valid:U1@[], command:U64@[], reply:io.Reply@[]) {
+  cassert(map.progressA + 4096 == map.progressB and map.progressB + 4096 == map.flashSector)
+  comptime const scan = 0
+  comptime const erase = 1
+  comptime const erased = 2
+  comptime const verify = 3
+  reg phase:U2:[ordering="old"] = scan
+  reg part:U3:[ordering="old"] = 0
+  reg low:U32:[ordering="old"] = 0
+  const base = if access.index#[2] == 0 { map.progressA } else { map.progressB }
+  const clearing = access.write != 0 and access.index#[0..+2] == 0 and access.data == 0
+  const page = if phase == erase { 0 } elif clearing { part }
+               else { (access.index#[0..+2] << 1) | part#[0] }
+  const address:U32 = base | (page << 8)
+  const payload:U32 = access.data#[(part#[0] << 5)..+32]
+  const program = !clearing and access.write != 0 and phase == scan and payload != 0
+  valid = U1(access.valid != 0 and !reset)
+  command = if phase == erase { address | 2 }
+            elif program { ((~payload) << 32) | address | 1 }
+            else { address }
+  const value:U32 = ~rx.data#[0..+32]
+  reply = (ready=0, denied=0, data=0)
+  if valid == 0 {
+    phase = scan
+    part = 0
+  } elif rx.ready != 0 {
+    if rx.denied != 0 {
+      reply = io.absent
+    } elif clearing {
+      // Check the eight used locations. Skip the slow erase on a
+      // blank sector. An incomplete erase must never permit a commit.
+      if phase == erase {
+        phase = erased
+        part = 0
+      } elif value != 0 {
+        if phase == erased { reply = io.absent }
+        else { phase = erase }
+      } elif part == 7 { reply.ready = 1 }
+      else { wrap part += 1 }
+    } elif program {
+      phase = verify
+    } elif access.write != 0 and value != payload {
+      reply = io.absent
+    } elif part == 0 {
+      low = value
+      part = 1
+      phase = scan
+    } else {
+      reply = (ready=1, denied=0, data=(value << 32) | low)
+    }
+    if reply.ready != 0 {
+      phase = scan
+      part = 0
+    }
+  }
+}

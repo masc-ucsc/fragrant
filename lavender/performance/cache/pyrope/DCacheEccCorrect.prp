@@ -1,0 +1,25 @@
+const cfg = import("../../common/pyrope/XSConfig")
+
+// Tag correction is held across bubbles. Data masks apply immediately
+// to the SRAM response, in parallel across all banks.
+pub mod DCacheEccCorrect<C=cfg.standard>(
+  clock:Clock,
+  data:Unsigned(bits=8 << C.offsetBits),
+  dataErrorMask:Unsigned(bits=8 << C.offsetBits),
+  reset:Reset,
+  tag:Unsigned(bits=C.ways*(C.paBits - 12)),
+  tagEnable:U1,
+  tagErrorMask:Unsigned(bits=C.ways*(C.paBits - 12)),
+) -> (correctedData:Unsigned(bits=8 << C.offsetBits)@[], correctedTag:Unsigned(bits=C.ways*(C.paBits - 12))@[]) {
+  comptime const bits = C.paBits - 12
+  correctedData = data ^ dataErrorMask
+  for i in 0..<C.ways {
+    reg saved:Unsigned(bits=bits):[reset_pin=reset] = 0
+    reg mask:Unsigned(bits=bits):[reset_pin=reset] = 0
+    correctedTag#[i*bits..+bits] = saved ^ mask
+    if tagEnable != 0 {
+      saved = tag#[i*bits..+bits]
+      mask = tagErrorMask#[i*bits..+bits]
+    }
+  }
+}

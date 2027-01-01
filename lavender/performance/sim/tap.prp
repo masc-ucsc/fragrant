@@ -1,0 +1,428 @@
+const net    = import("../cache/pyrope/ChiNetwork")
+const chi    = import("../cache/pyrope/ChiHome")
+const cfg    = import("../common/pyrope/XSConfig")
+const line   = import("../cache/pyrope/Line")
+const port   = import("../cache/pyrope/L2Tap")
+const hier   = import("../cache/pyrope/Hierarchy")
+const scalar = import("../mem/pyrope/ScalarAccess")
+
+// Agents 0 and 1 are cores with private hierarchies. Agent 2 taps the L2
+// of core 0. Without coherence only core 0 and its tap are present.
+mod rig<coherent>(
+  clock:Clock,
+  load:U1,
+  pause:U6,
+  request:U3,
+  reset:Reset,
+  run:U1,
+  slot:U9,
+  slots:U27,
+  store:U3,
+  word:U64,
+  words:U192,
+) -> (bad:U1@[], data:U192@[], done:U3@[], evicts:U1@[], snoops:U1@[]) {
+  const C = cfg.params(
+    sets=8,
+    ways=2,
+    iSets=8,
+    iWays=2,
+    l2Banks=2,
+    l2Sets=8,
+    llcSets=2,
+    llcClientSets=2,
+    llcClientWays=4,
+    llcWays=2,
+    l2Ways=2,
+    l2Misses=4,
+    nMissEntries=4,
+    dPrefetch=1,
+    iPrefetch=1,
+    ramCycles=4,
+    prefetch=false,
+    loadPipelineWidth=2,
+  )
+  comptime const cores = if coherent { 2 } else { 1 }
+  wire responses:[2]chi.FromHome = nil
+  mut ports:[2]chi.ToHome     = nil
+  mut reads:[2]line.Read      = nil
+  mut predicted:[2]line.Query = nil
+  for j in 0..<2 {
+    reads[j]     = (address=0, age=0, covered=0, size=3, valid=0)
+    predicted[j] = line.idle
+    ports[j]     = chi.quiet
+  }
+  // Completion is sampled. Mask the finished request on the edge that
+  // reports it, so it cannot commit twice.
+  wire finished:U3 = nil
+  mut finishing:U3 = 0
+  const live             = request & ~finished
+  const tapSlot          = slots#[18..+9]
+  const lane             = tapSlot#[0..+3]
+  const base:line.Key    = 0x80000000 >> 6
+  const tap:port.Request = (
+    bits=(words#[128..+64] << (lane << 6))#[0..+512],
+    key=(base + (tapSlot >> 3))#[0..+58],
+    mask=(255 << (lane << 3))#[0..+64],
+    valid=live#[2],
+    write=store#[2],
+  )
+  bad    = 0
+  evicts = 0
+  snoops = 0
+  for i in 0..<cores {
+    const write              = store#[i]
+    const mem:scalar.Request = (
+      address=0x80000000 + slots#[9*i..+9]*8,
+      command=write,
+      compare=0,
+      data=words#[64*i..+64],
+      size=3,
+      store=write,
+    )
+    const cache              = hier.Hierarchy<C=C, coherent=coherent>(
+      clock,
+      reset,
+      run,
+      load,
+      slot,
+      word,
+      mem,
+      predicted,
+      update=line.noUpdate,
+      reads,
+      sample=reads,
+      pc=0x80000000,
+      fetchValid=0,
+      serial=live#[i],
+      enable=1,
+      injectFault=0,
+      probe=line.idle,
+      remote=responses[i],
+      tap=if i == 0 { tap } else { port.quiet },
+    )
+    ports[i] = cache.home
+    reg sampled:line.Reply:[reset_pin=reset] = 0
+    finishing#[i]    = sampled.ready
+    done#[i]         = sampled.ready
+    data#[64*i..+64] = sampled.data
+    sampled          = cache.commit
+    if i == 0 {
+      reg answer:port.Reply:[reset_pin=reset] = 0
+      reg pos:U3                              = nil
+      reg seen:U2:[reset_pin=reset]           = 0
+      finishing#[2]   = answer.ready
+      done#[2]        = answer.ready
+      bad             = answer.ready & answer.bad
+      data#[128..+64] = (answer.bits >> (pos << 6))#[0..+64]
+      snoops          = seen#[0]
+      evicts          = seen#[1]
+      answer          = cache.tapReply
+      pos             = lane
+      seen            = cache.probeDone | (cache.events.writeback << 1)
+    }
+  }
+  mut back:[2]chi.FromHome = nil
+  for j in 0..<2 {
+    back[j] = chi.idle
+  }
+  if coherent {
+    const home = net.Network<C=C, N=2>(clock, reset, load, slot, word, upstream=ports, enable=pause ^ 63)
+    back = home.ports
+  }
+  responses = back
+  finished  = finishing
+}
+
+pub mod shared(
+  clock:Clock,
+  reset:Reset,
+  run:U1,
+  load:U1,
+  slot:U9,
+  word:U64,
+  request:U3,
+  store:U3,
+  slots:U27,
+  words:U192,
+  pause:U6,
+) -> (bad:U1@[], data:U192@[], done:U3@[], evicts:U1@[], snoops:U1@[]) {
+  const r = rig<coherent=true>(clock, load, pause, request, reset, run, slot, slots, store, word, words)
+  bad    = r.bad
+  data   = r.data
+  done   = r.done
+  evicts = r.evicts
+  snoops = r.snoops
+}
+
+pub mod local(
+  clock:Clock,
+  reset:Reset,
+  run:U1,
+  load:U1,
+  slot:U9,
+  word:U64,
+  request:U3,
+  store:U3,
+  slots:U27,
+  words:U192,
+  pause:U6,
+) -> (bad:U1@[], data:U192@[], done:U3@[], evicts:U1@[], snoops:U1@[]) {
+  const r = rig<coherent=false>(clock, load, pause, request, reset, run, slot, slots, store, word, words)
+  bad    = r.bad
+  data   = r.data
+  done   = r.done
+  evicts = r.evicts
+  snoops = r.snoops
+}
+
+// Each agent increments its own word in five lines. Four of the lines share
+// one two-way L2 set. All agents read every word. A read returns at least the
+// last value completed before it started, and never one not yet issued.
+// The state is packed because a test array
+// element other than the first does not keep its value across ticks.
+test shared.ownership {
+  mut d                           = shared
+  mut issued:Unsigned(bits=15*32) = 0
+  mut floor:Unsigned(bits=15*32)  = 0
+  mut least:U96                   = 0
+  mut value:U96                   = 0
+  mut ids:U12                     = 0
+  mut slots:U27                   = 0
+  mut busy:U3                     = 0
+  mut wrote:U3                    = 0
+  mut idle:U48                    = 0
+  mut counts:Unsigned(bits=6*32)  = 0
+  mut snoops:U32                  = 0
+  mut evicts:U32                  = 0
+  mut rnd:U32                     = 13
+  tick 40000 {
+    d.reset = clock == 0
+    d.load  = U1(clock >= 1 and clock <= 40)
+    d.slot  = if clock >= 1 and clock <= 40 { if clock <= 32 { ((clock - 1)/8)*128 + (clock - 1)%8 } else { clock - 25 } } else { 0 }
+    d.word  = 0
+    d.run   = U1(clock >= 44)
+    d.pause = if clock%64 < 24 { rnd#[20..+6] } else { 0 }
+    for a in 0..<3 {
+      wrap rnd = rnd*1664525 + 1013904223
+      if clock >= 60 and busy#[a] == 0 and rnd#[28..+2] != 0 {
+        mut l:U3 = rnd#[8..+3]
+        if l >= 5 {
+          wrap l -= 5
+        }
+        const write = rnd#[17] != 0
+        const who   = if write { a } else { rnd#[12..+4]%3 }
+        const id    = (l*3 + who)#[0..+4]
+        ids#[4*a..+4]     = id
+        slots#[9*a..+9]   = ((if l < 4 { l*128 } else { 8 }) + who)#[0..+9]
+        busy#[a]          = 1
+        wrote#[a]         = U1(write)
+        least#[32*a..+32] = (floor >> (id*32))#[0..+32]
+        if write {
+          const count = ((issued >> (id*32)) + 1)#[0..+32]
+          issued#[id*32..+32] = count
+          value#[32*a..+32]   = count
+        }
+      }
+    }
+    d.request = busy
+    d.store   = wrote
+    d.slots   = slots
+    d.words   = (value#[64..+32] << 128) | (value#[32..+32] << 64) | value#[0..+32]
+    step
+    assert(d.bad == 0)
+    wrap snoops += d.snoops
+    wrap evicts += d.evicts
+    for a in 0..<3 {
+      if d.done#[a] != 0 and busy#[a] != 0 {
+        const id  = ids#[4*a..+4]
+        const got = d.data#[64*a..+64]
+        if wrote#[a] != 0 {
+          floor#[id*32..+32] = value#[32*a..+32]
+          counts#[32*a..+32] = (counts#[32*a..+32] + 1)#[0..+32]
+        } else {
+          assert(got >= least#[32*a..+32], "stale read")
+          assert(got <= (issued >> (id*32))#[0..+32], "value from the future")
+          counts#[32*(3 + a)..+32] = (counts#[32*(3 + a)..+32] + 1)#[0..+32]
+        }
+        busy#[a]         = 0
+        idle#[16*a..+16] = 0
+      } elif busy#[a] != 0 {
+        idle#[16*a..+16] = (idle#[16*a..+16] + 1)#[0..+16]
+        assert(idle#[16*a..+16] < 3000, "request made no progress")
+      }
+    }
+  }
+  puts(
+    "shared writes {counts#[0..+32]} {counts#[32..+32]} {counts#[64..+32]} reads {counts#[96..+32]} {counts#[128..+32]} {counts#[160..+32]} snoops {snoops} writebacks {evicts}"
+  )
+  for i in 0..<6 {
+    assert(counts#[32*i..+32] > 100)
+  }
+}
+
+// Each agent increments its own word in five lines. Four of the lines share
+// one two-way L2 set. All agents read every word. A read returns at least the
+// last value completed before it started, and never one not yet issued.
+// The state is packed because a test array
+// element other than the first does not keep its value across ticks.
+test local.ownership {
+  mut d                           = local
+  mut issued:Unsigned(bits=15*32) = 0
+  mut floor:Unsigned(bits=15*32)  = 0
+  mut least:U96                   = 0
+  mut value:U96                   = 0
+  mut ids:U12                     = 0
+  mut slots:U27                   = 0
+  mut busy:U3                     = 0
+  mut wrote:U3                    = 0
+  mut idle:U48                    = 0
+  mut counts:Unsigned(bits=6*32)  = 0
+  mut snoops:U32                  = 0
+  mut evicts:U32                  = 0
+  mut rnd:U32                     = 5
+  tick 30000 {
+    d.reset = clock == 0
+    d.load  = U1(clock >= 1 and clock <= 40)
+    d.slot  = if clock >= 1 and clock <= 40 { if clock <= 32 { ((clock - 1)/8)*128 + (clock - 1)%8 } else { clock - 25 } } else { 0 }
+    d.word  = 0
+    d.run   = U1(clock >= 44)
+    d.pause = if clock%64 < 24 { rnd#[20..+6] } else { 0 }
+    for a in 0..<3 {
+      wrap rnd = rnd*1664525 + 1013904223
+      if clock >= 60 and a != 1 and busy#[a] == 0 and rnd#[28..+2] != 0 {
+        mut l:U3 = rnd#[8..+3]
+        if l >= 5 {
+          wrap l -= 5
+        }
+        const write = rnd#[17] != 0
+        const who   = if write { a } else { rnd#[12..+4]%3 }
+        const id    = (l*3 + who)#[0..+4]
+        ids#[4*a..+4]     = id
+        slots#[9*a..+9]   = ((if l < 4 { l*128 } else { 8 }) + who)#[0..+9]
+        busy#[a]          = 1
+        wrote#[a]         = U1(write)
+        least#[32*a..+32] = (floor >> (id*32))#[0..+32]
+        if write {
+          const count = ((issued >> (id*32)) + 1)#[0..+32]
+          issued#[id*32..+32] = count
+          value#[32*a..+32]   = count
+        }
+      }
+    }
+    d.request = busy
+    d.store   = wrote
+    d.slots   = slots
+    d.words   = (value#[64..+32] << 128) | (value#[32..+32] << 64) | value#[0..+32]
+    step
+    assert(d.bad == 0)
+    wrap snoops += d.snoops
+    wrap evicts += d.evicts
+    for a in 0..<3 {
+      if d.done#[a] != 0 and busy#[a] != 0 {
+        const id  = ids#[4*a..+4]
+        const got = d.data#[64*a..+64]
+        if wrote#[a] != 0 {
+          floor#[id*32..+32] = value#[32*a..+32]
+          counts#[32*a..+32] = (counts#[32*a..+32] + 1)#[0..+32]
+        } else {
+          assert(got >= least#[32*a..+32], "stale read")
+          assert(got <= (issued >> (id*32))#[0..+32], "value from the future")
+          counts#[32*(3 + a)..+32] = (counts#[32*(3 + a)..+32] + 1)#[0..+32]
+        }
+        busy#[a]         = 0
+        idle#[16*a..+16] = 0
+      } elif busy#[a] != 0 {
+        idle#[16*a..+16] = (idle#[16*a..+16] + 1)#[0..+16]
+        assert(idle#[16*a..+16] < 3000, "request made no progress")
+      }
+    }
+  }
+  puts(
+    "local writes {counts#[0..+32]} {counts#[32..+32]} {counts#[64..+32]} reads {counts#[96..+32]} {counts#[128..+32]} {counts#[160..+32]} snoops {snoops} writebacks {evicts}"
+  )
+  assert(counts#[0..+32] > 100 and counts#[64..+32] > 100 and counts#[96..+32] > 100 and counts#[160..+32] > 100)
+}
+
+const shared2 = import("../cache/pyrope/SharedL2.SharedL2")
+// The D port and the tap ask for two lines at once. The rows select the bank.
+pub mod arbitration(clock:Clock, reset:Reset, core:U1, tap:U1, coreRow:U4, tapRow:U4) -> (coreFill:U1@[], tapFill:U1@[]) {
+  const C             = cfg.params(
+    channels=1,
+    l2Banks=2,
+    l2Sets=8,
+    l2Ways=2,
+    l2Misses=4,
+    llcSets=2,
+    llcClientSets=2,
+    llcClientWays=4,
+    llcWays=2,
+    ramCycles=4,
+  )
+  const base:line.Key = 0x80000000 >> 6
+  mut data:[1]line.Query = nil
+  data[0] = (key=(base + coreRow)#[0..+58], valid=core)
+  const q = shared2<C>(
+    clock,
+    reset,
+    run=1,
+    load=0,
+    slot=0,
+    word=0,
+    iHint=0,
+    dHint=0,
+    fetch=line.idle,
+    iGrant=1,
+    dGrant=1,
+    data,
+    store=line.empty,
+    probe=line.idle,
+    tap=(key=(base + tapRow)#[0..+58], valid=tap),
+  )
+  reg a:U1:[reset_pin=reset] = 0
+  reg b:U1:[reset_pin=reset] = 0
+  coreFill = a
+  tapFill  = b
+  a        = q.dFill.valid & U1(q.dFill.key == base + coreRow)
+  b        = q.tapFill.valid & U1(q.tapFill.key == base + tapRow)
+}
+
+// Both requests arrive on the same edge. In one bank the core line returns
+// first and as fast as without the tap. Another bank serves the tap in parallel.
+test arbitration.priority {
+  mut d          = arbitration
+  mut core:U1    = 0
+  mut tap:U1     = 0
+  mut start:U16  = 0
+  mut round:U3   = 0
+  mut coreAt:U48 = 0
+  mut tapAt:U48  = 0
+  tick 400 {
+    d.reset = clock == 0
+    if clock == 60 or clock == 160 or clock == 260 {
+      start = clock
+      core  = 1
+      tap   = U1(clock != 60)
+    }
+    d.core    = core
+    d.tap     = tap
+    d.coreRow = if clock < 160 { 0 } elif clock < 260 { 4 } else { 8 }
+    d.tapRow  = if clock < 260 { 6 } else { 11 }
+    step
+    const at = (clock - start)#[0..+16]
+    const n  = if clock < 160 { 0 } elif clock < 260 { 1 } else { 2 }
+    if d.coreFill != 0 and core != 0 {
+      core               = 0
+      coreAt#[16*n..+16] = at
+    }
+    if d.tapFill != 0 and tap != 0 {
+      tap               = 0
+      tapAt#[16*n..+16] = at
+    }
+  }
+  puts(
+    "alone {coreAt#[0..+16]} same bank {coreAt#[16..+16]} tap {tapAt#[16..+16]} other bank {coreAt#[32..+16]} tap {tapAt#[32..+16]}"
+  )
+  assert(coreAt#[0..+16] > 0 and tapAt#[16..+16] > 0 and tapAt#[32..+16] > 0, "all served")
+  assert(coreAt#[16..+16] == coreAt#[0..+16], "the tap does not delay the core")
+  assert(coreAt#[16..+16] < tapAt#[16..+16], "the core wins its bank")
+}

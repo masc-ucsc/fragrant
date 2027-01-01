@@ -1,0 +1,45 @@
+// Each performance core has its own L1s. Garden zero hosts the shared L2
+// and connects it to backing memory. Remote Gardens use the line network.
+const system = import("../lavender/performance/core/pyrope/WideSystem.WideSystem")
+const cfg = import("../lavender/performance/common/pyrope/XSConfig")
+const layout = import("AddressMap")
+const chi = import("../lavender/performance/cache/pyrope/ChiHome")
+const port = import("../lavender/performance/cache/pyrope/L2Tap")
+const home = import("Home.Home")
+const tl = import("../jasmine/Link")
+
+pub mod Performance<C=cfg.standard, words=16384, host=30, externalL2=false>(
+  completion:port.Reply=port.waiting,
+  clock:Clock, reset:Reset, hartId:U64=0, txr:U1, rxv:U1, rx:tl.Packet, tap:port.Request=port.quiet,
+  resetCause:U5=0,
+) -> (
+  txv:U1@[], tx:tl.Packet@[], rxr:U1@[], tapReply:port.Reply@[],
+  uplink:port.Request@[], pc:U64@[], commit:U1@[], trap:U1@[], fault:U1@[],
+) {
+  cassert(cfg.standard.resetVector == layout.dramBase and cfg.small.resetVector == layout.dramBase)
+  cassert(C.resetVector + 8*words <= 1 << 32)
+  wire remote:chi.FromHome = nil
+  const core = system<C=C, words=words, coherent=(!externalL2), externalL2=externalL2>(
+    completion,
+    clock, reset, hartId, resetCause, run=1, load=0, slot=0, word=0, fetchEnable=1, dataEnable=1,
+    injectFault=0, probe=0, probeKey=0, remote, tap)
+  if externalL2 {
+    remote = chi.idle
+    txv = 0
+    tx = tl.idle
+    rxr = 0
+    fault = core.linkFault
+  } else {
+    const memory = home<C=C, host=host>(clock, reset, up=core.home, txr, rxv, rx)
+    remote = memory.down
+    txv = memory.txv
+    tx = memory.tx
+    rxr = memory.rxr
+    fault = memory.fault
+  }
+  uplink = core.uplink
+  tapReply = core.tapReply
+  pc = core.pc
+  commit = core.commit
+  trap = core.trap
+}

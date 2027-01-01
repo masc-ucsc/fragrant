@@ -1,0 +1,350 @@
+const group = import("SmolGroup")
+const cause = import("@ROOT@/soc/ResetCause")
+const controller = import("@ROOT@/soc/Controller.Controller")
+const csr = import("core/csr_file.csr_file")
+const port = import("@ROOT@/lavender/performance/cache/pyrope/L2Tap")
+const line = import("@ROOT@/lavender/performance/cache/pyrope/Line")
+const cfg = import("@ROOT@/lavender/performance/common/pyrope/XSConfig")
+const hierarchy = import("@ROOT@/lavender/performance/cache/pyrope/Hierarchy.Hierarchy")
+
+// Check all four retirement slots, including the PCs and encodings of
+// every iteration of the final spin loop. Stores may drain after commit.
+mod Check<store, inputValue, dest, hart, expected>(clock:Clock, reset:Reset, event:group.Trace) ->
+  (done:U1@[], failed:U1@[]) {
+  reg wrong:U1 = 0
+  reg commits:U4:[ordering="old"] = 0
+  reg loaded:U1:[ordering="old"] = 0
+  reg written:U1:[ordering="old"] = 0
+  reg reported:U1:[ordering="old"] = 0
+  const program:[10]U32 = (0x297, 0x1002b303, 0x130313, store, 0x34202e73,
+    expected, 0x01de1063, 0xf14023f3, 0x1072b823, 0x6f)
+  mut count:U4 = commits
+  for lane in 0..<4 {
+    if event.retire#[lane] != 0 {
+      const offset = if count < 9 { count } else { 9 }
+      if event.pc#[40*lane..+40] != 0x80000000 + 4*offset or
+         event.insn#[32*lane..+32] != program[offset] { wrong = 1 }
+      if count < 10 { wrap count += 1 }
+    }
+  }
+  commits = count
+  if event.reply.ready != 0 {
+    if event.access.write != 0 {
+      if event.access.mask != 255 or loaded == 0 { wrong = 1 }
+      if written == 0 {
+        if event.access.address != dest or event.access.bits != inputValue + 1 { wrong = 1 }
+        written = 1
+      } else {
+        if event.access.address != 0x80000110 or event.access.bits != hart or reported != 0 { wrong = 1 }
+        reported = 1
+      }
+    } else {
+      if event.access.address != 0x80000100 or event.reply.data != inputValue or
+         loaded != 0 { wrong = 1 }
+      loaded = 1
+    }
+  }
+  done = U1(reported != 0 and commits == 10)
+  failed = wrong
+}
+
+mod Boot<cores, managed=false>(
+  clock:Clock, reset:Reset, run:U1, index:U9, start:U1, advance:U1,
+  release:U2=0, sba:port.Request=port.quiet,
+) -> (failed:U1@[], done:U1@[], writes:U3@[], memory:port.Reply@[],
+      smolRetired:U2@[], smolFault:U2@[]) {
+  // Direct boot starts slot 0 first. Sage exercises the opposite order.
+  cassert(!managed or cores == 2)
+  comptime const first = if managed { 1 } else { 0 }
+  reg phase:U3:[ordering="old"] = 0
+  reg time:U64:[ordering="old"] = 0
+  reg wrong:U1 = 0
+  reg stores:U3:[ordering="old"] = 0
+  wrap time += 1
+  wire completion:port.Reply = nil
+  wire revoked:U1 = nil
+  // Exercise both ends of the Garden map using the same CPU RTL.
+  comptime const garden = if cores == 1 { 15 } else { 0 }
+  comptime const firstHart = if cores == 1 { 46 } else { 16 }
+  const mask = if managed { release } elif phase == 0 { 0 } elif phase == 1 { 1 } else { 3 }
+  const verify = cores == 2 and phase == 3
+  const read:port.Request = (valid=1, write=0, key=0x80000100 >> 6, mask=0, bits=0)
+  const hub = group.SmolGroup<cores=cores, words=512>(clock, reset, advance, garden, mtime=time,
+    start=mask, resetCause=if managed { cause.sageStart } else { cause.powerOn },
+    host=(valid=0, write=0, key=0), hostDone=0,
+    peer=(valid=U1(cores == 1 and start != 0 and (phase == 0 or phase == 2 or phase == 3 or phase == 4)),
+          write=U1(phase == 0), address=if phase == 2 { 0x80000108 } elif phase == 4 { 0x80000110 } else { 0x80000100 },
+          bits=41, mask=255),
+    dma=if verify { read } else { sba }, tapReply=completion, dropAck=revoked)
+  memory = if verify { port.waiting } else { hub.response }
+  smolRetired = hub.smolRetired
+  smolFault = hub.smolFault
+
+  // auipc t0,0 / ld t1,256(t0) / addi t1,t1,1 / sd t1,offset(t0)
+  // csrr t3,mcause / li t4,expected / bne t3,t4,. / csrr t2,mhartid / sd t2,272(t0) / j .
+  // One CPU writes the next word, two CPUs increment in place in turn.
+  comptime const store = if cores == 1 { 0x1062b423 } else { 0x1062b023 }
+  comptime const dest = if cores == 1 { 0x80000108 } else { 0x80000100 }
+  comptime const expected = if managed { 0x01e00e93 } else { 0x00100e93 }
+  const word = if index == 0 { 0x1002b30300000297 } elif index == 1 { (store << 32) | 0x130313 }
+               elif index == 2 { (expected << 32) | 0x34202e73 }
+               elif index == 3 { 0xf14023f301de1063 }
+               elif index == 4 { 0x0000006f1072b823 }
+               elif index == 32 { if cores == 1 { 17 } else { 40 } } else { 0x0000006f0000006f }
+  const C = cfg.params(sets=8, ways=2, iSets=8, iWays=2, l2Banks=2, l2Sets=8, l2Ways=2,
+    l2Misses=4, llcSets=2, llcClientSets=2, llcClientWays=4, llcWays=2, nMissEntries=4,
+    dPrefetch=1, iPrefetch=1, ramCycles=4, prefetch=false, loadPipelineWidth=2)
+  mut reads:[2]line.Read = nil
+  mut predicted:[2]line.Query = nil
+  for j in 0..<2 {
+    reads[j] = (address=0, age=0, covered=0, size=3, valid=0)
+    predicted[j] = line.idle
+  }
+  const l2 = hierarchy<C=C>(clock, reset, run, load=~run, slot=index, word,
+    mem=(address=0, command=0, compare=0, data=0, size=3, store=0), predicted,
+    update=line.noUpdate, reads, sample=reads, pc=0x80000000, fetchValid=0, serial=0,
+    enable=1, injectFault=0, probe=line.idle, tap=hub.tap, peerDrop=hub.drop)
+  completion = l2.tapReply
+  revoked = l2.peerDropAck
+
+  if hub.writeback != 0 { wrap stores += 1 }
+  mut complete:U2 = 0
+  for i in 0..<cores {
+    const check = Check<store=store, inputValue=(42 - cores + (i ^ first)), dest=dest, hart=(firstHart + i), expected=expected>(
+      clock, reset, event=hub.trace[i])
+    complete#[i] = check.done
+    if check.failed != 0 { wrong = 1 }
+    if mask#[i] == 0 and (hub.trace[i].retire != 0 or hub.trace[i].access.valid != 0) { wrong = 1 }
+  }
+
+  if phase == 0 and start != 0 and (cores == 2 or hub.peerReply.ready != 0) {
+    // In the single-CPU case the peer dirtied 41 over a backing 17.
+    phase = 1
+  } elif phase == 1 and complete#[first] != 0 {
+    phase = 2
+  } elif phase == 2 and cores == 1 and hub.peerReply.ready != 0 {
+    if hub.peerReply.data != 42 { wrong = 1 }
+    phase = 3
+  } elif phase == 2 and cores == 2 and complete#[1-first] != 0 {
+    phase = 3
+  } elif phase == 3 {
+    if cores == 1 and hub.peerReply.ready != 0 {
+      if hub.peerReply.data != 41 { wrong = 1 }
+      phase = 4
+    } elif cores == 2 and hub.response.ready != 0 {
+      if hub.response.bits#[0..+64] != 42 or hub.response.bits#[64..+64] != 0x0000006f0000006f or
+         hub.response.bits#[128..+64] != 17 - first { wrong = 1 }
+      phase = 5
+    }
+  } elif phase == 4 and hub.peerReply.ready != 0 {
+    if hub.peerReply.data != firstHart { wrong = 1 }
+    phase = 5
+  }
+  failed = wrong | hub.fault | hub.peerReply.bad | hub.response.bad
+  done = U1(phase == 5)
+  writes = stores
+}
+
+pub mod Single(clock:Clock, reset:Reset, run:U1, index:U9, start:U1, advance:U1) ->
+  (failed:U1@[], done:U1@[], writes:U3@[]) {
+  const b = Boot<cores=1>(clock, reset, run, index, start, advance)
+  failed = b.failed
+  done = b.done
+  writes = b.writes
+}
+
+test smol.boot {
+  mut d = Single
+  tick 2000 {
+    d.reset = clock < 8
+    d.run = U1(clock >= 520)
+    d.index = (clock - 8)#[0..+9]
+    d.start = U1(clock >= 600)
+    d.advance = U1(clock%2 == 0)
+    step
+    if clock >= 600 { assert(d.failed == 0, "retirement, mhartid, cache or data error") }
+    if d.done != 0 { break }
+  }
+  assert(d.done != 0 and d.writes == 2, "expected both dirty owners to write back")
+}
+
+pub mod Pair(clock:Clock, reset:Reset, run:U1, index:U9, start:U1, advance:U1) ->
+  (failed:U1@[], done:U1@[], writes:U3@[]) {
+  const b = Boot<cores=2>(clock, reset, run, index, start, advance)
+  failed = b.failed
+  done = b.done
+  writes = b.writes
+}
+
+test smol.pair {
+  mut d = Pair
+  tick 2000 {
+    d.reset = clock < 8
+    d.run = U1(clock >= 520)
+    d.index = (clock - 8)#[0..+9]
+    d.start = U1(clock >= 600)
+    d.advance = U1(clock%2 == 0)
+    step
+    if clock >= 600 { assert(d.failed == 0, "retirement, mhartid, cache or data error") }
+    if d.done != 0 { break }
+  }
+  assert(d.done != 0 and d.writes == 2, "expected both dirty owners to write back")
+}
+
+// Exercise standalone zero and bit 63. A CSRRS with rs1=x0 may read
+// mhartid. A CSRRW must trap and leave the ID unchanged.
+pub mod HartID(clock:Clock, reset:Reset, write:U1) -> (failed:U1@[]) {
+  mut bad:U1 = 0
+  for i in 0..<2 {
+    const id:U64 = if i == 0 { 0 } else { 0x8000000000000011 }
+    const r = csr(clk=clock, reset=U1(reset), hart_id=id, reset_cause=1, raddr=0xf14,
+      v_vl=0, v_vtype=0, v_dirty_commit=0, v_trap_vs=0, v_trap_vstart=0,
+      fp_fflags_we=0, fp_fflags=0, v_sat=0, fp_dirty_commit=0,
+      xtrap_v=0, xtrap_intr=0, xtrap_cause=0, xtrap_epc=0, xtrap_tval=0,
+      hw_ip=0, mtime=0, retire_cnt=0, hpm_retire_cnt=0, hpm_ev=0,
+      hpm_lqocc=0, hpm_sqocc=0, hpm_ldinfl=0, hpm_disp=0, hpm_tdk=0,
+      upd_valid=U1(!reset), upd_is_csr=1, upd_func=if write != 0 { 1 } else { 2 },
+      upd_addr=0xf14, upd_src=if write != 0 { 42 } else { 0 }, upd_rs1z=~write, upd_pc=0)
+    if r.rdata != id or r.csr_illegal != write or r.redir_is_trap != write { bad = 1 }
+  }
+  failed = bad
+}
+
+test smol.hartid {
+  mut d = HartID
+  tick 9 {
+    d.reset = clock < 3
+    d.write = U1(clock == 5)
+    step
+    if clock >= 3 { assert(d.failed == 0, "mhartid value or read-only protection") }
+  }
+}
+
+// Sage polls first retirement for startup. The separate coherent hart ID
+// check orders the two updates to the same data word.
+pub mod ManagedPair(clock:Clock, reset:Reset, run:U1, index:U9, start:U1, advance:U1) ->
+  (failed:U1@[], done:U1@[], seen:U3@[], writes:U3@[]) {
+  const image:[32]U32 = (
+    // Legacy release, then read-modify-write bit 10 (Smol 1).
+    0x600002b7, 0x1ff00313, 0x0062b423, 0x0082b303, 0x40036313, 0x0062b423,
+    // Wait for status == 2 (only Smol 1 retired, no fault).
+    0x00200493, 0x0102b303, 0xfe931ee3,
+    // Enable the DM. Select 32-bit SBA reads on address write.
+    0x600013b7, 0x00100313, 0x0863b023, 0x00140337, 0x1c63b023,
+    // Read 0x80000110 until Smol 1 reports 17. Wait for sbbusy each time.
+    0x80000437, 0x11040413, 0x01100493, 0x1c83b423,
+    0x1c03b303, 0x01535313, 0x00137313, 0xfe031ae3,
+    0x1e03b303, 0xfe9314e3,
+    // Preserve the running CPU and Minions while setting bit 9 (Smol 0).
+    0x0082b303, 0x20036313, 0x0062b423,
+    // Wait for both retirements and no faults, then spin at byte 120.
+    0x00300493, 0x0102b303, 0xfe931ee3, 0x0000006f, 0)
+  reg n:U6:[ordering="old"] = 0
+  reg observed:U3:[ordering="old"] = 0
+  reg wrong:U1 = 0
+  const load = U1(n < 32)
+  wire reply:port.Reply = nil
+  wire smolRetired:U2 = nil
+  wire smolFault:U2 = nil
+  reg polled:U1 = 0
+  mut pcs:[11]U64 = nil
+  for i in 0..<11 { pcs[i] = 0 }
+  const ctl = controller<words=512, sba=true>(clock, reset, sageReset=0,
+    hold=load | ~start, scanSet=load, scanValid=1, scanPC=0x70000000, load,
+    index=n, word=image[n#[0..+5]], miso=0, externalEnable=0, tck=0, tms=1, tdi=0,
+    present=6, available=0, stopped=0, resetting=0, pcValid=0, pc=pcs, memory=reply, smolRetired, smolFault)
+  if ctl.loaded != 0 { wrap n += 1 }
+  const b = Boot<cores=2, managed=true>(clock, reset, run, index, start, advance,
+    release=ctl.smolRelease, sba=ctl.request)
+  reply = b.memory
+  smolRetired = b.smolRetired
+  smolFault = b.smolFault
+  if ctl.sageRetired != 0 and ctl.sagePC == 0x70000078 { polled = 1 }
+  if ctl.release != 0 {
+    if ctl.minions != 255 { wrong = 1 }
+    if ctl.smolRelease == 0 {
+      if observed != 0 and observed != 1 { wrong = 1 }
+      observed#[0] = 1
+    } elif ctl.smolRelease == 2 {
+      if observed#[0] == 0 { wrong = 1 }
+      observed#[1] = 1
+      if b.memory.ready != 0 and b.memory.bits#[128..+64] == 17 { observed#[2] = 1 }
+    } elif ctl.smolRelease != 3 or observed != 7 { wrong = 1 }
+  }
+  seen = observed
+  failed = wrong | ctl.fault | b.failed
+  done = b.done & polled & U1(ctl.smolRelease == 3)
+  writes = b.writes
+}
+
+test smol.release {
+  mut d = ManagedPair
+  tick 4000 {
+    d.reset = clock < 8
+    d.run = U1(clock >= 520)
+    d.index = (clock - 8)#[0..+9]
+    d.start = U1(clock >= 600)
+    d.advance = U1(clock%2 == 0)
+    step
+    if clock >= 600 { assert(d.failed == 0, "Sage release order or Smol data error") }
+    if d.done != 0 { break }
+  }
+  assert(d.done != 0 and d.seen == 7 and d.writes >= 2, "Sage started both Smols via coherent polling")
+}
+
+// Neither CPU needs a data store. Smol 1 spins in its first cache line.
+// Reject Smol 0's first instruction fill and require Sage to observe its
+// failure even though no instruction on that CPU could retire.
+pub mod Startup(clock:Clock, reset:Reset, advance:U1) -> (done:U1@[], failed:U1@[]) {
+  const image:[16]U32 = (
+    // Check zero, then release only Smol 1 and wait for 0x002.
+    0x600002b7, 0x0102b303, 0x00031063,
+    0x40100313, 0x0062b423, 0x00200493, 0x0102b303, 0xfe931ee3,
+    // Release Smol 0 and wait for 0x102. Spin at byte 52.
+    0x60100313, 0x0062b423, 0x10200493, 0x0102b303, 0xfe931ee3,
+    0x0000006f, 0,0)
+  reg n:U5:[ordering="old"] = 0
+  reg success:U1 = 0
+  reg rejected:U1:[ordering="old"] = 0
+  reg wrong:U1 = 0
+  const load = U1(n < 16)
+  wire smolRetired:U2 = nil
+  wire smolFault:U2 = nil
+  mut pcs:[11]U64 = nil
+  for i in 0..<11 { pcs[i] = 0 }
+  const ctl = controller<words=512, sba=false>(clock, reset, sageReset=0,
+    hold=load, scanSet=load, scanValid=1, scanPC=0x70000000, load,
+    index=n, word=image[n#[0..+4]], miso=0, externalEnable=0, tck=0, tms=1, tdi=0,
+    present=6, available=0, stopped=0, resetting=0, pcValid=0, pc=pcs,
+    smolRetired, smolFault)
+  if ctl.loaded != 0 { wrap n += 1 }
+  wire response:port.Reply = nil
+  const g = group.SmolGroup<cores=2, words=512>(clock, reset, advance, mtime=0,
+    start=ctl.smolRelease, host=(valid=0, write=0, key=0), hostDone=0,
+    peer=(valid=0, write=0, address=0, mask=0, bits=0), dma=port.quiet,
+    tapReply=response, dropAck=0)
+  smolRetired = g.smolRetired
+  smolFault = g.smolFault
+  mut spin:U512 = 0
+  for i in 0..<16 { spin#[32*i..+32] = 0x6f }
+  const reject = U1(g.tap.valid != 0 and ctl.smolRelease == 3 and g.tap.key == 0x80000000 >> 6)
+  response = (ready=g.tap.valid, bad=reject, bits=spin)
+  if reject != 0 { rejected = 1 }
+  if g.smolRetired == 2 and ctl.smolRelease == 2 { success = 1 }
+  if g.smolRetired#[0] != 0 or g.smolFault#[1] != 0 or
+     g.trace[0].access.valid != 0 or g.trace[1].access.valid != 0 { wrong = 1 }
+  done = U1(success != 0 and rejected != 0 and ctl.sageRetired != 0 and ctl.sagePC == 0x70000034)
+  failed = wrong | ctl.fault
+}
+
+test smol.status {
+  mut d = Startup
+  tick 2000 {
+    d.reset = clock < 8
+    d.advance = U1(clock%2 == 0)
+    step
+    if clock >= 8 { assert(d.failed == 0, "unexpected CPU activity or cross-hart fault") }
+    if d.done != 0 { break }
+  }
+  assert(d.done != 0, "Sage observed the instruction fault and the other CPU's retirement")
+}

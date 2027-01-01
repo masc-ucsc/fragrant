@@ -1,0 +1,53 @@
+const cfg       = import("../../common/pyrope/XSConfig")
+const translate = import("Translation.Translation")
+const prot      = import("Protection")
+pub type Context = (mode:U2, satp:U64, hgatp:U64, pmp:prot.Table, pbmte:U1, guestPbmte:U1)
+
+pub mod FetchTranslation<C=cfg.standard>(
+  bad:U1,
+  cancel:U1,
+  clock:Clock,
+  ctx:Context,
+  data:U64,
+  pc:U64,
+  ready:U1,
+  reset:Reset,
+  run:U1,
+) -> (enabled:U1@[], fault:U1@[], hit:U1@[], physical:U64@[], pte:U64@[], pteLevel:U2@[], request:U1@[]) {
+  const bare = ctx.satp#[60..+4] == 0 and ctx.hgatp#[60..+4] == 0
+  reg active:U1:[reset_pin=reset] = 0
+  reg held:U64                    = nil
+  const target = if active != 0 { held } else { pc }
+  const tx     = translate<C=C, fetch=true>(
+    clock,
+    reset,
+    active=run,
+    addr=target,
+    cmd=2,
+    mode=ctx.mode,
+    sum=0,
+    mxr=0,
+    guestMxr=0,
+    hlvx=0,
+    satp=ctx.satp,
+    hgatp=ctx.hgatp,
+    table=ctx.pmp,
+    pbmte=ctx.pbmte,
+    guestPbmte=ctx.guestPbmte,
+    data,
+    ready,
+    bad,
+    flush=cancel | (run ^ 1),
+  )
+  enabled  = U1(!bare)
+  pteLevel = tx.pteLevel
+  request  = tx.request
+  pte      = tx.pte
+  hit      = U1(tx.done != 0 and target == pc)
+  fault    = U1(hit != 0 and tx.cause != 0)
+  physical = if hit != 0 and tx.cause == 0 { tx.physical } else { 0 }
+  if active == 0 {
+    held = pc
+  }
+  active = U1(run != 0 and cancel == 0 and tx.done == 0)
+}

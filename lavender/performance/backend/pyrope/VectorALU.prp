@@ -1,0 +1,193 @@
+// Element operations from the OPIVV, OPIVX, OPIVI, OPMVV and OPMVX
+// tables. The low SEW bits are kept at writeback. Mask results use bit 0.
+pub comb mask(size:U2) -> (bits:U64) {
+  bits = match size {
+    == 0 { 255 }
+    == 1 { 65535 }
+    == 2 { 0xffffffff }
+    else { 0xffffffffffffffff }
+  }
+}
+pub comb extend(size:U2, x:U64) -> (value:U64) {
+  value = match size {
+    == 0 { x#sext[0..+8]#[0..+64] }
+    == 1 { x#sext[0..+16]#[0..+64] }
+    == 2 { x#sext[0..+32]#[0..+64] }
+    else { x }
+  }
+}
+
+// a is vs2, b is vs1, a scalar, or an immediate. d is the old destination.
+pub comb element(a:U64, b:U64, d:U64, fn:U6, form:U3, size:U2) -> (legal:U1, result:U64) {
+  const full      = mask(size)
+  const x         = a & full
+  const y         = b & full
+  const sx        = extend(size, x=a)#sext[0..+64]
+  const sy        = extend(size, x=b)#sext[0..+64]
+  const amount    = b#[0..+6] & ((8 << size) - 1)
+  const imm       = form == 3
+  const vv        = form == 0
+  const iv        = vv or imm or form == 4
+  const mv        = form == 2 or form == 6
+  const cmp       = fn >= 24 and fn <= 31
+  const logic     = fn >= 9 and fn <= 11
+  const minMax    = fn >= 4 and fn <= 7
+  const shift     = fn == 37 or fn == 40 or fn == 41
+  const addSub    = fn == 0 or (fn == 2 and !imm) or (fn == 3 and !vv)
+  const compare   = cmp and !((fn == 26 or fn == 27) and imm) and !(fn >= 30 and vv)
+  const multiply  = (fn >= 36 and fn <= 39) or (fn >= 41 and fn <= 47 and fn#[0] != 0)
+  const maskLogic = form == 2 and cmp
+  legal = U1((iv and (addSub or logic or (minMax and !imm) or shift or compare)) or (mv and multiply) or maskLogic)
+  const less     = if fn#[0] != 0 { sx < sy } else { x < y }
+  const extreme  = if less != (fn#[1] != 0) { x } else { y }
+  const pred     = match fn#[0..+3] {
+    == 0 { x == y }
+    == 1 { x != y }
+    == 2 { less }
+    == 3 { less }
+    == 4 { less or x == y }
+    == 5 { less or x == y }
+    else { !less and x != y }
+  }
+  const logical  = match fn#[0..+3] {
+    == 0 { x & (y ^ full) }
+    == 1 { x & y }
+    == 2 { x | y }
+    == 3 { x ^ y }
+    == 4 { x | (y ^ full) }
+    == 5 { (x & y) ^ full }
+    == 6 { (x | y) ^ full }
+    else { (x ^ y) ^ full }
+  }
+  const width    = 8 << size
+  const product  = if fn == 38 { sx*y } elif fn == 39 { sx*sy } else { x*y }
+  const mac      = if fn#[2] == 0 { x } else { d }
+  const term     = if fn#[2] == 0 { d*y } else { product }
+  const selected = if maskLogic or (iv and logic) {
+    logical
+  } elif mv and multiply {
+    if fn == 37 { product } elif fn <= 39 { product >> width } elif fn#[1] == 0 { mac + term } else { mac - term }
+  } elif cmp {
+    U1(pred)
+  } elif minMax {
+    extreme
+  } elif fn == 2 {
+    x - y
+  } elif fn == 3 {
+    y - x
+  } elif fn == 37 {
+    x << amount
+  } elif fn == 40 {
+    x >> amount
+  } elif fn == 41 {
+    sx >> amount
+  } else {
+    x + y
+  }
+  result = selected#[0..+64] & full
+}
+
+// Each VIAlu contains a 64-bit adder with carries isolated at SEW
+// boundaries. Reverse subtract exchanges operands before this slice.
+pub comb add(a:U64, b:U64, size:U2, subtract:U1) -> (data:U64) {
+  data = 0
+  for k in 0..<4 {
+    comptime const w = 8 << k
+    if size == k {
+      for j in 0..<(64/w) {
+        const x      = a#[j*w..+w]
+        const y      = b#[j*w..+w]
+        const result = if subtract != 0 { x - y } else { x + y }
+        data#[j*w..+w] = result#[0..+w]
+      }
+    }
+  }
+}
+
+pub comb vector<V>(a:Unsigned(bits=V), b:Unsigned(bits=V), fn:U6, size:U2) -> (data:Unsigned(bits=V)) {
+  data = 0
+  for j in 0..<(V/64) {
+    const x   = a#[j*64..+64]
+    const y   = b#[j*64..+64]
+    const sum = add(a=if fn == 3 { y } else { x }, b=if fn == 3 { x } else { y }, size, subtract=fn#[1])
+    data#[j*64..+64] = if fn == 9 { x & y } elif fn == 10 { x | y } elif fn == 11 { x ^ y } else { sum.data }
+  }
+}
+
+// VIAlu EX0 carries and comparisons feed the EX1 fixed-point selector.
+// Saturation is replicated per byte for the vector merge unit.
+pub comb fixed(a:U64, b:U64, limit:U1, maximum:U1, signedOp:U1, size:U2, subtract:U1) -> (clamped:U8, data:U64) {
+  data    = 0
+  clamped = 0
+  for k in 0..<4 {
+    comptime const w    = 8 << k
+    comptime const high = 1 << (w - 1)
+    comptime const full = (1 << w) - 1
+    if size == k {
+      for j in 0..<(64/w) {
+        const x     = a#[j*w..+w]
+        const y     = b#[j*w..+w]
+        const sum   = (if subtract != 0 { x - y } else { x + y })#[0..+w]
+        const sign  = x#[w - 1]
+        const other = y#[w - 1]
+        const less  = if signedOp != 0 and sign != other { sign != 0 } else { x < y }
+        const over  = if signedOp != 0 {
+          (sign ^ other) == subtract and sum#[w - 1] != sign
+        } elif subtract != 0 {
+          x < y
+        } else {
+          sum < x
+        }
+        const bound = if signedOp != 0 { if sign != 0 { high } else { high - 1 } } elif subtract != 0 { 0 } else { full }
+        data#[j*w..+w] = if limit != 0 { if over { bound } else { sum } } elif less != (maximum != 0) { x } else { y }
+        if limit != 0 and over {
+          clamped#[j*(1 << k)..+(1 << k)] = (1 << (1 << k)) - 1
+        }
+      }
+    }
+  }
+}
+
+// Fixed-point average rounds a widened sum after discarding its low bit.
+// VXRM selects RNU, RNE, RDN or ROD. The carry out of bit 63 matters.
+pub comb average(a:U64, b:U64, signedOp:U1, size:U2, subtract:U1, vxrm:U2) -> (data:U64) {
+  data = 0
+  for k in 0..<4 {
+    comptime const w = 8 << k
+    if size == k {
+      for i in 0..<(64/w) {
+        const x     = a#[i*w..+w]
+        const y     = b#[i*w..+w]
+        const left  = ((signedOp & x#[w - 1]) << w) | x
+        const right = ((signedOp & y#[w - 1]) << w) | y
+        const sum   = (if subtract != 0 { left - right } else { left + right })#[0..+(w + 1)]
+        const inc   = sum#[0] & U1(vxrm == 0 or (vxrm == 1 and sum#[1] != 0) or (vxrm == 3 and sum#[1] == 0))
+        data#[i*w..+w] = ((sum >> 1) + inc)#[0..+w]
+      }
+    }
+  }
+}
+
+// VIAlu.Misc right-shift rounding. Shifting the appended zero exposes
+// the guard bit even for a zero shift, with no negative bit index.
+pub comb scale(a:U64, b:U64, signedOp:U1, size:U2, vxrm:U2) -> (data:U64) {
+  data = 0
+  for k in 0..<4 {
+    comptime const w = 8 << k
+    if size == k {
+      for i in 0..<(64/w) {
+        const x         = a#[i*w..+w]
+        const sh        = b#[i*w..+(3 + k)]
+        const shifted   = if signedOp != 0 { x#sext[0..+w] >> sh } else { x >> sh }
+        const guard     = ((x << 1) >> sh)#[0]
+        const discarded = (x & ((1 << sh) - 1)) != 0
+        const sticky    = ((x << 1) & ((1 << sh) - 1)) != 0
+        const inc       = if vxrm == 0 { guard }
+          elif vxrm == 1 { guard & U1(sticky or shifted#[0] != 0) }
+          elif vxrm == 3 { U1(discarded and shifted#[0] == 0) }
+          else { 0 }
+        data#[i*w..+w] = (shifted + inc)#[0..+w]
+      }
+    }
+  }
+}

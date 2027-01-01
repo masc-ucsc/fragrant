@@ -1,0 +1,461 @@
+const chi     = import("../../cache/pyrope/ChiHome")
+const walks   = import("../../cache/pyrope/PageCache")
+const drains  = import("../../mem/pyrope/StoreDrain.StoreDrain")
+const itlb    = import("../../cache/pyrope/FetchTranslation")
+const vload   = import("../../mem/pyrope/VectorLoad.VectorLoad")
+const staging = import("../../mem/pyrope/StoreTransfer.StoreTransfer")
+const buffer  = import("../../mem/pyrope/StoreBuffer.StoreBuffer")
+const lsu     = import("../../mem/pyrope/ScalarAccess")
+const order   = import("../../mem/pyrope/Order")
+const cfg     = import("../../common/pyrope/XSConfig")
+const memory  = import("../../cache/pyrope/Hierarchy")
+const line    = import("../../cache/pyrope/Line")
+const port    = import("../../cache/pyrope/L2Tap")
+const core    = import("WideCore.WideCore")
+
+// Bare-metal host adapter. Split L1s and inclusive banked L2 over the host SRAM.
+// Load words before asserting run. Permit independent stalls on both ports.
+pub mod WideSystem<C=cfg.standard, words=512, coherent=false, externalL2=false>(
+  remote:chi.FromHome=chi.idle,
+  clock:Clock,
+  reset:Reset,
+  hartId:U64=0,
+  resetCause:U5=0,
+  interrupts:U64=0,
+  ticks:U64=0,
+  run:U1,
+  load:U1,
+  slot:Unsigned(bits=std.clog2(words)),
+  word:U64,
+  fetchEnable:U1,
+  dataEnable:U1,
+  // Byte mask relative to a vector load. Bit zero faults a scalar transfer.
+  injectFault:U16,
+  probe:U1,
+  probeKey:line.Key,
+  tap:port.Request=port.quiet,
+  completion:port.Reply=port.waiting,
+) -> (
+  retired:Unsigned(bits=std.clog2(C.retireWidth + 1))@[],
+  issued:Unsigned(bits=C.exus)@[],
+  occupancy:Unsigned(bits=std.clog2(C.robSize + 1))@[],
+  flush:U1@[],
+  provisional:U1@[],
+  prediction:U9@[],
+  stages:U8@[],
+  events:memory.Events@[],
+  l2Hints:[C.l2Banks]line.Query@[],
+  lsq:order.Events@[],
+  home:chi.ToHome@[],
+  probeReady:U1@[],
+  probeDone:U1@[],
+  snoop:line.Block@[],
+  tapReply:port.Reply@[],
+  uplink:port.Request@[],
+  linkFault:U1@[],
+  combined:U1@[],
+  vectorFull:U1@[],
+  vectorChecked:U1@[],
+  vectorWake:U1@[],
+  vectorMask:U16@[],
+  storeAccepted:U1@[],
+  vectorPartial:U1@[],
+  vectorRead:U1@[],
+  vectorIssue:U1@[],
+  vectorRetry:U1@[],
+  vectorConflict:U1@[],
+  pcs:Unsigned(bits=64*C.retireWidth)@[],
+  values:Unsigned(bits=64*C.retireWidth)@[],
+  dest:Unsigned(bits=5*C.retireWidth)@[],
+  address:U64@[],
+  cause:U64@[],
+  commit:U1@[],
+  pc:U64@[],
+  rd:U5@[],
+  readback:U64@[],
+  request:U1@[],
+  result:U64@[],
+  store:U1@[],
+  trap:U1@[],
+  tval:U64@[],
+  vl:Unsigned(bits=C.vlBits)@[],
+  vstart:Unsigned(bits=C.vlBits)@[],
+) {
+  comptime const lanes = C.halfwords/2
+  wire reserved:U1                                     = nil
+  wire packet:Unsigned(bits=32*lanes)                  = nil
+  wire available:Unsigned(bits=std.clog2(4*lanes + 1)) = nil
+  wire faultByte:U4                                    = nil
+  wire payload:U128                                    = nil
+  wire response:line.Reply                             = nil
+  wire fetched:U1                                      = nil
+  wire reply:[C.loads]line.Reply                       = nil
+  wire release:[2]line.Query                           = nil
+  wire bankRetry:Unsigned(bits=C.loads)                = nil
+  wire handled:Unsigned(bits=C.loads)                  = nil
+  wire wake:[C.l2Banks + 1]line.Query                  = nil
+  wire released:U2                                     = nil
+  wire drained:U1                                      = nil
+  reg done:U1:[reset_pin=reset]       = 0
+  reg retryStore:U1:[reset_pin=reset] = 0
+  wire transfer:U1                                       = nil
+  wire storeFill:line.Query                              = nil
+  wire drainSlot:Unsigned(bits=std.clog2(C.storeBuffer)) = nil
+  const responseValid = done | retryStore
+  wire fromCache:[C.loads]line.Reply = nil
+  wire pfReady:U1                    = nil
+  reg cancel:U1:[reset_pin=reset] = 0
+  // Ftq.redirectFlush includes IFU repairs. A BPU override alone
+  // keeps outstanding cache requests and neither path resets the ITLB.
+  reg repair:U1:[reset_pin=reset] = 0
+  wire fetchPair:U1                                        = nil
+  wire fetchWays:Unsigned(bits=2*std.clog2(C.iWays))       = nil
+  wire walkReply:line.Reply                                = nil
+  wire groupReady:U1                                       = nil
+  wire capacity:Unsigned(bits=std.clog2(C.storeQueue + 1)) = nil
+  wire extraData:U128                                      = nil
+  wire doubleLoad:U1                                       = nil
+  wire doubleNotice:U1                                     = nil
+  wire secondLoad:U128                                     = nil
+  wire loadNotice:U1                                       = nil
+  const cpu        = core<C>(
+    capacity,
+    memoryBytes=8*words,
+    groupReady,
+    allowPair=U1(words%8 == 0 and C.resetVector%64 == 0),
+    walkReply,
+    reserved,
+    hartId,
+    resetCause,
+    interrupts,
+    ticks,
+    running=run,
+    pfReady,
+    released,
+    drained,
+    wake,
+    bankRetry,
+    handled,
+    reply,
+    release,
+    clock,
+    reset,
+    fetchPair,
+    fetchWays,
+    fetchReady=run & fetchEnable & fetched,
+    packet,
+    available,
+    loadNotice,
+    doubleLoad,
+    doubleNotice,
+    secondLoad,
+    memReady=response.ready,
+    memData=payload,
+    memFault=response.bad,
+    faultByte,
+  )
+  const loadVector = U1(cpu.request != 0 and cpu.mem.command == 0 and cpu.direct == 0)
+  wire merged:[C.loads]line.Reply      = nil
+  wire covered:[C.loads]line.Read      = nil
+  wire accepted:Unsigned(bits=C.loads) = nil
+  const vlane = vload<C>(
+    ahead=cpu.ahead,
+    drained,
+    extraData,
+    nextLoad=cpu.nextLoad,
+    pairOffset=cpu.pairOffset,
+    nextMasks=cpu.nextMasks,
+    companions=cpu.companions,
+    secondStore=cpu.secondStore,
+    tailLine=cpu.tailLine,
+    owner=cpu.owner,
+    handled=accepted,
+    wake,
+    release,
+    scalarLookup=cpu.sample,
+    store=cpu.request & cpu.mem.store,
+    flush=cpu.flush,
+    clock,
+    reset,
+    valid=loadVector,
+    inject=injectFault,
+    mem=cpu.mem,
+    fragment=cpu.fragment,
+    scalar=cpu.reads,
+    covered,
+    result=merged,
+  )
+  // A page-cache hit needs no D-cache port. A miss must drain older
+  // writes before the walker can consume a physical PTE response.
+  wire walkMiss:U1 = nil
+  const holdPort = cpu.direct & ((cpu.walkActive ^ 1) | walkMiss)
+  const drainAll = drains(
+    clock,
+    reset,
+    ordered=cpu.drainAll,
+    direct=holdPort | cpu.loadWalk.active,
+    granted=cpu.directGrant | cpu.loadWalk.active,
+    probe,
+  ).flush
+  wire readyStore:U1 = nil
+  const transfers = staging<C=C, words=words>(
+    clock,
+    reset,
+    flush=cpu.flush,
+    group=cpu.storeGroup,
+    valid=cpu.request & cpu.plainStore,
+    enable=run & dataEnable,
+    fault=injectFault#[0],
+    scalar=cpu.scalarStore,
+    mem=cpu.mem,
+    fragment=cpu.fragment,
+    companions=cpu.companions,
+    second=cpu.secondStore,
+    tailLine=cpu.tailLine,
+    lookup=vlane.lookup,
+    ready=readyStore,
+  )
+  capacity = transfers.capacity
+  const sb = buffer<C=C, tagged=true, words=words>(
+    clock,
+    reset,
+    run,
+    enable=dataEnable,
+    fault=0,
+    drainAll,
+    forceWrite=cpu.forceWrite,
+    valid=transfers.send,
+    secondStore=transfers.secondary,
+    secondSector=transfers.sector,
+    bypass=transfers.bypass,
+    lanesIn=transfers.lanes,
+    mem=(address=transfers.address, command=1, compare=0, data=0, size=3, store=1),
+    fragment=transfers.primary,
+    done,
+    transfer,
+    refill=storeFill,
+    grant=responseValid,
+    completed=drainSlot,
+    replay=retryStore,
+    rejected=drainSlot,
+    lookup=vlane.lookup,
+    exclude=vlane.exclude,
+    reads=vlane.reads,
+    reply=fromCache,
+  )
+  groupReady = transfers.groupReady
+  readyStore = sb.accept.ready
+  released   = transfers.released
+  // A fence must also wait for the remote L1 write-through slot.
+  wire linkIdle:U1 = nil
+  drained    = sb.empty & transfers.empty & linkIdle
+  combined   = sb.merged
+  const direct = cpu.request & (cpu.plainStore ^ 1) & (loadVector ^ 1)
+  // Instruction walks share the commit port with data walks, AMOs
+  // and stores. An outstanding data operation always has priority.
+  wire ptReply:line.Reply = nil
+  // A fetch packet can span unrelated physical pages. Save only the
+  // usable bytes before the boundary, then translate the next VPN.
+  reg secondPage:U1:[reset_pin=reset] = 0
+  reg originalPC:U64                  = nil
+  reg prefix:Unsigned(bits=32*lanes)  = nil
+  const follow    = secondPage != 0 and originalPC == cpu.fetchPC
+  const boundary  = ((cpu.fetchPC >> 12) + 1) << 12
+  const remaining = 4096 - cpu.fetchPC#[0..+12]
+  const page      = itlb.FetchTranslation<C>(
+    clock,
+    reset,
+    run,
+    pc=if follow { boundary#[0..+64] } else { cpu.fetchPC },
+    ctx=cpu.context,
+    cancel=cancel,
+    data=ptReply.data,
+    ready=ptReply.ready,
+    bad=ptReply.bad,
+  )
+  const service   = drained & page.request & (cpu.request ^ 1)
+  // Only one physical request may own a commit response. If both
+  // walkers need the same PTE, broadcast the data response to both.
+  // Grant the remaining page cache slot to an outstanding load miss.
+  // Broadcast only an accepted walk response for exactly the same PTE.
+  const speculative = drained & cpu.loadWalk.active & (cpu.request ^ 1) & (service ^ 1)
+  const walking     = cpu.walkActive | service | speculative
+  const pteAddress  = if service != 0 { page.pte } elif speculative != 0 { cpu.loadWalk.addr } else { cpu.mem.address }
+  const level       = if service != 0 { page.pteLevel } elif speculative != 0 { cpu.loadWalk.level } else { cpu.walkLevel }
+  wire memoryPte:line.Reply = nil
+  const shared          = walks.PageCache<C>(
+    clock,
+    reset,
+    clear=cpu.walkFlush | probe | remote.snp.valid | (run ^ 1),
+    req=(active=walking, level=level, addr=pteAddress),
+    memory=memoryPte,
+  )
+  const req:lsu.Request = if drained == 0 { sb.drain }
+    elif service != 0 or speculative != 0 { (address=pteAddress, command=0, compare=0, data=0, size=3, store=0) }
+    else { cpu.mem }
+  const bounded         = page.enabled != 0 or cpu.context.pmp.cfg != 0 or cpu.context.mode != 3
+  mut hints = cpu.hints
+  if bounded {
+    for i in 0..<2 {
+      hints[i].valid = 0
+    }
+  }
+  const cache = memory.Hierarchy<C=C, coherent=coherent, words=words, externalL2=externalL2>(
+    completion,
+    remote,
+    clock,
+    reset,
+    run,
+    load,
+    slot,
+    word,
+    enable=dataEnable,
+    injectFault=injectFault#[0] & drained & (loadVector ^ 1),
+    serial=if drained != 0 { (direct & (cpu.walkActive ^ 1)) | shared.miss } else { sb.draining & (responseValid ^ 1) },
+    mem=req,
+    update=sb.update,
+    install=sb.install,
+    pc=page.physical,
+    // A translated request cannot preview a different physical page.
+    preview=if !bounded { cpu.requestPC } else { page.physical },
+    lookahead=1,
+    fetchValid=cpu.fetchValid & page.hit & (page.fault ^ 1),
+    pageBounded=U1(bounded),
+    cursor=cpu.fetchCursor,
+    predicted=hints,
+    cancel=cancel | repair,
+    fenceI=cpu.fenceI,
+    strideL1=cpu.strideL1,
+    strideL2=cpu.strideL2,
+    reads=sb.request,
+    sample=vlane.sampleRead,
+    samplePair=vlane.samplePair,
+    checkPair=vlane.checkPair,
+    probeEnable=if coherent { 1 } else { drained },
+    probe=(key=probeKey, valid=probe),
+    tap,
+  )
+  linkIdle  = cache.linkIdle
+  uplink    = cache.uplink
+  linkFault = cache.linkFault
+  tapReply  = cache.tapReply
+  walkMiss  = shared.miss
+  memoryPte = (bad=cache.commit.bad, data=cache.commit.data, ready=cache.commit.ready & drained)
+  const sharedLoad = walking & cpu.loadWalk.active & U1(cpu.loadWalk.addr == pteAddress)
+  walkReply = (bad=shared.reply.bad, data=shared.reply.data, ready=shared.reply.ready & sharedLoad)
+  const joined = page.request & U1(page.pte == pteAddress)
+  ptReply = (bad=shared.reply.bad, data=shared.reply.data, ready=shared.reply.ready & joined)
+  // A confirmed early redirect has already restarted the I-cache.
+  repair    = cpu.ifuRedirect
+  cancel    = cpu.fetchRedirect
+  pfReady   = cache.pfReady
+  accepted  = cache.handled
+  fetchWays = cache.fetchWays
+  const more   = (bounded or C.bankedFetch)
+    and !follow
+    and remaining < 4*lanes
+    and cpu.fetchValid != 0
+    and page.fault == 0
+    and cache.available >= remaining
+  const take   = page.hit & (page.fault | cache.ready)
+  const count  = remaining#[0..<std.clog2(4*lanes)]
+  const shift  = count*8
+  const bytes  = if page.fault != 0 { 0 } else { cache.available }
+  const suffix = if page.fault != 0 { 0 } else { cache.packet }
+  if cancel != 0 or run == 0 or cpu.fetchValid == 0 {
+    secondPage = 0
+  } elif more and take != 0 {
+    prefix     = cache.packet & ((1 << shift) - 1)
+    originalPC = cpu.fetchPC
+    secondPage = 1
+  } elif !follow {
+    secondPage = 0
+  }
+  packet = if follow { prefix | (suffix << shift)#[0..+32*lanes] } else { suffix }
+  mut selected:Unsigned(bits=C.loads) = 0
+  for i in 0..<C.loads {
+    // Vector accesses can borrow a scalar lane. Never park the
+    // displaced scalar instruction behind a different line's fill.
+    selected#[i] = U1(cpu.reads[i].address == vlane.reads[i].address)
+  }
+  handled        = selected & cache.handled
+  bankRetry      = selected & cache.bankRetry
+  fromCache      = cache.reply
+  covered        = sb.request
+  merged         = sb.result
+  reply          = vlane.reply
+  extraData      = cache.second
+  doubleLoad     = vlane.dual
+  doubleNotice   = vlane.checkPair
+  secondLoad     = vlane.second
+  loadNotice     = vlane.notice
+  vectorChecked  = vlane.checked
+  vectorWake     = cpu.vectorWake
+  vectorMask     = vlane.forwarded
+  storeAccepted  = sb.accept.ready & (sb.accept.bad ^ 1)
+  vectorFull     = vlane.full
+  vectorPartial  = vlane.partial
+  vectorIssue    = vlane.launched
+  vectorRetry    = vlane.retry
+  vectorConflict = vlane.conflict
+  vectorRead     = loadVector & vlane.ready
+  // MainPipe acknowledges an accepted store miss like a hit. Data
+  // and masks move to the outstanding miss before releasing the slot.
+  drainSlot = sb.victim
+  storeFill = (key=cache.events.dLine, valid=cache.events.dFill)
+  const sending = sb.draining & (responseValid ^ 1)
+  transfer      = cache.commitMiss & sending
+  retryStore    = cache.commitReplay & sending
+  done          = (cache.commit.ready & sending) | transfer
+  home          = cache.home
+  probeReady    = cache.probeReady
+  probeDone     = cache.probeDone
+  snoop         = cache.snoop
+  release       = cache.release
+  wake          = cache.wake
+  lsq           = cpu.memory
+  lsq.forwarded = cpu.memory.forwarded | sb.forwarded
+  available     = if !follow { bytes } elif count + bytes >= 4*lanes { 4*lanes } else { (count + bytes)#[0..<std.clog2(4*lanes + 1)] }
+  // A drain response belongs to the buffer. Direct requests wait
+  // for their own turn even during a multi-element store.
+  response  = if loadVector != 0 { (bad=vlane.bad, data=0, ready=vlane.ready) }
+    elif cpu.plainStore != 0 { transfers.accept }
+    elif walking != 0 { shared.reply }
+    elif drained != 0 { cache.commit }
+    else { (bad=0, data=0, ready=0) }
+  faultByte = if loadVector != 0 { vlane.faultByte } else { 0 }
+  payload   = if loadVector != 0 { vlane.data } else { response.data }
+  fetchPair = cache.fetchPair & U1(!follow and !more and page.fault == 0)
+  fetched   = take & U1(!more)
+  events    = cache.events
+  readback  = cache.readback
+  pc        = cpu.pc
+  commit    = U1(cpu.retired != 0)
+  rd        = cpu.arch[0].rd
+  result    = cpu.arch[0].value
+  trap      = cpu.trap
+  cause     = cpu.cause
+  tval      = cpu.tval
+  vl        = cpu.vl
+  vstart    = cpu.vstart
+  request   = cpu.request
+  address   = cpu.mem.address
+  store     = cpu.mem.store
+
+  retired     = cpu.retired
+  issued      = cpu.issued
+  occupancy   = cpu.occupancy
+  provisional = cpu.provisional
+  prediction  = cpu.prediction
+  stages      = cpu.stages
+  flush       = cpu.flush
+  for i in 0..<C.retireWidth {
+    pcs#[i*64..+64]    = cpu.arch[i].pc
+    values#[i*64..+64] = cpu.arch[i].value
+    dest#[i*5..+5]     = cpu.arch[i].rd
+  }
+  for i in 0..<C.l2Banks {
+    l2Hints[i] = cache.wake[i]
+  }
+  reserved = cache.reserved
+}

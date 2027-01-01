@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2t-virtio · Shared VirtIO and DMA</title>
+<link rel="stylesheet" href="../docs/guide.css">
+</head>
+<body>
+<nav aria-label="Project"><a class="brand" href="index.html">← Fragrant TODO</a>
+<a href="../docs/io.html#devices">I/O map</a><a href="../docs/memory.html">Memory</a></nav>
+<main>
+<h1><strong class="tag test">2t-virtio</strong> Shared VirtIO and DMA</h1>
+<p class="lead">Give Lavender and Smol the same chip-wide devices. A driver should be able to move between the two CPUs without changing its MMIO map or cache protocol.</p>
+<h2>Depends on</h2>
+<ul>
+<li><a href="2t-coherence.html#D">Local ownership</a> lets a device fetch descriptors from a dirty CPU cache and make completions visible.</li>
+<li><a href="2t-memory.html#B">Full-width addresses</a> allow queues above 4 GiB. Start with low-memory buffers in the existing fixture.</li>
+</ul>
+<h2>Subtasks — pending</h2>
+<ul class="subtasks">
+<li id="B"><strong>B — Port a common transport.</strong>
+  <ul><li>Use Smol’s <code>src/virtio_mmio.v</code> and device tests as references. Implement the shared registers, feature negotiation, queue setup, notifications and interrupts in Pyrope. Record provenance in <a href="../SOURCES.md">SOURCES.md</a>.</li>
+  <li>Allocate chip-wide pages in <a href="../soc/AddressMap.prp">AddressMap</a>. Route side-effecting operations uncached, preserve ordering and commit a stalled request exactly once.</li></ul></li>
+<li id="C"><strong>C — Start with a block transfer.</strong>
+  <ul><li>Walk a header, payload and status chain against a simulated block store. Check lengths, direction and address permissions before DMA. Return errors on invalid descriptors without modifying protected memory.</li>
+  <li>Order data writes before used-ring updates and interrupt delivery. Cover partial lines, ring wrap, reset during DMA and a dirty Smol buffer. Require <a href="../docs/mimosa.html#handoff">Minion maintenance</a> at software handoff.</li></ul></li>
+<li id="D"><strong>D — Reuse the transport.</strong>
+  <ul><li>Port network and input queues with host test endpoints. Share the interrupt and DMA interfaces. Keep board-specific PHYs and FPGA memory arbitration separate.</li></ul></li>
+</ul>
+<h2>Subtasks — landed</h2>
+<ul class="subtasks">
+<li id="A"><strong>A — Interface fixtures.</strong> <a href="../soc/MMIO.prp">MMIO</a> defines the MCU request and reply. <a href="../tests/SmolCaches.prp.in">SmolCaches</a> tests a driven DMA requester against real caches.</li>
+</ul>
+<h2>Completion check</h2>
+<p>Run the same queue driver first on Lavender and then on Smol. Check bytes, used indices, interrupts and acknowledgement counts under stalled replies. Repeat with an invalid chain targeting Sage SRAM and verify that the SRAM stays unchanged.</p>
+</main>
+</body>
+</html>

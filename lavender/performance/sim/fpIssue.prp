@@ -1,0 +1,383 @@
+const ports   = import("../backend/pyrope/FpPorts")
+const cfg     = import("../common/pyrope/XSConfig")
+const u       = import("../backend/pyrope/IntUop")
+const backend = import("../backend/pyrope/FpBackend.FpBackend")
+
+pub mod fpIssue(
+  clock:Clock,
+  reset:Reset,
+  fire:U4,
+  x:U32,
+  y:U32,
+  flush:U1,
+  grant:U1,
+  index:U5,
+  announce:U1=0,
+  returning:U1=0,
+  responseSlot:U5=0,
+  trim:U1=0,
+) -> (held:U1@[], prediction:U1@[], result:U64@[], revoked:U1@[], slot:U11@[], space:U1@[], valid:U5@[]) {
+  const C           = cfg.standard
+  const inst:u.Inst = (pc=0, rvc=0, x=x, fault=0, offset=0, ftq=0, predTaken=0, predicted=0)
+  mut ops:[C.renameWidth]u.Op<C>      = nil
+  mut arch:[C.retireWidth]u.Retire<C> = nil
+  for i in 0..<C.renameWidth {
+    ops[i] = (inst=inst, unit=u.fpu, a=0, b=0, dst=1, rd=1, compare=0, slot=(index + i)%C.opSlots)
+  }
+  ops[1].inst.x = y
+  if x#[0..+7] == 7 {
+    ops[0].unit = u.load
+  }
+  for i in 0..<C.retireWidth {
+    arch[i] = (dst=0, pc=0, rd=0, valid=0, value=0, x=0)
+  }
+  const idle:u.Result<C> = (cause=0, dst=0, next=0, redirect=0, slot=0, taken=0, trap=0, tval=0, valid=0, value=0)
+  mut loads:[C.loads]u.Result<C>        = nil
+  mut stores:[C.storePipes]u.Operand<C> = nil
+  for i in 0..<C.loads {
+    loads[i] = idle
+  }
+  for i in 0..<C.storePipes {
+    stores[i] = (slot=0, tag=0, valid=0)
+  }
+  loads[0].slot  = responseSlot
+  loads[0].valid = returning
+  loads[0].value = 0x3ff0000000000000
+  const q = backend<C>(
+    earlyFp=announce,
+    loads,
+    loadValid=returning,
+    stores,
+    clock,
+    reset,
+    ops,
+    fire,
+    arch,
+    truncate=trim,
+    cut=(head=0, slot=1, valid=trim),
+    survivors=0x22109053,
+    head=0,
+    flush,
+    serial=idle,
+    ordered=(op=ops[0], valid=0),
+    fromInt=idle,
+    grant,
+    enabled=1,
+    frm=0,
+  )
+  reg attempt:U1:[reset_pin=reset] = 0
+  reg killed:U1:[reset_pin=reset]  = 0
+  prediction = attempt
+  revoked    = killed
+  attempt    = q.predicted
+  killed     = q.revoked
+  held       = U1(q.toInt.valid != 0 and q.toInt.slot == 8 and q.toInt.value == 1)
+  space      = q.accept
+  result     = 0
+  slot       = 0
+  for i in 0..=C.fpLanes {
+    valid#[i] = q.wb[i].valid
+    if q.wb[i].valid != 0 {
+      result = q.wb[i].value
+      slot   = q.wb[i].slot
+    }
+  }
+}
+
+test fpIssue.latency {
+  mut d = fpIssue
+  d.reset = true
+  d.fire  = 0
+  d.flush = 0
+  d.x     = 0x02208053
+  d.y     = 0x02208053
+  d.index = 0
+  d.grant = 1
+  step
+  d.reset = false
+  // Four simultaneous adds to f0 are independent. All four lanes issue.
+  d.fire = 15
+  step
+  d.fire = 0
+  tick 4 {
+    assert(d.valid == 0)
+    step
+  }
+  assert(d.valid == 15, "four FEX ports")
+  step
+  assert(d.valid == 0)
+  // An add may wake another add in the next select cycle.
+  d.fire  = 3
+  d.index = 4
+  d.y     = 0x022001d3
+  step
+  d.fire = 0
+  tick 4 {
+    step
+  }
+  assert(d.valid == 1 and d.slot == 4)
+  step
+  assert(d.valid == 2 and d.slot == 5)
+  step
+  // A multiplier takes one more cycle. The addend of a fused operation
+  // can select a cycle before a regular A/B consumer.
+  d.fire  = 3
+  d.index = 6
+  d.x     = 0x12208053
+  d.y     = 0x022081c3
+  step
+  d.fire = 0
+  tick 5 {
+    step
+  }
+  assert(d.valid == 1 and d.slot == 6)
+  step
+  assert(d.valid == 0)
+  step
+  assert(d.valid == 2 and d.slot == 7)
+  step
+  // Only FEX0 handles FCMP. A busy integer port must retain its result.
+  d.fire  = 1
+  d.index = 8
+  d.x     = 0xa220a0d3
+  d.grant = 0
+  step
+  d.fire = 0
+  tick 8 {
+    assert(d.valid == 0)
+    step
+  }
+  assert(d.held == 1)
+  d.grant = 1
+  step
+  assert(d.valid == 0 and d.held == 0)
+  // Kill the next group after selection, before it writes anything.
+  d.fire  = 3
+  d.index = 9
+  d.x     = 0x02208053
+  step
+  d.fire = 0
+  tick 2 {
+    step
+  }
+  d.flush = 1
+  step
+  d.flush = 0
+  tick 8 {
+    assert(d.valid == 0 and d.space == 1)
+    step
+  }
+}
+
+pub mod Collision(clock:Clock, reset:Reset, request:U2) -> (ready:U2@[]) {
+  const q = ports.Arbiter(clock, reset, request)
+  ready = q.ready
+}
+
+test Collision.promote {
+  mut d = Collision
+  d.reset   = true
+  d.request = 3
+  step
+  d.reset = false
+  tick 4 {
+    assert(d.ready == 1, "initial FEX0 priority")
+    step
+  }
+  tick 3 {
+    assert(d.ready == 2, "I2F promotion")
+    step
+  }
+  assert(d.ready == 1, "return to FEX0")
+}
+
+const lane = import("../backend/pyrope/FpLane")
+
+// Exercise IS1 and EX0 recovery on a single FEX. A canceled FMA must
+// not reserve its output port, even if the return arbiter is stalled.
+pub mod fpRetry(
+  clock:Clock,
+  reset:Reset,
+  accept:U1,
+  fire:U1,
+  addend:U1,
+  failed:U2,
+  ready:U1,
+  announce:U1,
+) -> (cancel:U1@[], count:U3@[], early:U1@[], issue:U1@[], value:U64@[], write:U1@[]) {
+  mut jobs:[2]lane.Packet<cfg.small> = nil
+  mut values:[3]U64                  = nil
+  for i in 0..<2 {
+    jobs[i] = (op=(a=1, b=2, c=3, d=4, dst=0, inst=0x1a208243, slot=1, ticket=0), valid=fire & U1(i == 0))
+  }
+  for i in 0..<3 {
+    values[i] = 0x3ff0000000000000
+  }
+  const block = if ready != 0 or announce != 0 { 0 } elif addend != 0 { 8 } else { 2 }
+  const d     = lane.FpLane<C=cfg.small>(
+    clock,
+    reset,
+    flush=0,
+    enq=jobs,
+    accept,
+    values,
+    busy=block,
+    late=block,
+    enabled=1,
+    head=0,
+    frm=0,
+    sampled=0,
+    retired=0,
+    forecast=(m2=announce & (addend ^ 1), tags2=1, m4=addend & announce, tags4=3, failed=failed),
+  )
+  reg trace:U4 = nil
+  issue  = trace#[0]
+  early  = trace#[1]
+  cancel = trace#[2]
+  write  = trace#[3]
+  reg data:U64 = nil
+  value = data
+  count = d.used
+  data  = d.result.data
+  trace = d.launched | (d.predicted << 1) | (d.revoked << 2) | (d.result.valid << 3)
+}
+
+test fpRetry.cancel {
+  mut d = fpRetry
+  d.fire     = 0
+  d.ready    = 0
+  d.accept   = 1
+  d.announce = 0
+  d.failed   = 0
+  d.addend   = 0
+  d.reset    = true
+  step
+  d.reset = false
+  for i in 0..<4 {
+    d.addend = i#[0]
+    d.fire   = 1
+    step
+    d.fire     = 0
+    d.announce = 1
+    step
+    assert(d.issue == 1 and d.early == 1)
+    d.announce = 0
+    d.accept   = i#[1] ^ 1
+    if i#[0] != 0 {
+      step
+      assert(d.cancel == 0)
+    }
+    d.failed = 1
+    step
+    assert(d.cancel == 1 and d.count == 1)
+    d.failed = 0
+    d.accept = 1
+    for k in 0..<6 {
+      step
+      assert(d.write == 0 and d.issue == 0)
+    }
+    d.announce = 1
+    step
+    assert(d.issue == 1)
+    d.announce = 0
+    d.failed   = 2
+    step
+    assert(d.cancel == 0)
+    step
+    assert(d.cancel == 0)
+    d.failed = 0
+    step
+    step
+    step
+    assert(d.write == 1 and d.value == 0x4000000000000000 and d.count == 0)
+  }
+}
+
+// An older FSGNJN.D writes negative zero to f0. A younger FADD.D
+// overwrites the same RAT entry. Replay the intervening load before
+// either result returns, then consume f0 through FMV.X.D.
+test fpIssue.replayWaw {
+  mut d = fpIssue
+  tick 16 {
+    d.reset = clock == 0
+    d.flush = 0
+    d.grant = 1
+    d.trim  = U1(clock == 3)
+    d.fire  = U1(clock == 1 or clock == 2 or clock == 4)
+    d.index = if clock == 1 { 0 } elif clock == 2 { 2 } else { 3 }
+    d.x     = if clock == 1 { 0x22109053 } elif clock == 2 { 0x02208053 } else { 0xe20000d3 }
+    d.y     = 0
+    step
+    if clock == 5 {
+      assert(d.slot == 0 and d.result == 0x8000000000000000 and d.valid != 0)
+    }
+    if d.valid != 0 and clock > 5 {
+      assert(d.slot == 3 and d.result == 0x8000000000000000)
+    }
+    if clock == 10 {
+      assert(d.valid != 0)
+    }
+  }
+}
+
+// FLD f1 -> FMADD.D f2,f0,f0,f1 -> FADD.D f3,f2,f2.
+// A failed early addend must neither write back nor wake f3.
+test fpIssue.fusedLoad {
+  mut d            = fpIssue
+  mut seen:U2      = 0
+  mut canceled:U1  = 0
+  mut predicted:U1 = 0
+  tick 30 {
+    d.reset     = clock == 0
+    d.flush     = 0
+    d.trim      = 0
+    d.grant     = 1
+    d.index     = if clock == 1 { 0 } else { 2 }
+    d.x         = if clock == 1 { 0x00003087 } else { 0x022101d3 }
+    d.y         = 0x0a000143
+    d.fire      = if clock == 1 { 3 } elif clock == 2 { 1 } else { 0 }
+    d.announce  = U1(clock == 4 or clock == 10)
+    d.returning = U1(clock == 12)
+    step
+    predicted |= d.prediction
+    canceled  |= d.revoked
+    if d.valid != 0 {
+      assert(clock >= 12)
+      if d.slot == 1 {
+        assert(d.result == 0x3ff0000000000000 and seen == 0)
+        seen = 1
+      } else {
+        assert(d.slot == 2 and d.result == 0x4000000000000000 and seen == 1)
+        seen = 3
+      }
+    }
+  }
+  assert(predicted == 1)
+  assert(canceled == 1)
+  assert(seen == 3)
+}
+
+// The return port predicted f1, but a late load to f2 uses the port
+// instead. Its consumer must still receive the actual writeback.
+test fpIssue.otherReturn {
+  mut d       = fpIssue
+  mut seen:U1 = 0
+  tick 21 {
+    d.reset        = clock == 0
+    d.flush        = 0
+    d.grant        = 1
+    d.index        = if clock == 0 { 0 } else { (clock + 31)%32 }
+    d.x            = if clock == 1 { 0x00003087 } elif clock == 2 { 0x00003107 } else { 0x022101d3 }
+    d.y            = 0
+    d.fire         = U1(clock >= 1 and clock <= 3)
+    d.announce     = U1(clock == 6)
+    d.responseSlot = 1
+    d.returning    = U1(clock == 8)
+    step
+    if d.valid != 0 {
+      assert(clock > 8 and d.slot == 2 and d.result == 0x4000000000000000)
+      seen = 1
+    }
+  }
+  assert(seen == 1)
+}

@@ -1,0 +1,130 @@
+const layout = import("../soc/AddressMap")
+const tl = import("Link")
+
+// One outstanding transfer. Each 64-byte tag has eight independently valid
+// words. Write through to the backing manager and invalidate the written word.
+pub mod SharedCache<lines=256, base=layout.dramBase, limit=0x100000000>(
+  clock:Clock, reset:Reset, valid:U1, beat:tl.Packet, ready:U1,
+  reqReady:U1, rspValid:U1, rsp:tl.Packet,
+) -> (
+  accept:U1@[], reply:U1@[], result:tl.Packet@[],
+  reqValid:U1@[], req:tl.Packet@[], rspReady:U1@[], hit:U1@[], miss:U1@[], fault:U1@[],
+) {
+  comptime const bits = std.clog2(lines)
+  cassert(lines >= 2 and lines == 1 << bits)
+  cassert(base < limit and base%64 == 0 and limit%64 == 0 and limit <= 0x100000000)
+  comptime const idle = 0
+  comptime const lookup = 1
+  comptime const issue = 2
+  comptime const waitData = 3
+  comptime const respond = 4
+  reg state:U3 = idle
+  reg held:tl.Packet = nil
+  reg word:U3 = 0
+  reg payload:U64 = nil
+  reg failed:U1 = 0
+  reg errorSeen:U1 = 0
+  reg tags:[lines]U26:[ordering="old"] = nil
+  reg data:[lines*8]U64:[ordering="old"] = nil
+  reg present:Unsigned(bits=lines*8) = 0
+
+  // Home and Mimosa send a Get for a burst and one Put per written word.
+  const write = held.opcode <= 1
+  const burst = held.ch == tl.A and held.opcode == 4 and held.corrupt == 0 and held.size > 3 and held.size <= 6
+  const last = not burst or word == (if held.size == 4 { 1 } elif held.size == 5 { 3 } else { 7 })
+  const address = (held.addr + (word << 3))#[0..+32]
+  const index = address#[6..+bits]
+  const offset = address#[3..+3]
+  const lane = address#[3..+(bits+3)]
+  // All Garden masters, including machine-mode code, share this boundary.
+  // Check the entire original transfer on every beat, including uncached I/O.
+  const endAddress = held.addr + (1 << held.size)
+  // RPMI has a separate trusted M-mode port. Ordinary requests cannot
+  // claim privilege, including requests that straddle an MMIO boundary.
+  const blocked = (held.addr < layout.sageROM + layout.sageROMBytes and endAddress > layout.sageSRAM) or
+                  (held.addr < layout.mcuSRAM + layout.mcuSRAMBytes and endAddress > layout.mcuSRAM) or
+                  (held.addr < layout.mcuLocalEnd and endAddress > layout.mcuIO) or
+                  (held.addr < layout.sageDMI + 4096 and endAddress > layout.sageControl) or
+                  (held.addr < layout.rpmi + 4096 and endAddress > layout.rpmi) or
+                  (held.addr < layout.flash + 0x1000000 and endAddress > layout.flash)
+  const mapped = address >= base and address < limit and not blocked
+  const same = tags[index] == address#[6..<32]
+  const found = mapped and present#[lane] != 0 and same
+  const active = U1(reset) == 0
+  accept = U1(active and state == idle)
+  reply = U1(active and state == respond)
+  hit = U1(active and state == lookup and not write and found)
+  miss = U1(active and state == lookup and not write and mapped and not found)
+  fault = errorSeen
+
+  mut outgoing = held
+  outgoing.target = 31
+  outgoing.ch = tl.A
+  outgoing.addr = address
+  outgoing.size = if burst { 3 } else { held.size }
+  outgoing.mask = if burst { 255 } else { held.mask }
+  outgoing.param = 0
+  req = outgoing
+  reqValid = U1(active and state == issue)
+  rspReady = U1(active and state == waitData)
+
+  mut answer:tl.Packet = tl.idle
+  answer.origin = 30
+  answer.target = held.origin
+  answer.ch = tl.D
+  answer.opcode = U1(not write)
+  answer.size = held.size
+  answer.tl_source = held.tl_source
+  answer.data = payload
+  answer.denied = failed
+  answer.corrupt = failed & U1(not write)
+  result = answer
+
+  if state == idle and valid != 0 {
+    const legal = beat.ch == tl.A and beat.corrupt == 0 and
+      ((beat.opcode == 4 and beat.size <= 6) or (beat.opcode <= 1 and beat.size <= 3))
+    held = beat
+    payload = 0
+    failed = U1(not legal)
+    word = 0
+    if legal { state = lookup }
+    else {
+      state = respond
+      errorSeen = 1
+    }
+  } elif state == lookup {
+    if blocked {
+      // Keep the zero payload from admission and drain the normal D beat count.
+      failed = 1
+      errorSeen = 1
+      state = respond
+    } elif found and not write {
+      payload = data[lane]
+      state = respond
+    } else { state = issue }
+  } elif state == issue and reqReady != 0 {
+    state = waitData
+  } elif state == waitData and rspValid != 0 {
+    const bad = rsp.denied != 0 or rsp.corrupt != 0 or rsp.ch != tl.D or
+      rsp.target != held.origin or rsp.tl_source != held.tl_source or rsp.opcode != U1(not write)
+    if bad { errorSeen = 1 }
+    failed = U1(bad)
+    payload = rsp.data
+    if write {
+      if found { present#[lane] = 0 }
+    } elif mapped and not bad {
+      tags[index] = address#[6..<32]
+      data[lane] = rsp.data
+      const old = if same { present#[(index << 3)..+8] } else { 0 }
+      present#[(index << 3)..+8] = old | (1 << offset)
+    }
+    state = respond
+  } elif state == respond and ready != 0 {
+    if last {
+      state = idle
+    } else {
+      wrap word += 1
+      state = lookup
+    }
+  }
+}

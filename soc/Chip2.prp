@@ -1,0 +1,17 @@
+const cfg = import("../lavender/performance/common/pyrope/XSConfig")
+const layout = import("AddressMap")
+const chip = import("Chip.Chip")
+const tl = import("../jasmine/Link")
+
+// Fixed-size top for LiveHD compile, RTL and synthesis flows.
+pub mod Chip2<C=cfg.standard>(
+  clock:Clock, reset:Reset, enable:U16=0xffff, vector:U32=layout.minionReset,
+  reqReady:U1, rspValid:U1, rsp:tl.Packet,
+) -> (
+  reqValid:U1@[], req:tl.Packet@[], rspReady:U1@[],
+  pc:U128@[], commit:U2@[], trap:U2@[], retired:U16@[], exception:U16@[], tapped:U16@[],
+  grant:U18@[], hit:U1@[], miss:U1@[], fault:U1@[],
+) {
+  (reqValid, req, rspReady, pc, commit, trap, retired, exception, tapped, grant, hit, miss, fault) =
+    chip<gardens=2, C=C>(clock, reset, enable, vector, reqReady, rspValid, rsp)
+}

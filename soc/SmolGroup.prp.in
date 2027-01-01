@@ -1,0 +1,76 @@
+const cpu = import("SmolCPU.SmolCPU")
+const cause = import("@ROOT@/soc/ResetCause")
+const peers = import("SmolPeers.SmolPeers")
+const lsu = import("@ROOT@/soc/SmolLSU")
+const fabric = import("@ROOT@/soc/L1Fabric")
+const arbiter = import("@ROOT@/jasmine/Jasmine.Jasmine")
+const port = import("@ROOT@/lavender/performance/cache/pyrope/L2Tap")
+const line = import("@ROOT@/lavender/performance/cache/pyrope/Line")
+
+pub type Trace = (retire:U4, pc:U160, insn:U128, access:lsu.Word, reply:line.Reply)
+
+// Both write-back caches remain directory participants. With one CPU,
+// the second cache is driven by an independent requester for bring-up.
+// Garden g reserves IDs 16+2*g and 17+2*g even in the one-CPU build.
+// Keep garden stable. These are architectural IDs, separate from DMI.
+// Start once after reset. Live reset of an outstanding request is unsafe.
+pub mod SmolGroup<cores=2, words=16384>(
+  clock:Clock, reset:Reset, advance:U1, garden:U4=0, start:U2, mtime:U64, peer:lsu.Word,
+  host:fabric.Access, hostDone:U1, dma:port.Request, tapReply:port.Reply, dropAck:U1,
+  resetCause:U5=cause.sageStart,
+) -> (
+  grant:U1@[], denied:U1@[], peerReply:line.Reply@[], response:port.Reply@[],
+  smolRetired:U2@[], smolFault:U2@[],
+  tap:port.Request@[], drop:line.Query@[], fault:U1@[], writeback:U1@[], trace:[cores]Trace@[],
+) {
+  cassert(cores == 1 or cores == 2)
+  wire probe:line.Query = nil
+  wire fill:port.Reply = nil
+  wire data:[2]line.Reply = nil
+  mut access:[2]lsu.Word = nil
+  mut offers:U3 = dma.valid << 2
+  mut fetch:[2]port.Request = nil
+  if cores == 1 { fetch[1] = port.quiet }
+  mut failed:U2 = 0
+  mut retired:U2 = 0
+  reg owner:U3:[ordering="old"] = 0
+  for i in 0..<cores {
+    const answer = if owner#[i] != 0 { fill } else { port.waiting }
+    const p = cpu(clock, reset=reset or start#[i] == 0, advance, mtime, probe,
+      hartId=16 + 2*garden + i, resetCause, fill=answer, reply=data[i])
+    access[i] = p.access
+    fetch[i] = p.fetch
+    offers#[i] = p.fetch.valid
+    failed#[i] = p.fault
+    retired#[i] = U1(p.retire != 0)
+    trace[i] = (retire=p.retire, pc=p.pc, insn=p.insn, access=p.access, reply=data[i])
+  }
+  if cores == 1 { access[1] = peer }
+
+  // Share the directory's coherent line reader between I-cache fills
+  // and DMA. Hold the selected source until the matching response.
+  const pick = arbiter<N=3>(clock, reset, valid=offers, accept=U1(owner == 0),
+    rspValid=0, target=0, ready=0)
+  if owner == 0 { owner = pick.grant }
+  elif fill.ready != 0 { owner = 0 }
+  const selected = if owner#[0] != 0 { fetch[0] } elif owner#[1] != 0 { fetch[1] }
+                   elif owner#[2] != 0 { dma } else { port.quiet }
+  const hub = peers<words=words>(clock, reset, advance, host, hostDone, left=access[0],
+    right=access[1], uncached=selected, tapReply, dropAck)
+  probe = hub.probe
+  fill = hub.response
+  data[0] = hub.leftReply
+  data[1] = hub.rightReply
+  grant = hub.grant
+  denied = hub.denied
+  peerReply = if cores == 1 { hub.rightReply } else { (ready=0, bad=0, data=0) }
+  response = if owner#[2] != 0 { fill } else { port.waiting }
+  tap = hub.tap
+  drop = hub.drop
+  // Report a private fault only on the owning CPU. The shared fabric
+  // can also fail for a DMA access or a cache-only peer.
+  smolRetired = retired
+  smolFault = (failed | hub.cacheFault) & start & ((1 << cores) - 1)
+  fault = hub.fault | U1(failed != 0)
+  writeback = hub.writeback
+}

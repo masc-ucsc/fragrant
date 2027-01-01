@@ -1,0 +1,102 @@
+const cfg   = import("../common/pyrope/XSConfig")
+const u     = import("../backend/pyrope/IntUop")
+const order = import("../mem/pyrope/Order")
+const sets  = import("../mem/pyrope/StoreSet.StoreSet")
+
+pub mod storeSets(
+  clock:Clock,
+  reset:Reset,
+  flush:U1,
+  truncate:U1=0,
+  limit:U4=0,
+  dispatch:U2,
+  update:U1,
+  tail:U3,
+  resolve:U1,
+  alias:U1,
+) -> (strict:U1@[], target:U3@[], wait:U1@[]) {
+  mut ops:[2]u.Op<cfg.small> = nil
+  for i in 0..<2 {
+    const x  = if i == 0 { 0x23 } else { 3 }
+    const pc = if i == 0 { 0x80000004 } elif alias != 0 { 0x80000010 } else { 0x80000008 }
+    ops[i] = (
+      a=0,
+      b=0,
+      compare=0,
+      dst=0,
+      inst=(pc=pc, x=x, rvc=0, fault=0, offset=0, ftq=0, predTaken=0, predicted=0),
+      rd=0,
+      slot=i + 2,
+      unit=if i == 0 { u.ordered } else { u.load },
+    )
+  }
+  const pair:order.Train<cfg.small> = (ld=3, st=2, valid=update)
+  mut decode:[2]Unsigned(bits=std.clog2(cfg.small.waitTableSize)) = nil
+  for i in 0..<2 {
+    decode[i] = order.folded<C=cfg.small>(pc=ops[i].inst.pc)
+  }
+  mut resolved:[cfg.small.storePipes]order.Address<cfg.small> = nil
+  for i in 0..<cfg.small.storePipes {
+    resolved[i] = (entry=(mask=0, slot=0, word=0), idx=0, valid=if i == 0 { resolve } else { 0 })
+  }
+  const p = sets<C=cfg.small>(clock, decode, enable=3, reset, flush, truncate, limit, tail, ops, fire=dispatch, resolved, train=pair, pc=0, retry=0)
+  reg observed:order.Prediction<cfg.small> = nil
+  wait     = observed.wait
+  strict   = observed.strict
+  target   = observed.store
+  observed = p.prediction[1]
+}
+
+test storeSets.training {
+  mut d = storeSets
+  // SSIT clears one entry per cycle after reset.
+  tick 1042 {
+    const t = if clock > 1025 { clock - 1025 } else { 0 }
+    d.reset    = clock == 0
+    d.dispatch = if t == 1 or t == 6 or t == 7 or t == 13 or t == 16 { 3 } else { 2 }
+    d.update   = U1(t == 2 or t == 10)
+    d.tail     = if t == 7 or t == 16 { 0 } else { 7 }
+    d.flush    = U1(t == 4 or t == 10 or t == 12)
+    d.resolve  = U1(t == 8)
+    d.alias    = U1(t == 14)
+    step
+    if t == 1 or t == 4 or t == 11 or t == 15 or t == 5 {
+      assert(d.wait == 0)
+    }
+    if t == 6 or t == 10 or t == 13 {
+      assert(d.wait == 1 and d.target == 7 and d.strict == 0)
+    }
+    // The address issue at t8 is registered in MemCtrl and consumed
+    // at the t9 edge. Two outstanding stores alone do not force strict.
+    if t == 7 or t == 8 or t == 9 {
+      assert(d.wait == 1 and d.target == 0 and d.strict == 0)
+    }
+    if t == 16 {
+      assert(d.strict == 1 and d.wait == 1 and d.target == 0)
+    }
+  }
+}
+
+test storeSets.restoreEpoch {
+  mut d = storeSets
+  tick 1040 {
+    const t = if clock > 1025 { clock - 1025 } else { 0 }
+    d.reset    = clock == 0
+    d.dispatch = if t == 1 or t == 6 or t == 7 or t == 10 { 3 } elif t == 8 or t == 9 { 0 } else { 2 }
+    d.update   = U1(t == 2)
+    d.tail     = if t == 7 or t == 9 or t == 10 { 0 } elif t >= 8 { 1 } else { 7 }
+    d.flush    = U1(t == 4)
+    d.truncate = U1(t == 8)
+    d.limit    = 8
+    d.resolve  = U1(t == 11)
+    d.alias    = 0
+    step
+    // Keep slot 7, discard 0, reallocate 0, then resolve only its new owner.
+    if t == 6 or t >= 13 {
+      assert(d.wait == 1 and d.target == 7)
+    }
+    if t == 7 or t == 10 {
+      assert(d.wait == 1 and d.target == 0)
+    }
+  }
+}

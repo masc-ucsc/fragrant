@@ -1,0 +1,89 @@
+const cfg  = import("../../common/pyrope/XSConfig")
+// Chisel stores each subtree before its root, with the left subtree
+// in the low bits. A right step skips one bit, a left step skips the
+// root and the complete right subtree.
+comb path<N>(way:Unsigned(bits=std.clog2(N))) -> (mask:Unsigned(bits=N - 1), value:Unsigned(bits=N - 1)) {
+  comptime const w = std.clog2(N)
+  mut node:Unsigned(bits=w) = N - 2
+  mask = 0
+  value = 0
+  for i in 0..<w {
+    const right = way#[w - i - 1]
+    mask#[node] = 1
+    value#[node] = right ^ 1
+    if i + 1 < w {
+      wrap node = node - (if right != 0 { 1 } else { N >> (i + 1) })
+    }
+  }
+}
+
+comb choose<N>(tree:Unsigned(bits=N - 1)) -> (way:Unsigned(bits=std.clog2(N))) {
+  comptime const w = std.clog2(N)
+  mut node:Unsigned(bits=w) = N - 2
+  way = 0
+  for i in 0..<w {
+    const right = tree#[node]
+    way#[w - i - 1] = right
+    if i + 1 < w {
+      wrap node = node - (if right != 0 { 1 } else { N >> (i + 1) })
+    }
+  }
+}
+
+
+// The two fetch requests each touch up to two consecutive lines. Set
+// parity routes touches to banks. A victim becomes MRU one cycle later,
+// after both demand touches, even when all three update the same set.
+pub mod ICacheReplacer<C=cfg.standard>(
+  clock:Clock,
+  reset:Reset,
+  valid:U4,
+  sets:Unsigned(bits=4*std.clog2(C.iSets)),
+  ways:Unsigned(bits=4*std.clog2(C.iWays)),
+  allocate:U1,
+  row:Unsigned(bits=std.clog2(C.iSets)),
+) -> (victim:Unsigned(bits=std.clog2(C.iWays))@[]) {
+  comptime const s = std.clog2(C.iSets)
+  comptime const w = std.clog2(C.iWays)
+  comptime const n = C.iWays - 1
+  reg victimValid:U1 = nil
+  reg victimVSetIdx:Unsigned(bits=s) = nil
+  reg victimWay:Unsigned(bits=w) = nil
+  const enable = (victimValid << 4) | valid
+  const access = (victimWay << (4*w)) | ways
+  // Each pair uses the low bit of its first address to select both banks.
+  mut indices:Unsigned(bits=5*s) = (victimVSetIdx << (4*s)) | sets
+  for i in 0..<2 {
+    indices#[(2*i + 1)*s] = sets#[2*i*s] ^ 1
+  }
+
+  // Decode each way once. Apply matching paths in port order, including
+  // the delayed allocation last, so simultaneous hits compose correctly.
+  mut masks:[5]Unsigned(bits=n) = nil
+  mut values:[5]Unsigned(bits=n) = nil
+  for i in 0..<5 {
+    const update = path<C.iWays>(way=access#[w*i..+w])
+    masks[i] = update.mask
+    values[i] = update.value
+  }
+  mut selected:Unsigned(bits=n) = 0
+  for j in 0..<C.iSets {
+    reg tree:Unsigned(bits=n):[reset_pin=reset] = 0
+    if row == j {
+      selected = tree
+    }
+    mut next = tree
+    for i in 0..<5 {
+      if enable#[i] != 0 and indices#[s*i..+s] == j {
+        next = (next & ~masks[i]) | values[i]
+      }
+    }
+    tree = next
+  }
+  victim = choose<C.iWays>(tree=selected)
+  victimValid = allocate
+  if allocate != 0 {
+    victimVSetIdx = row
+    victimWay = victim
+  }
+}

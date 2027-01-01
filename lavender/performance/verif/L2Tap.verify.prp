@@ -1,0 +1,20 @@
+const tap = import("../cache/pyrope/L2Tap.L2Tap")
+
+// The core and its probes own the L2 on every edge that they use it.
+formal l2tap.priority {
+  mut dut = tap
+  assert(dut.store.valid == 1 implies dut.write.valid == 0, "a core store blocks a tap write")
+  assert(dut.probe.valid == 1 implies dut.write.valid == 0, "a probe blocks a tap write")
+  assert(dut.room == 0 implies dut.write.valid == 0, "a tap write needs store room")
+  assert(dut.permitted == 0 implies dut.write.valid == 0, "a tap write needs ownership")
+  assert((dut.locked.valid == 1 and dut.locked.key == dut.request.key) implies dut.write.valid == 0, "LR/SC keeps its line")
+  assert(dut.dropping == 1 implies dut.drop.valid == 0, "an L2 victim owns the invalidation port")
+  assert(dut.drop.valid == 0 or dut.write.valid == 0, "drop the L1D copy before the write")
+  assert(dut.write.valid == 1 implies dut.armed == 1, "every write follows a drop")
+  assert(dut.write.valid == 1 implies dut.write.key == dut.request.key, "write only the requested line")
+  assert(dut.read.valid == 1 implies (dut.request.valid == 1 and dut.reply.ready == 0), "a pending read has no reply")
+  assert(
+    dut.request.valid == 0 implies (dut.reply.ready == 0 and dut.write.valid == 0 and dut.drop.valid == 0),
+    "stay quiet when idle",
+  )
+}

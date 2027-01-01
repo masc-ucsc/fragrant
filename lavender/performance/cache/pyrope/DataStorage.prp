@@ -1,0 +1,92 @@
+const encode = import("DataECC.encode")
+const cfg    = import("../../common/pyrope/XSConfig")
+
+// One address per SRAM bank. The S1 arbiter excludes simultaneous
+// refill and lookup. A write consumes the displaced row for eviction.
+// A probe or the idle host reads through the same address mux.
+mod Ram<depth, width>(
+  clock:Clock,
+  addr:Unsigned(bits=std.clog2(depth)),
+  enable:U1,
+  data:Unsigned(bits=width),
+) -> (read:Unsigned(bits=width)@[]) {
+  reg rows:[depth]Unsigned(bits=width) = nil
+  read = rows[addr]
+  if enable != 0 {
+    rows[addr] = data
+  }
+}
+
+// XSCache DataStorage. Address is way above set. The low local set
+// bits select independent banks. S3 accepts a read, S5 returns its data.
+// The caller enforces the two-cycle initiation interval per bank.
+pub mod DataStorage<C=cfg.standard>(
+  clock:Clock,
+  addr:Unsigned(bits=std.clog2(C.l2Sets*C.l2Ways)),
+  tap:Unsigned(bits=std.clog2(C.l2Sets*C.l2Ways)),
+  wr:Unsigned(bits=std.clog2(C.l2Sets*C.l2Ways)),
+  enable:U1,
+  lookup:U1,
+  data:U512,
+) -> (debug:U512@[], error:U1@[], old:U512@[], read:U512@[]) {
+  comptime const banks = C.dataSetSplit
+  comptime const depth = C.l2Sets*C.l2Ways/banks
+  comptime const lane  = if C.enableDataECC { 137 } else { 128 }
+  comptime const bits  = 4*lane
+  comptime const width = bits/C.dataSRAMSplit
+  cassert(bits%C.dataSRAMSplit == 0)
+  mut source:Unsigned(bits=bits) = 0
+  mut word:Unsigned(bits=bits)   = 0
+  mut victim:Unsigned(bits=bits) = 0
+  mut host:Unsigned(bits=bits)   = 0
+  for j in 0..<4 {
+    const payload = data#[j*128..+128]
+    if C.enableDataECC {
+      // Chisel Cat places the first encoded lane at the high end.
+      source#[(3 - j)*lane..+lane] = encode<H=8, N=128>(data=payload)
+    } else {
+      source#[j*lane..+lane] = payload
+    }
+  }
+  for i in 0..<banks {
+    const write = enable != 0 and wr%banks == i
+    const fetch = lookup != 0 and addr%banks == i
+    const row   = if write { wr } elif fetch { addr } else { tap }
+    for k in 0..<C.dataSRAMSplit {
+      const part = Ram<depth=depth, width=width>(addr=row/banks, clock, data=source#[k*width..+width], enable=U1(write))
+      if addr%banks == i {
+        word#[k*width..+width] = part.read
+      }
+      if tap%banks == i {
+        host#[k*width..+width] = part.read
+      }
+      if wr%banks == i {
+        victim#[k*width..+width] = part.read
+      }
+    }
+  }
+  reg s4:Unsigned(bits=bits) = nil
+  reg s5:Unsigned(bits=bits) = nil
+  reg active:U2              = 0
+  read  = 0
+  old   = 0
+  debug = 0
+  error = 0
+  for j in 0..<4 {
+    const offset  = if C.enableDataECC { (3 - j)*lane } else { j*lane }
+    const payload = s5#[offset..+128]
+    old#[j*128..+128]   = victim#[offset..+128]
+    debug#[j*128..+128] = host#[offset..+128]
+    if active#[1] != 0 {
+      read#[j*128..+128] = payload
+      // DataStorage returns uncorrected data and flags any parity
+      // or syndrome failure. MainPipe marks the grant corrupt at S5.
+      if C.enableDataECC {
+        error |= U1(encode<H=8, N=128>(data=payload) != s5#[offset..+lane])
+      }
+    }
+  }
+  active = ((active << 1) | lookup)#[0..+2]
+  s5     = s4
+  s4     = word
+}

@@ -1,0 +1,372 @@
+const choose = import("LlcRequestBuffer.select")
+const arb    = import("L2Request")
+const llc    = import("LlcReadPath")
+const source = import("SourceB")
+const cfg    = import("../../common/pyrope/XSConfig")
+const line   = import("Line")
+const slice  = import("L2Slice.L2Slice")
+
+// Interleave by physical line number. Requests in distinct slices can
+// proceed together. The two clients have separate grant buses and share
+// a single outer refill port. No grant can race its own invalidation.
+// The tap reads for requesters outside the core. It takes a bank only when
+// neither L1 nor the stride prefetcher has a request for it on that edge.
+pub mod SharedL2<C=cfg.standard, words=512, banked=false, coherent=false>(
+  acquiring:Unsigned(bits=words/8)=0,
+  readable:Unsigned(bits=words/8)=0,
+  incoming:line.Block=line.empty,
+  clock:Clock,
+  reset:Reset,
+  run:U1,
+  recallReady:U1=0,
+  checking:[C.l2Banks]line.Key=0,
+  load:U1,
+  slot:Unsigned(bits=std.clog2(words)),
+  word:U64,
+  inspect:U1=0,
+  stride:line.Query=line.idle,
+  iHint:U1,
+  permission:Unsigned(bits=C.channels)=0,
+  dHint:Unsigned(bits=C.channels),
+  fetch:line.Query,
+  iGrant:U1,
+  dGrant:U1,
+  data:[C.channels]line.Query,
+  store:line.Block,
+  tap:line.Query=line.idle,
+  probe:line.Query,
+) -> (
+  conflict:U1@[],
+  copyPending:Unsigned(bits=C.l2Banks)@[],
+  dAccepted:Unsigned(bits=C.channels)@[],
+  dFill:line.Block@[],
+  grants:[C.l2Banks*C.l2Misses]source.Grant<C>@[],
+  hit:U1@[],
+  iAccepted:U1@[],
+  iFill:line.Block@[],
+  invalidate:line.Query@[],
+  llcHit:U1@[],
+  miss:U1@[],
+  need:line.Query@[],
+  needTap:U1@[],
+  ramRead:U1@[],
+  ramWrite:U1@[],
+  readback:U64@[],
+  recall:line.Query@[],
+  reserve:U1@[],
+  snoop:line.Block@[],
+  storeRoom:U1@[],
+  tapFill:line.Block@[],
+  transactions:[C.l2Banks*C.l2Misses]line.Query@[],
+  upcoming:line.Query@[],
+  victims:[C.l2Banks]line.Query@[],
+  wake:[C.l2Banks]line.Query@[],
+  writeback:U1@[],
+) {
+  comptime const n    = C.l2Banks
+  comptime const bits = if n == 1 { 1 } else { std.clog2(n) }
+  comptime const P    = 3
+  reg turn:U1:[reset_pin=reset] = 0
+  // L2 reset reaches RequestArb three stages after the outer reset.
+  comptime const init = C.l2Sets + 3
+  reg sweep:Unsigned(bits=std.clog2(init + 1)):[reset_pin=reset] = 0
+  const enabled = U1(sweep == init)
+  if run != 0 and enabled == 0 {
+    wrap sweep += 1
+  }
+  wire reply:llc.Id<C> = nil
+  mut ids:[n]llc.Id<C> = nil
+  wire allow:Unsigned(bits=n) = nil
+  mut pending:Unsigned(bits=n) = 0
+  wire ack:Unsigned(bits=P*n) = nil
+  mut last:Unsigned(bits=n)      = 0
+  mut offers:Unsigned(bits=n)    = 0
+  mut owners:[n]Unsigned(bits=P) = 0
+  mut blocks:[n]line.Block       = nil
+  mut i:line.Block               = line.empty
+  mut d:line.Block               = line.empty
+  mut t:line.Block               = line.empty
+  mut wanted:line.Query          = line.idle
+
+  // MemBlock.ICacheBuffer has two D stages. The line interface sees
+  // the final beat. With two beats, the first has already traversed
+  // one stage. BankedFetch supplies the remaining beats and MissUnit
+  // registers the refill. The direct window needs the install edge too.
+  comptime const depth = if !banked { 3 } elif C.beatBytes == 64 { 2 } else { 1 }
+  reg flight:[depth]line.Block                      = nil
+  reg active:Unsigned(bits=depth):[reset_pin=reset] = 0
+  mut returning = false
+  for j in 0..<depth {
+    returning = returning or (active#[j] != 0 and flight[j].key == fetch.key)
+  }
+  const host:line.Key = ((C.resetVector >> 6) + (slot >> 3))#[0..+58]
+  comptime const b = std.clog2(C.l2Misses)
+  wire lookupIds:Unsigned(bits=n*b) = nil
+  wire launches:Unsigned(bits=n)    = nil
+  mut localHits:Unsigned(bits=n) = 0
+  mut blocked:Unsigned(bits=n)   = 0
+  mut pendingRecall              = line.idle
+  need       = line.idle
+  readback   = 0
+  dAccepted  = 0
+  iAccepted  = 0
+  invalidate = probe
+  snoop      = line.empty
+  writeback  = 0
+  ramWrite   = 0
+  miss       = 0
+  hit        = 0
+  conflict   = 0
+  // The L1s take one invalidation per cycle. A coherent core must see each of
+  // them, so a slice waits to refill during a probe or a lower slice's refill.
+  mut hold:U1 = if coherent { probe.valid } else { 0 }
+  wire rsp:Unsigned(bits=n) = nil
+  mut acknowledgements:Unsigned(bits=n) = 0
+  mut dbids:[n]llc.Id<C>                = nil
+  wire dbidReady:Unsigned(bits=n) = nil
+  wire dataGrant:Unsigned(bits=n) = nil
+  mut writes:Unsigned(bits=n)   = 0
+  mut packets:Unsigned(bits=n)  = 0
+  mut finished:Unsigned(bits=n) = 0
+  mut dataReady:U1              = 1
+  storeRoom = 1
+  for bank in 0..<n {
+    // A pending permission lookup must not hide another miss to
+    // the same slice. Its original source retains the request.
+    const wantI = (!coherent or acquiring#[fetch.key%(words/8)] == 0) and !returning and fetch.valid != 0 and fetch.key%n == bank
+    mut whole:U1       = 0
+    mut hint:U1        = 0
+    mut req:line.Query = line.idle
+    for j in 0..<C.channels {
+      if data[j].valid != 0 and data[j].key%n == bank and (!coherent or acquiring#[data[j].key%(words/8)] == 0) {
+        whole = permission#[j]
+        hint  = dHint#[j]
+        req   = data[j]
+      }
+    }
+    const wantD = req.valid != 0
+    const clash = wantI and req.valid != 0 and req.key != fetch.key
+    conflict |= U1(clash)
+    if wantI and (!clash or turn != 0) {
+      hint = if wantD and !clash { hint & iHint } else { iHint }
+      req  = fetch
+    }
+    // A stride request has no L1 owner. It may use an idle slice,
+    // but cannot displace a demand or generate a grant on either bus.
+    const inside = (stride.key - (C.resetVector >> 6))#[0..+58] < words/8
+    if !wantI and !wantD and stride.valid != 0 and inside and stride.key%n == bank and (
+        !coherent or acquiring#[stride.key%(words/8)] == 0
+      ) {
+      req  = stride
+      hint = 1
+    }
+    const other = req.valid == 0 and tap.valid != 0 and tap.key%n == bank and (!coherent or acquiring#[tap.key%(words/8)] == 0)
+    if other {
+      req  = tap
+      hint = 0
+    }
+    const replace:line.Block = (
+      bits=store.bits,
+      corrupt=store.corrupt,
+      key=store.key,
+      valid=U1(store.valid != 0 and store.key%n == bank),
+    )
+    const drop:line.Query    = (key=probe.key, valid=U1(probe.valid != 0 and probe.key%n == bank))
+    if drop.valid != 0 {
+      req.valid = 0
+    }
+    mut received = incoming
+    received.valid &= U1(incoming.key%n == bank)
+    if coherent and req.valid != 0 and readable#[req.key%(words/8)] == 0 {
+      if other {
+        wanted = req
+      } elif need.valid == 0 {
+        need = req
+      }
+      req.valid = 0
+    }
+    const part = slice<C=C, agents=P, coherent=coherent, linked=true, outerBus=true, words=words>(
+      incoming=received,
+      clock,
+      reset,
+      host,
+      inspect=U1(inspect != 0 and host%n == bank),
+      word,
+      enabled,
+      run,
+      lookupId=lookupIds#[bank*b..+b],
+      lookupValid=launches#[bank],
+      checking=checking[bank],
+      ackReady=rsp#[bank],
+      dbidReady=dbidReady#[bank],
+      txReady=dataGrant#[bank],
+      recallReady=recallReady & (pendingRecall.valid ^ 1),
+      hold,
+      allow=allow#[bank],
+      reply,
+      // An instruction-side observer of the same block still needs
+      // the old bytes. Only a D-only acquire may use MakeUnique.
+      permission=whole & U1(!wantI or (clash and turn == 0)),
+      request=req,
+      hint,
+      ack=ack#[bank*P..+P],
+      clients=(U1(other) << 2) | (U1(wantI and fetch.key == req.key) << 1) | U1(wantD and (!clash or turn == 0)),
+      offset=slot#[0..+3],
+      load=U1(load != 0 and host%n == bank),
+      probe=drop,
+      store=replace,
+    )
+    writes#[bank]           = part.needDbid
+    packets#[bank]          = part.txPending
+    finished#[bank]         = part.txLast
+    acknowledgements#[bank] = part.compAck
+    dbids[bank]             = part.dbid
+    storeRoom               &= part.storeRoom
+    dataReady               &= part.dataReady
+    copyPending#[bank]      = part.copyPending
+    localHits#[bank]        = part.outerHit
+    blocked#[bank]          = part.outerReady ^ 1
+    if pendingRecall.valid == 0 {
+      pendingRecall = part.recall
+    }
+    for gid in 0..<C.l2Misses {
+      transactions[bank*C.l2Misses + gid] = part.transactions[gid]
+      grants[bank*C.l2Misses + gid]       = part.grants[gid]
+    }
+    for j in 0..<C.channels {
+      dAccepted#[j] |= U1(data[j].valid != 0 and data[j].key == req.key and req.key%n == bank) & part.accepted
+    }
+    iAccepted      |= U1(wantI and fetch.key == req.key) & part.accepted
+    wake[bank]     = part.wake
+    blocks[bank]   = part.response
+    pending#[bank] = part.miss
+    ids[bank]      = part.missId
+    offers#[bank]  = part.offer
+    owners[bank]   = part.owners
+    last#[bank]    = part.finalBeat
+    conflict       |= part.bankBusy
+    victims[bank]  = part.evict
+    if coherent {
+      hold |= part.filling
+    }
+    if part.evict.valid != 0 {
+      invalidate = part.evict
+    }
+    if drop.valid != 0 {
+      snoop = part.snoop
+    }
+    if host%n == bank {
+      readback = part.readback
+    }
+    writeback |= part.writeback
+    ramWrite  |= part.ramWrite
+    miss      |= part.miss
+    hit       |= part.hit
+  }
+  recall = pendingRecall
+  // The core acquires its own lines from the outer home first.
+  needTap = wanted.valid & (need.valid ^ 1)
+  if need.valid == 0 {
+    need = wanted
+  }
+  // One response can assign a DBID per cycle. TXDAT holds the
+  // selected RN through the final accepted CopyBackWrData flit.
+  const allocation = choose<n>(clock, reset, valid=writes, advance=1)
+  dbidReady = allocation.grant
+  reg owner:Unsigned(bits=n):[reset_pin=reset] = 0
+  const tx     = choose<n>(clock, reset, valid=packets, advance=U1(owner == 0))
+  const issued = if owner != 0 { owner } else { tx.grant }
+  dataGrant = issued
+  owner     = if finished != 0 { 0 } else { issued }
+  // A snoop response has priority over queued CompAcks on TXRSP.
+  const responses = choose<n>(clock, reset, valid=acknowledgements, advance=probe.valid ^ 1)
+  rsp = if probe.valid == 0 { responses.grant } else { 0 }
+  const bus   = arb.transmit<C>(clock, reset, request=pending, ids, accept=1)
+  const outer = llc.LlcReadPath<C=C, stream=true>(
+    clock,
+    reset,
+    run,
+    hits=localHits,
+    dbids,
+    ack=rsp,
+    blocked,
+    request=bus.sent,
+    ids=bus.data,
+    accept=dataReady & U1(probe.valid == 0 and store.valid == 0),
+  )
+  mut packedIds:Unsigned(bits=n*b) = 0
+  for j in 0..<n {
+    packedIds#[j*b..+b] = outer.rows[j]
+  }
+  lookupIds = packedIds
+  llcHit    = U1(localHits != 0)
+  ramRead   = U1(outer.dispatch != 0)
+  launches  = outer.lookups
+  allow     = outer.grant
+  reply     = outer.id
+  // TLArbiter.roundRobin masks indices at or above the last winner.
+  // Search down from the next lower index, wrapping to the top.
+  // Separate I and D arbiters lock a winning slice until its final
+  // beat. Arbitration uses the saved destination before cancellation.
+  mut consumed:Unsigned(bits=P*n) = 0
+  wire advance:U1 = nil
+  reserve  = 0
+  upcoming = line.idle
+  for client in 0..<P {
+    reg cursorD:Unsigned(bits=bits):[reset_pin=reset] = n - 1
+    reg locked:U1:[reset_pin=reset]                   = 0
+    const pointer = cursorD
+    const fixed   = locked
+    mut chosen = false
+    for k in 0..<n {
+      const bank = (pointer + n - k)%n
+      if !chosen and (k == 0 or fixed == 0) and owners[bank]#[client] != 0 {
+        chosen = true
+        const final = last#[bank] != 0
+        const item  = blocks[bank]
+        // The tap consumes every beat of the line it is waiting for.
+        const allowBeat = if client == 0 { dGrant } elif client == 1 { advance } else { 1 }
+        const accept    = !final or item.valid == 0 or allowBeat != 0
+        consumed#[bank*P + client] = U1(accept)
+        if client == 0 {
+          d       = item
+          reserve = offers#[bank]
+          // The D arbiter stays locked from the first beat through
+          // acceptance. Reserve the victim SRAM read one cycle early.
+          upcoming = (key=item.key, valid=U1(!final or !accept))
+        } elif client == 1 {
+          i = item
+        } else {
+          t = item
+        }
+        locked  = U1(!(final and accept))
+        cursorD = if final and accept { (bank + n - 1)%n } else { bank }
+      }
+    }
+  }
+  ack = consumed
+  mut kept = active
+  for j in 0..<depth {
+    const key = flight[j].key
+    if (invalidate.valid != 0 and key == invalidate.key) or (store.valid != 0 and key == store.key) {
+      kept#[j] = 0
+    }
+  }
+  iFill       = flight[depth - 1]
+  iFill.valid = kept#[depth - 1]
+  advance     = (kept#[depth - 1] ^ 1) | iGrant
+  if advance != 0 {
+    for j in 1..<depth {
+      flight[depth - j] = flight[depth - j - 1]
+    }
+    flight[0] = i
+    active    = ((kept << 1) | i.valid)#[0..+depth]
+  } else {
+    active = kept
+  }
+  if conflict != 0 {
+    turn = turn ^ 1
+  }
+  dFill   = d
+  tapFill = t
+}

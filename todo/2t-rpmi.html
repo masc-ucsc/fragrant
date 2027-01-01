@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2t-rpmi · Privileged platform management</title>
+<link rel="stylesheet" href="../docs/guide.css">
+</head>
+<body>
+<nav aria-label="Project"><a class="brand" href="index.html">← Fragrant TODO</a>
+<a href="../docs/sage.html#mailbox">Management mailbox</a><a href="../soc/MANAGED.md">Boot contract</a></nav>
+<main>
+<h1><strong class="tag test">2t-rpmi</strong> Privileged platform management</h1>
+<p class="lead">Replace the test-supplied identity and privilege inputs with real machine-mode requests. Keep a single chip-wide RPMI service under Sage, separate from the MCU work mailbox.</p>
+<h2>Depends on</h2>
+<p>Bring up Lavender first. <a href="2t-smol.html#E">Smol uncached operations</a> allow the other two callers to use the same service.</p>
+<h2>Subtasks — pending</h2>
+<ul class="subtasks">
+<li id="B"><strong>B — Authenticate callers in hardware.</strong>
+  <ul><li>Route committed MMIO operations at <code>0x60010000</code> with physical address, effective privilege and hardware-selected requester identity. Reject speculative operations, non-machine callers, Minions, DMA and the MCU.</li>
+  <li>Arbitrate Lavender and the Smol clients. Preserve ownership through partial messages, cancellation, resets and backpressure. Only the requester may consume its reply.</li></ul></li>
+<li id="C"><strong>C — Connect firmware.</strong>
+  <ul><li>Implement discovery and queue transport for the supported RPMI services. Document unsupported operations and return explicit errors. Add an SBI hart suspend path from the supervisor through machine-mode firmware to Sage.</li>
+  <li>Validate the resume address and token before handing an accepted request to the <a href="2t-suspend.html">suspend controller</a>. Keep hardware quiescence checks separate from firmware approval.</li></ul></li>
+</ul>
+<h2>Subtasks — landed</h2>
+<ul class="subtasks">
+<li id="A"><strong>A — Local transport.</strong> <a href="../soc/Mailbox.prp">Mailbox</a> implements a hart suspend request using local registers. <a href="../soc/Managed.prp">Managed</a> exposes the test client and suspend pulse.</li>
+</ul>
+<h2>Completion check</h2>
+<p>Extend <a href="../tests/Power.prp">Power</a> with issued CPU accesses. Verify rejection of forged IDs and stale acknowledgements, race two authorized harts, and show that only one consumed success can start a transition. Exercise both an accepted and a denied SBI request.</p>
+</main>
+</body>
+</html>

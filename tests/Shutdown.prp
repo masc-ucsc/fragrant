@@ -1,0 +1,365 @@
+const service = import("../sage/Service.Service")
+const controller = import("../soc/Controller.Controller")
+const spi = import("../sage/SpiNor.SpiNor")
+const fw = import("../sage/firmware/Shutdown")
+const dm = import("../soc/Debug")
+
+const Nor = import("SpiModel.Nor")
+
+pub mod Boot(clock:Clock, reset:Reset, cold:U1, close:U1, expect:U2, seed:U2=0,
+    torn:U1=0, warning:U1=0, protect:U1=0, skip:U1=0) -> (
+    opened:U1@[], closed:U1@[], error:U1@[], failed:U1@[], programs:U8@[],
+    erases:U8@[], first:U64@[], pc:U64@[]) {
+  cassert(fw.begin == 0 and fw.finish == 4)
+  // Call begin, compare a0 against the expected previous state. Simulate
+  // a quiescent shutdown by immediately calling finish with its cookie.
+  const main:[16]U32 = (
+    0x040000ef, 0x02054463, (expect << 20) | 0x293, 0x00a29e63,
+    (close << 20) | 0x293, 0x00028863, 0x02c000ef, 0x00051863,
+    // Separate spin loops for closed, open, wrong classification, I/O failure.
+    0x0000006f, 0x0000006f, 0x0000006f, 0x0000006f, 0,0,0,0)
+  reg n:U7:[ordering="old"] = 0
+  const load = U1(n < 16 + fw.words)
+  const index = if n >= 16 and load != 0 { (n - 16)#[0..+7] } else { 0 }
+  // An image that omits both calls just jumps to the open loop.
+  const word = if skip != 0 and n == 0 { 0x0240006f }
+               elif n < 16 { main[n#[0..+4]] } else { fw.image(index) }
+  wire miso:U1 = nil
+  const s = service<divider=2>(clock, reset=reset or cold != 0,
+    hold=load, scanSet=load, scanValid=1, scanPC=0x70000000, load, index=n, word, miso,
+    halt=0, resume=0, inspect=0, dmiAccept=0, dmiReply=dm.empty, powerWarning=warning)
+  const flash = Nor(clock, reset, csn=s.csn, sck=s.sck, mosi=s.mosi, seed, torn, protect)
+  miso = flash.miso
+  if cold != 0 { n = 0 }
+  elif s.loaded != 0 { wrap n += 1 }
+  pc = s.pc
+  closed = U1(s.retired != 0 and s.pc == 0x70000020)
+  opened = U1(s.retired != 0 and s.pc == 0x70000024)
+  error = U1(s.retired != 0 and s.pc == 0x7000002c)
+  failed = s.fault | flash.fault | s.release | U1(s.retired != 0 and s.pc == 0x70000028) |
+    U1(skip != 0 and s.csn == 0)
+  programs = flash.programs
+  erases = flash.erases
+  first = flash.first
+}
+
+test shutdown.cycle {
+  mut d = Boot
+  mut bootNum:U3 = 0
+  mut hold:U4 = 0
+  tick 48000 {
+    d.reset = clock < 5
+    d.cold = U1(hold != 0)
+    d.close = U1(bootNum == 1)
+    d.expect = if bootNum == 0 { 0 } elif bootNum == 1 { 2 } else { 1 }
+    step
+    assert(d.failed == 0 and d.error == 0, "firmware classification and SPI protocol")
+    if hold != 0 { wrap hold -= 1 }
+    elif d.opened != 0 or d.closed != 0 {
+      assert(d.erases == 0, "no erase until all eight pairs are used")
+      if bootNum == 0 {
+        assert(d.opened == 1 and d.programs == 1 and d.first == 0xffffffffdf9b5713, "blank to open")
+      } elif bootNum == 1 {
+        assert(d.closed == 1 and d.programs == 2 and d.first == 0xe0ac6824df9b5713, "recover then close")
+      } else {
+        assert(d.opened == 1 and d.programs == 3, "clean boot opens a fresh pair")
+        bootNum = 3
+        break
+      }
+      wrap bootNum += 1
+      hold = 6
+    }
+  }
+  assert(bootNum == 3, "three power cycles through the real Sage ROM")
+}
+
+// Cold-boot policy example. A valid MCU image can start immediately.
+// The shutdown record only describes the work Sage is about to manage.
+pub mod MCUBoot(clock:Clock, reset:Reset, cold:U1, corrupt:U1) -> (
+    running:U1@[], active:U1@[], pc:U64@[], reading:U1@[], done:U1@[], failed:U1@[]) {
+  cassert(fw.begin == 0)
+  const expected = if corrupt != 0 { 0xfff } elif cold != 0 { 2 } else { 0 }
+  const main:[24]U32 = (
+    // Copy the two doublewords at +80 to MCU SRAM and verify both.
+    0x600002b7, 0x710003b7, 0x70000337,
+    0x05033e03, 0x01c3b023, 0x0003be83, 0x01de1063,
+    0x05833e03, 0x01c3b423, 0x0083be83, 0x01de1063,
+    // Release the MCU, fence, then call begin at +96. Only the test
+    // compares the result (blank, interrupted or malformed).
+    0x00100e13, 0x01c2bc23, 0x0ff0000f, 0x028000ef,
+    (expected << 20) | 0xe13, 0x01c51063, 0x0000006f, 0, 0,
+    // MCU checks its managed start cause, then loops at +12.
+    0x342022f3, 0x01e00313, 0x00629063, 0x0000006f)
+  reg n:U7:[ordering="old"] = 0
+  const load = U1(n < 24 + fw.words)
+  const index = if n >= 24 and load != 0 { (n - 24)#[0..+7] } else { 0 }
+  const word = if n < 24 { main[if n < 24 { n } else { 0 }] } else { fw.image(index) }
+  mut pcs:[11]U64 = nil
+  for i in 0..<11 { pcs[i] = 0 }
+  wire miso:U1 = nil
+  const c = controller<withMCU=true, sba=false, divider=2>(clock, reset, sageReset=0,
+    hold=load, scanSet=load, scanValid=1, scanPC=0x70000000, load, index=n, word, miso,
+    externalEnable=0, tck=0, tms=1, tdi=0, present=0, available=0, stopped=0,
+    resetting=0, pcValid=0, pc=pcs)
+  if c.loaded != 0 { wrap n += 1 }
+  // Leave the NOR powered over the second boot. Seed a hole on the third.
+  const flash = Nor(clock, reset=reset and cold == 0, csn=c.csn, sck=c.sck, mosi=c.mosi,
+    seed=if corrupt != 0 { 2 } else { 0 })
+  miso = flash.miso
+  running = c.mcuRun
+  active = c.mcuRetired
+  pc = c.mcuPC
+  reading = flash.selected
+  done = U1(c.sageRetired != 0 and c.sagePC == 0x70000044)
+  failed = c.fault | c.mcuFault | c.mcuHalted | c.release | flash.fault |
+    U1(c.minions != 0 or c.smolRelease != 0 or flash.erases != 0)
+}
+
+test shutdown.mcu {
+  mut d = MCUBoot
+  mut bootNum:U2 = 0
+  mut hold:U4 = 6
+  mut released:U1 = 0
+  mut entered:U1 = 0
+  mut live:U1 = 0
+  tick 30000 {
+    d.reset = hold != 0
+    d.cold = U1(bootNum == 1)
+    d.corrupt = U1(bootNum == 2)
+    step
+    if hold != 0 { wrap hold -= 1 }
+    else {
+      assert(d.failed == 0, "MCU restart is independent of Garden power policy")
+      released |= d.running
+      assert(d.running == released and (d.reading == 0 or released == 1), "release before flash access and stay released")
+      if d.active != 0 and entered == 0 {
+        assert(d.pc == 0x71000000, "restart at the first MCU instruction")
+        entered = 1
+      }
+      if d.active != 0 and d.pc == 0x7100000c and d.reading != 0 { live = 1 }
+      if d.done != 0 {
+        assert(live == 1, "MCU executes while Sage reads the optional record")
+        wrap bootNum += 1
+        if bootNum == 3 { break }
+        hold = 6
+        released = 0
+        entered = 0
+        live = 0
+      }
+    }
+  }
+  assert(bootNum == 3, "MCU runs on blank, interrupted and malformed records")
+}
+
+test shutdown.optional {
+  mut d = Boot
+  tick 2000 {
+    d.reset = clock < 5
+    d.cold = 0
+    d.close = 0
+    d.expect = 0
+    d.skip = 1
+    d.seed = 1
+    d.warning = U1(clock > 12)
+    step
+    assert(d.failed == 0, "no SPI transaction without a firmware request, even on a warning")
+    if d.opened != 0 { break }
+  }
+  assert(d.opened == 1 and d.erases == 0 and d.programs == 0)
+}
+
+test shutdown.rollover {
+  mut d = Boot
+  tick 24000 {
+    d.reset = clock < 5
+    d.cold = 0
+    d.close = 0
+    d.expect = 1
+    d.seed = 1
+    step
+    assert(d.failed == 0 and d.error == 0)
+    if d.opened != 0 { break }
+  }
+  assert(d.opened == 1 and d.erases == 1 and d.programs == 1 and d.first == 0xffffffffdf9b5713)
+}
+
+test shutdown.torn {
+  mut d = Boot
+  mut hold:U4 = 0
+  mut seen:U2 = 0
+  mut partial:U1 = 0
+  tick 24000 {
+    d.reset = clock < 5
+    d.cold = U1(hold != 0)
+    d.close = 1
+    d.expect = 0
+    d.torn = partial
+    step
+    assert(d.failed == 0 and d.closed == 0 and d.opened == 0)
+    if d.programs == 1 { partial = 1 }
+    if hold != 0 { wrap hold -= 1 }
+    elif d.error != 0 {
+      assert(d.first == 0xe0acffffdf9b5713 and d.programs == 2 and d.erases == 0)
+      wrap seen += 1
+      if seen == 2 { break }
+      hold = 6
+    }
+  }
+  assert(seen == 2, "a partial close fails both readback and classification after power returns")
+}
+
+test shutdown.erase_verify {
+  mut d = Boot
+  tick 24000 {
+    d.reset = clock < 5
+    d.cold = 0
+    d.close = 0
+    d.expect = 1
+    d.seed = 1
+    d.torn = 1
+    step
+    assert(d.failed == 0 and d.programs == 0)
+    if d.error != 0 { break }
+  }
+  assert(d.error == 1 and d.erases == 1, "a surviving final page blocks sector reuse")
+}
+
+test shutdown.gap {
+  mut d = Boot
+  tick 4000 {
+    d.reset = clock < 5
+    d.cold = 0
+    d.seed = 2
+    d.close = 0
+    d.expect = 0
+    step
+    assert(d.failed == 0 and d.programs == 0 and d.erases == 0)
+    if d.error != 0 { break }
+  }
+  assert(d.error == 1, "a hole before an old clean pair requires recovery")
+}
+
+test shutdown.warning {
+  mut d = Boot
+  tick 15000 {
+    d.reset = clock < 5
+    d.cold = 0
+    d.close = 0
+    d.expect = 0
+    d.warning = U1(clock == 600)
+    step
+    assert(d.failed == 0 and d.programs == 0 and d.erases == 0)
+    if d.error != 0 { break }
+  }
+  assert(d.error == 1, "pending warning blocks writes even after the level drops")
+}
+
+test shutdown.protected {
+  mut d = Boot
+  tick 15000 {
+    d.reset = clock < 5
+    d.cold = 0
+    d.close = 0
+    d.expect = 0
+    d.protect = 1
+    step
+    assert(d.failed == 0 and d.programs == 0 and d.erases == 0)
+    if d.error != 0 { break }
+  }
+  assert(d.error == 1, "an ignored write-enable cannot start a session")
+}
+
+pub mod Port(clock:Clock, reset:Reset, valid:U1, request:U64, fetch:U1=0, stuck:U1=0,
+    inhibit:U1=0) -> (ready:U1@[], error:U1@[], selected:U1@[], failed:U1@[],
+    enabled:U1@[], busy:U1@[], programs:U8@[], data:U64@[]) {
+  wire miso:U1 = nil
+  const port = spi<divider=5, pollLimit=4>(clock, reset, valid, request, fetch, address=0x100, inhibit, miso)
+  const flash = Nor(clock, reset, csn=port.csn, sck=port.sck, mosi=port.mosi, stuck)
+  miso = flash.miso
+  ready = port.ready
+  error = port.failed
+  selected = flash.selected
+  failed = flash.fault
+  enabled = flash.enabled
+  busy = flash.busy
+  programs = flash.programs
+  data = port.data
+}
+
+test shutdown.bounds {
+  mut d = Port
+  mut n:U4 = 0
+  tick 100 {
+    d.reset = clock < 5
+    d.valid = U1(clock >= 5)
+    // Program into boot code or an alias, non-base erase, high data
+    // on erase/read, an unknown op or direct writes to either task
+    // sector. None should select the chip.
+    d.request = if n == 0 { 0x68000001 } elif n == 1 { 0x78fff001 }
+                elif n == 2 { 0x68fff006 } elif n == 3 { 0x168fff002 }
+                elif n == 4 { 0x168fff000 } elif n == 5 { 0x68fff003 }
+                elif n == 6 { 0x68ffd001 } else { 0x68ffe002 }
+    step
+    assert(d.selected == 0 and d.failed == 0)
+    if d.ready != 0 {
+      assert(d.error == 1)
+      wrap n += 1
+      if n == 8 { break }
+    }
+  }
+  assert(n == 8)
+}
+
+test shutdown.timeout {
+  mut d = Port
+  mut timedOut:U1 = 0
+  tick 2500 {
+    d.reset = clock < 5
+    d.valid = U1(clock >= 5)
+    d.request = 0x68fff002
+    d.fetch = timedOut
+    d.stuck = 1
+    step
+    assert(d.failed == 0 and d.enabled == 0 and d.programs == 0)
+    if d.ready != 0 {
+      assert(d.error == 1, "do not issue an XIP read after observing BUSY")
+      if timedOut != 0 { break }
+      timedOut = 1
+    }
+  }
+  assert(timedOut == 1 and d.ready == 1 and d.error == 1, "bounded status polling")
+}
+
+test shutdown.armed {
+  mut d = Port
+  mut warning:U1 = 0
+  tick 2000 {
+    d.reset = clock < 5
+    d.valid = U1(clock >= 5)
+    d.request = 0x68fff002
+    d.inhibit = warning
+    step
+    warning |= d.enabled
+    assert(d.failed == 0 and d.busy == 0)
+    if d.ready != 0 { break }
+  }
+  assert(warning == 1 and d.ready == 1 and d.error == 1 and d.enabled == 0, "disarm on a late warning")
+}
+
+test shutdown.restart {
+  mut d = Port
+  mut restart:U4 = 0
+  tick 4500 {
+    d.reset = clock < 5
+    // Drop the request as Sage resets, just after the program commits.
+    // The first XIP fetch must wait for BUSY to clear.
+    d.valid = U1(clock >= 5 and (restart == 0 or restart == 6))
+    d.request = 0x13579bdf68fff001
+    d.fetch = U1(restart == 6)
+    step
+    if restart < 6 and (d.busy != 0 or restart != 0) { wrap restart += 1 }
+    assert(d.failed == 0 and d.error == 0)
+    if d.ready != 0 { break }
+  }
+  assert(restart == 6 and d.programs == 1 and d.ready == 1 and d.data == 0x0123456789abcdef)
+}

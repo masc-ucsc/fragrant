@@ -1,0 +1,153 @@
+const io = import("MMIO")
+const map = import("AddressMap")
+
+// Internal storage handshake. The backend owns two independent slots.
+// Writing zero to a tag discards the whole target slot. After a reset
+// only a complete tag makes a slot eligible. Ready means durable.
+pub type Access = (valid:U1, write:U1, index:U3, data:U64)
+
+// Sage is the only writer. Publish a new generation in the inactive
+// slot, in order: invalidate, write three words, validate. With each
+// generation bit stored alongside its inverse, a partial transition
+// to or from zero cannot produce a different valid generation.
+pub mod Progress<timeout=4096, deviceTimed=false>(clock:Clock, reset:Reset, host:io.Request,
+    inhibit:U1, device:io.Reply=io.absent) -> (reply:io.Reply@[], access:Access@[]) {
+  cassert(timeout >= 2 and map.progress%32 == 0)
+  comptime const idle = 0
+  comptime const first = 1
+  comptime const second = 2
+  comptime const read = 3
+  comptime const clear = 4
+  comptime const copy = 5
+  comptime const publish = 6
+  comptime const done = 7
+  reg phase:U3:[ordering="old"] = idle
+  reg elapsed:Unsigned(max=timeout - 1):[ordering="old"] = 0
+  reg slot:U1:[ordering="old"] = 0
+  reg generation:U32:[ordering="old"] = 0
+  reg header:U64:[ordering="old"] = 0
+  reg word:U2:[ordering="old"] = 0
+  reg loaded:U1:[ordering="old"] = 0
+  reg present:U1:[ordering="old"] = 0
+  reg failed:U1:[ordering="old"] = 0
+  reg staged:U3:[ordering="old"] = 0
+  reg saved:U192:[ordering="old"] = 0
+  reg pending:U192:[ordering="old"] = 0
+  const offset = host.address#[3..+2]
+  const legal = host.address >> 5 == map.progress >> 5 and host.address#[0..+3] == 0 and host.mask == 255
+  const status:U64 = if loaded != 0 { (generation << 32) | (present << 1) | loaded }
+                     else { failed << 2 }
+  const writing = phase >= clear and phase <= publish
+  const active = phase != idle and phase != done and !reset and host.valid != 0
+  const target = if phase == first { 0 } elif phase == second { 1 } else { slot ^ U1(writing) }
+  const next:U32 = (generation + 1)#[0..+32]
+  const tag:U64 = ((~next) << 32) | next
+  mut payload:U64 = 0
+  mut current:U64 = 0
+  for i in 0..<3 {
+    if word == i+1 { payload = pending#[64*i..+64] }
+    if offset == i+1 and loaded != 0 and present != 0 { current = saved#[64*i..+64] }
+  }
+  access = (valid=U1(active), write=U1(writing), index=(target << 2) | word,
+    data=if phase == publish { tag } elif phase == copy { payload } else { 0 })
+  reply = io.absent
+  if phase == done {
+    reply = (ready=1, denied=0, data=0)
+    phase = idle
+  } elif phase == idle {
+    if !reset and host.valid != 0 and legal {
+      reply = (ready=1, denied=0, data=if offset == 0 { status } else { current })
+      if host.write != 0 and offset != 0 {
+        for i in 0..<3 {
+          if offset == i+1 {
+            pending#[64*i..+64] = host.data
+            staged#[i] = 1
+          }
+        }
+      } elif host.write != 0 {
+        staged = 0
+        word = 0
+        elapsed = 0
+        if host.data == 1 {
+          phase = first
+          loaded = 0
+          present = 0
+          generation = 0
+          failed = 0
+          reply.ready = 0
+        } elif host.data == 2 and loaded != 0 and staged == 7 and inhibit == 0 {
+          phase = clear
+          reply.ready = 0
+        } else {
+          failed = 1
+          loaded = 0
+        }
+      }
+    }
+  } else {
+    reply = (ready=0, denied=0, data=0)
+    if host.valid == 0 or (device.ready != 0 and device.denied != 0) or
+        (!deviceTimed and device.ready == 0 and elapsed == timeout - 1) {
+      failed = 1
+      loaded = 0
+      phase = if host.valid != 0 { done } else { idle }
+    } elif device.ready == 0 {
+      wrap elapsed += 1
+    } else {
+      elapsed = 0
+      if phase == first {
+        header = device.data
+        phase = second
+      } elif phase == second {
+        const a = header#[0..+32]
+        const b = device.data#[0..+32]
+        const goodA = header >> 32 == ~a
+        const goodB = device.data >> 32 == ~b
+        const newerA = a == (b+1)#[0..+32]
+        const newerB = b == (a+1)#[0..+32]
+        if !goodA and !goodB {
+          // A virgin device contains zeros. The very first commit uses
+          // slot 0, so a torn first tag can also leave slot 1 blank.
+          slot = 1
+          const initial = device.data == 0 and (header & 0x00000001fffffffe) == 0
+          loaded = U1(initial)
+          failed = U1(!initial)
+          phase = done
+        } elif goodA and goodB and !newerA and !newerB {
+          failed = 1
+          phase = done
+        } else {
+          const useB = goodB and (!goodA or newerB)
+          slot = U1(useB)
+          generation = if useB { b } else { a }
+          word = 1
+          phase = read
+        }
+      } elif phase == clear {
+        word = 1
+        phase = copy
+      } elif phase == read or phase == copy {
+        if phase == read {
+          for i in 0..<3 {
+            if word == i+1 { saved#[64*i..+64] = device.data }
+          }
+        }
+        if word != 3 { wrap word += 1 }
+        elif phase == read {
+          loaded = 1
+          present = 1
+          phase = done
+        } else {
+          word = 0
+          phase = publish
+        }
+      } elif phase == publish {
+        saved = pending
+        generation = next
+        slot ^= 1
+        present = 1
+        phase = done
+      }
+    }
+  }
+}

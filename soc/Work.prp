@@ -1,0 +1,58 @@
+const io = import("MMIO")
+const map = import("AddressMap")
+
+// One request and one matching reply. Each side has a separate decoder.
+// The low word belongs to firmware. Hardware supplies the sequence number,
+// never a target hart or a release signal. Keep the counter across MCU boots.
+pub mod Work(clock:Clock, reset:Reset, run:U1, app:io.Request, sage:io.Request,
+    downstream:io.Reply=io.absent) -> (
+  forward:io.Request@[], appReply:io.Reply@[], sageReply:io.Reply@[],
+  sageIRQ:U1@[], appIRQ:U1@[],
+) {
+  comptime const idle = 0
+  comptime const pending = 1
+  comptime const answered = 2
+  reg phase:U2:[ordering="old"] = idle
+  reg token:U32:[ordering="old"] = 0
+  reg payload:U32:[ordering="old"] = 0
+  const enabled = run != 0 and !reset
+  const local = app.address >> 12 == map.mcuWork >> 12
+  const status = if enabled { phase } else { idle }
+  const word:U64 = (token << 32) | payload
+  sageIRQ = U1(status == pending)
+  appIRQ = U1(status == answered)
+  forward = if local { io.idle } else { app }
+  appReply = if local { io.absent } else { downstream }
+  sageReply = io.absent
+  if !enabled { phase = idle }
+
+  if local and enabled and app.valid != 0 and app.mask == 255 {
+    if app.address == map.mcuWork and app.write == 0 {
+      appReply = (ready=1, denied=0, data=status)
+    } elif app.address == map.mcuWork + 8 and app.write != 0 and
+           phase == idle and app.data >> 32 == 0 {
+      wrap token += 1
+      payload = app.data#[0..+32]
+      phase = pending
+      appReply = (ready=1, denied=0, data=0)
+    } elif app.address == map.mcuWork + 8 and app.write == 0 and phase == answered {
+      appReply = (ready=1, denied=0, data=word)
+    } elif app.address == map.mcuWork and app.write != 0 and phase == answered and app.data == word {
+      phase = idle
+      appReply = (ready=1, denied=0, data=0)
+    }
+  }
+  if sage.valid != 0 and sage.mask == 255 {
+    if sage.address == map.sageWork and sage.write == 0 {
+      sageReply = (ready=1, denied=0, data=status)
+    } elif sage.address == map.sageWork + 8 and status == pending {
+      if sage.write == 0 {
+        sageReply = (ready=1, denied=0, data=word)
+      } elif sage.data >> 32 == token {
+        payload = sage.data#[0..+32]
+        phase = answered
+        sageReply = (ready=1, denied=0, data=0)
+      }
+    }
+  }
+}

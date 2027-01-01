@@ -1,0 +1,110 @@
+const lsu = import("../soc/SmolLSU.SmolLSU")
+const bridge = import("../soc/SmolPort.SmolPort")
+
+// Synchronous half-rate L1s. A dirty writeback runs while the I-cache
+// waits for its clean, and a fill completes between enabled edges.
+pub mod Traffic(clock:Clock, reset:Reset, invalid:U1) ->
+  (failed:U1@[], served:U1@[], seen:U4@[], fault:U1@[]) {
+  reg t:U6:[ordering="old"] = 0
+  reg bad:U1 = 0
+  reg got:U4 = 0
+  reg count:U3 = 0
+  reg ack:U1 = 0
+  wrap t += 1
+  const key = 0x2000000
+  const active = U1(t%2 == 0)
+  const b = bridge(clock, reset, advance=active,
+    l2_req=U1(t == 2), l2_addr=key, ox_ack=U1(t == 10),
+    cq_valid=U1(t == 4 or t == 18), cq_slot=if t == 4 { 9 } else { 3 },
+    cq_addr=if invalid != 0 { 0x100000002000000 } else { key + 1 },
+    cq_we=U1(t == 4), cq_wmask=0xa5, cq_wdata=42,
+    reply=(ready=U1(t == 7 or t == 14 or t == 21), bad=0,
+           bits=(4 << 384) | (3 << 256) | (2 << 128) | 1))
+  if b.request.valid != 0 {
+    if t >= 5 and t <= 7 {
+      if b.request.key != key + 1 or b.request.bits != 42 or b.request.mask != 0xa5 or b.request.write == 0 { bad = 1 }
+    } elif t >= 12 and t <= 14 {
+      if b.request.key != key or b.request.write != 0 { bad = 1 }
+    } elif t >= 19 and t <= 21 {
+      if b.request.key != key + 1 or b.request.write != 0 { bad = 1 }
+    } else { bad = 1 }
+  }
+  if t == 8 and b.cw_valid != 0 and b.cw_slot == 9 { ack = 1 }
+  if t == 16 and (b.l2_ack == 0 or b.l2_rdata#[0..+128] != 1) { bad = 1 }
+  if active == 0 and (b.l2_ack | b.cw_valid | b.cr_valid | b.cq_ready) != 0 { bad = 1 }
+  if b.cr_valid != 0 {
+    if b.cr_beat != count or b.cr_data != count + 1 or b.cr_slot != 3 or b.cr_last != U1(count == 3) { bad = 1 }
+    got#[b.cr_beat] = 1
+    wrap count += 1
+  }
+  failed = bad
+  seen = got
+  served = ack
+  fault = b.fault
+}
+
+test smol.half {
+  mut d = Traffic
+  tick 38 {
+    d.reset = clock < 3
+    d.invalid = 0
+    step
+  }
+  assert(d.failed == 0 and d.served == 1 and d.seen == 15 and d.fault == 0)
+}
+
+test smol.range {
+  mut d = Traffic
+  tick 10 {
+    d.reset = clock < 3
+    d.invalid = 1
+    step
+  }
+  assert(d.fault == 1 and d.served == 0 and d.seen == 0, "reject addresses outside the shared window")
+}
+
+// Two consecutive read pulses, a held store, and a read already on its
+// way when the store wins. The tag must precede each fast return by one
+// enabled edge. The slow response must never also complete a fast read.
+pub mod Loads(clock:Clock, reset:Reset) -> (failed:U1@[], seen:U4@[]) {
+  reg t:U6:[ordering="old"] = 0
+  reg bad:U1 = 0
+  reg got:U4 = 0
+  wrap t += 1
+  const b = lsu(clock, reset, advance=U1(t%2 == 0),
+    ren=U1(t == 2 or t == 4 or t == 14), raddr=if t == 2 { 8 } elif t == 4 { 16 } else { 24 },
+    fast=U1(t != 4), tag=if t == 2 { 11 } elif t == 4 { 9 } else { 7 },
+    wen=U1(t >= 14 and t <= 18), waddr=35, data=0x55000000, mask=8,
+    reply=(ready=U1(t == 8 or t == 12 or t == 18 or t == 22), bad=0, data=t+32))
+  if b.fault != 0 or b.busy != b.request.valid { bad = 1 }
+  if t >= 3 and t <= 8 {
+    if b.request.valid == 0 or b.request.address != 8 or b.pre != 11 { bad = 1 }
+  } elif t >= 9 and t <= 12 {
+    if b.request.valid == 0 or b.request.address != 16 { bad = 1 }
+  } elif t >= 14 and t <= 18 {
+    if b.request.valid == 0 or b.request.write == 0 or b.request.address != 32 or
+       b.request.mask != 8 or b.request.bits != 0x55000000 { bad = 1 }
+  } elif t >= 19 and t <= 22 {
+    if b.request.valid == 0 or b.request.address != 24 or b.pre != 7 { bad = 1 }
+  } elif b.request.valid != 0 { bad = 1 }
+  if t%2 == 0 {
+    if b.tagged != U1(t == 10 or t == 24) or b.valid != U1(t == 14) or b.room != U1(t == 18) {
+      bad = 1
+    }
+    if t == 10 and b.rdata == 40 and b.response == 11 { got#[0] = 1 }
+    if t == 14 and b.rdata == 44 { got#[1] = 1 }
+    if t == 18 and b.room != 0 { got#[2] = 1 }
+    if t == 24 and b.rdata == 54 and b.response == 7 { got#[3] = 1 }
+  }
+  failed = bad
+  seen = got
+}
+
+test smol.loads {
+  mut d = Loads
+  tick 34 {
+    d.reset = clock < 4
+    step
+  }
+  assert(d.failed == 0 and d.seen == 15, "ordered reads, tag timing and held store")
+}

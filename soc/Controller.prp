@@ -1,0 +1,134 @@
+const dm = import("Debug")
+const transport = import("Jtag.Jtag")
+const service = import("../sage/Service.Service")
+const tap = import("../lavender/performance/cache/pyrope/L2Tap")
+const mcu = import("../mcu/MCU")
+const io = import("MMIO")
+const work = import("Work.Work")
+const cause = import("ResetCause")
+
+// The service clock and debug path continue running during a tile reset.
+// Debug vector bits 0..10 are Garden clients (DM hart indices 1..11).
+pub mod Controller<words=16384, divider=4, sba=true, timeout=4095, withMCU=false, direct=false, withProgress=false>(
+  clock:Clock, reset:Reset, sageReset:U1, hold:U1, scanSet:U1, scanValid:U1, scanPC:U48,
+  load:U1, index:U14, word:U32, miso:U1,
+  externalEnable:U1, tck:U1, tms:U1, tdi:U1,
+  present:U11, available:U11, stopped:U11, resetting:U11, pcValid:U11, pc:[11]U64,
+  memory:tap.Reply=tap.waiting, mailData:U64=0, mailError:U1=0,
+  smolRetired:U2=0, smolFault:U2=0,
+  pins:U32=0, mcuReply:io.Reply=io.absent,
+  chipCause:U5=cause.powerOn, sageCause:U5=cause.cpuSoftware, powerWarning:U1=0,
+) -> (
+  gpioOut:U32@[], gpioEnable:U32@[], mcuDevice:io.Request@[],
+  csn:U1@[], sck:U1@[], mosi:U1@[], loaded:U1@[],
+  tdo:U1@[], drive:U1@[], owned:U1@[], sageHalted:U1@[], sagePC:U64@[], sageRetired:U1@[],
+  halt:U11@[], resume:U11@[], resetHalt:U11@[], wake:U11@[], timedOut:U13@[],
+  mcuRun:U1@[], mcuHalted:U1@[], mcuPC:U64@[], mcuRetired:U1@[], mcuFault:U1@[],
+  release:U1@[], minions:U8@[], smolRelease:U2@[], fault:U1@[], request:tap.Request@[],
+  mailValid:U1@[], mailWrite:U1@[], mailOffset:U12@[], mailValue:U64@[],
+) {
+  wire jtagTake:U1 = nil
+  wire jtagReply:dm.Response = nil
+  wire internalTake:U1 = nil
+  wire internalReply:dm.Response = nil
+  wire stop:U1 = nil
+  wire go:U1 = nil
+  wire inspect:U5 = nil
+  const jtag = transport(clock, reset, enable=externalEnable, tck, tms, tdi,
+    accepted=jtagTake, response=jtagReply)
+  wire response:io.Reply = nil
+  wire workReply:io.Reply = nil
+  wire sageIRQ:U1 = nil
+  wire mcuStop:U1 = nil
+  wire mcuGo:U1 = nil
+  wire mcuArm:U1 = nil
+  const sage = service<divider=divider, withMCU=withMCU, direct=direct, withProgress=withProgress>(
+    clock, reset, tileReset=sageReset, hold, scanSet, scanValid, scanPC, load, index, word,
+    miso, halt=stop, resume=go, inspect, dmiAccept=internalTake, dmiReply=internalReply,
+    mailData, mailError, smolRetired, smolFault, mcuReply=response, workReply, workIRQ=sageIRQ,
+    chipCause, tileCause=sageCause, powerWarning)
+  mut saved:[13]U64 = nil
+  saved[0] = sage.dpc
+  for i in 0..<11 { saved[i+1] = pc[i] }
+  mcuRun = sage.mcuRun
+  if withMCU {
+    wire peripheral:io.Reply = nil
+    wire appIRQ:U1 = nil
+    wire next:io.Reply = nil
+    const app = mcu.MCU(clock, reset, run=sage.mcuRun, halt=mcuStop,
+      resume=mcuGo, resetHalt=mcuArm, host=sage.mcuAccess, deviceReply=peripheral, workIRQ=appIRQ)
+    const gpio = io.GPIO(clock, reset, request=app.device, pins, downstream=next)
+    const box = work(clock, reset, run=sage.mcuRun, app=gpio.forward, sage=sage.workAccess, downstream=mcuReply)
+    peripheral = gpio.reply
+    next = box.appReply
+    workReply = box.sageReply
+    sageIRQ = box.sageIRQ
+    appIRQ = box.appIRQ
+    mcuDevice = box.forward
+    gpioOut = gpio.out
+    gpioEnable = gpio.enable
+    response = app.reply
+    mcuHalted = app.halted
+    mcuPC = app.pc
+    mcuRetired = app.retired
+    mcuFault = app.fault
+    saved[12] = app.dpc
+  } else {
+    workReply = io.absent
+    sageIRQ = 0
+    mcuDevice = io.idle
+    gpioOut = 0
+    gpioEnable = 0
+    response = io.absent
+    mcuHalted = 0
+    mcuPC = 0
+    mcuRetired = 0
+    mcuFault = 0
+    saved[12] = 0
+  }
+  const mask = if withMCU { 0x1000 } else { 0 }
+  const debug = dm.Debug<words=words, sba=sba, timeout=timeout, H=13>(clock, reset, externalEnable,
+    claim=jtag.claim, external=jtag.request, externalReady=jtag.ready,
+    internal=sage.dmi, internalReady=sage.dmiReady,
+    present=mask | (present << 1) | 1, available=(mcuRun << 12) | (available << 1) | 1,
+    halted=(mcuHalted << 12) | (stopped << 1) | sage.halted,
+    resetting=(if mcuRun == 0 { mask } else { 0 }) | (resetting << 1) | sageReset,
+    pcValid=mask | (pcValid << 1) | 1, dpc=saved, sageRegister=sage.snapshot, memory)
+  mcuStop = debug.halt#[12]
+  mcuGo = debug.resume#[12]
+  mcuArm = debug.resetHalt#[12]
+  reg armed:U1 = 0
+  if sageReset != 0 { armed = debug.resetHalt#[0] }
+  elif sage.halted != 0 { armed = 0 }
+  stop = debug.halt#[0] | armed
+  go = debug.resume#[0]
+  inspect = debug.inspect
+  internalTake = debug.takeInternal
+  internalReply = debug.internalReply
+  jtagTake = debug.takeExternal
+  jtagReply = debug.externalReply
+  owned = debug.owned
+  tdo = jtag.tdo
+  drive = jtag.drive
+  timedOut = debug.timedOut
+  request = debug.request
+  halt = debug.halt#[1..+11]
+  resume = debug.resume#[1..+11]
+  resetHalt = debug.resetHalt#[1..+11]
+  wake = debug.wake#[1..+11]
+  csn = sage.csn
+  sck = sage.sck
+  mosi = sage.mosi
+  loaded = sage.loaded
+  release = sage.release
+  minions = sage.minions
+  smolRelease = sage.smolRelease
+  fault = sage.fault
+  sageHalted = sage.halted
+  sagePC = sage.pc
+  sageRetired = sage.retired
+  mailValid = sage.mailValid
+  mailWrite = sage.mailWrite
+  mailOffset = sage.mailOffset
+  mailValue = sage.mailValue
+}

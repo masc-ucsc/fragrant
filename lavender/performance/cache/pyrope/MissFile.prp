@@ -1,0 +1,221 @@
+const line = import("Line")
+
+// Associative MSHRs. Requests for the same line share one fill. A slow
+// miss yields the port to another ready entry rather than blocking hits.
+// Retrying clients retain the load or fetch until the installed line hits.
+pub mod MissFile<N=16, P=4, delay=5, ports=2, pf=0, separate=false>(
+  accepted:U1=1,
+  bypass:Unsigned(bits=P)=0,
+  cancel:U1=0,
+  clock:Clock,
+  dAccepted:Unsigned(bits=ports)=0,
+  grant:line.Query,
+  hint:line.Query,
+  invalidateAll:U1=0,
+  miss:[P]line.Query,
+  overwrite:U1=0,
+  reset:Reset,
+) -> (
+  candidate:Unsigned(bits=std.clog2(N))@[],
+  filling:Unsigned(bits=std.clog2(N))@[],
+  firstIssue:U1@[],
+  handled:Unsigned(bits=P)@[],
+  permission:Unsigned(bits=ports)@[],
+  hints:Unsigned(bits=ports)@[],
+  issue:[ports]line.Query@[],
+  allocated:U1@[],
+  merged:U1@[],
+  pending:Unsigned(bits=std.clog2(N + 1))@[],
+  prefetched:U1@[],
+  duplicateHint:U1@[],
+  discard:U1@[],
+) {
+  cassert(N >= 2 and delay > 0 and ports >= 1 and pf < N)
+  comptime const n = std.clog2(N)
+  comptime const t = std.clog2(delay + 1)
+  // The first store can request AcquirePerm when it replaces
+  // every byte. Never promote an older read or prefetch in flight.
+  reg whole:Unsigned(bits=N):[reset_pin=reset]       = 0
+  reg valid:Unsigned(bits=N):[reset_pin=reset]       = 0
+  reg speculative:Unsigned(bits=N):[reset_pin=reset] = 0
+  reg keys:[N]line.Key                               = nil
+  reg rotate:Unsigned(bits=n):[reset_pin=reset]      = 0
+  reg issued:Unsigned(bits=N):[reset_pin=reset]      = 0
+  reg offered:Unsigned(bits=N):[reset_pin=reset]     = 0
+  // ICacheMshr flushes unissued prefetches. An issued request still
+  // owns its source until the response drains. Suppress its refill and
+  // keep the new path at the same key until that source is free.
+  reg canceled:Unsigned(bits=N):[reset_pin=reset] = 0
+  mut blocked:Unsigned(bits=P + 1) = 0
+  mut dropping                     = canceled
+  discard   = 0
+  candidate = 0
+  filling   = 0
+  mut used:Unsigned(bits=n + 1)            = 0
+  mut extra:Unsigned(bits=n + 1)           = 0
+  mut duplicates:Unsigned(bits=P + 1)      = 0
+  mut next                                 = valid
+  mut free:Unsigned(bits=n)                = 0
+  mut priority:[ports]Unsigned(bits=n + 2) = nil
+  mut source:[ports]Unsigned(bits=n)       = nil
+  permission = 0
+  hints      = 0
+  for p in 0..<ports {
+    issue[p]    = line.idle
+    source[p]   = 0
+    priority[p] = 2*N + 3
+  }
+  wire inserted:Unsigned(bits=N) = nil
+  for i in 0..<N {
+    reg wait:Unsigned(bits=t):[reset_pin=reset] = 0
+    const key   = keys[i]
+    const kill  = separate and (invalidateAll != 0 or (cancel != 0 and speculative#[i] != 0))
+    const stale = U1(kill or canceled#[i] != 0)
+    if valid#[i] == 0 {
+      free = i
+    } else {
+      if kill {
+        dropping#[i] = offered#[i]
+        next#[i]     = offered#[i]
+      }
+      used  += 1
+      extra += speculative#[i]
+      for j in 0..<P {
+        if key == miss[j].key {
+          duplicates#[j] = 1
+          blocked#[j]    = stale
+        }
+      }
+      if key == hint.key {
+        duplicates#[P] = 1
+        blocked#[P]    = stale
+      }
+      if grant.valid != 0 and key == grant.key {
+        next#[i]     = 0
+        filling      = i
+        discard      = stale
+        dropping#[i] = 0
+      }
+      const age = (if i >= rotate { i - rotate } else { i + N - rotate })#[0..<n]
+      // Retry a stalled acquire before polling issued entries. The
+      // linked slice can revoke a prior acceptance on a snoop, so
+      // retain those entries at lowest priority until the actual fill.
+      const rank = if !separate { age + N*issued#[i] } elif issued#[i] != 0 { age + 4 } elif offered#[i] != 0 { speculative#[i] } else { 2 + speculative#[i] }
+      for p in 0..<ports {
+        if (!kill or offered#[i] != 0) and wait == 0 and key%ports == p and rank < priority[p] {
+          if separate and p == 0 {
+            candidate = i
+          }
+          permission#[p] = whole#[i]
+          source[p]      = i
+          hints#[p]      = speculative#[i]
+          priority[p]    = rank
+          issue[p]       = (key=key, valid=1)
+        }
+      }
+    }
+    if inserted#[i] != 0 {
+      wait = delay - 1
+    } elif wait != 0 {
+      wrap wait -= 1
+    }
+  }
+  firstIssue = 0
+  if separate {
+    cassert(ports == 1)
+    canceled = dropping
+    if issue[0].valid != 0 {
+      firstIssue            = offered#[candidate%N] ^ 1
+      issued#[candidate%N]  |= accepted
+      offered#[candidate%N] = 1
+    }
+    if grant.valid != 0 {
+      issued#[filling%N]  = 0
+      offered#[filling%N] = 0
+    }
+  }
+  // MissQueue.scala queryMQ. Distinct demand leaders allocate in
+  // parallel. A same-line follower inherits its leader's acceptance.
+  // Instruction requests still share a single allocation port.
+  mut available:Unsigned(bits=N) = ~valid
+  mut adds:Unsigned(bits=N)      = 0
+  mut found                      = false
+  mut mergedAny                  = false
+  handled = 0
+  for j in 0..<P {
+    const req = miss[j]
+    mut follower = false
+    for k in 0..<j {
+      if miss[k].valid != 0 and miss[k].key == req.key {
+        follower    = true
+        handled#[j] = req.valid & handled#[k]
+      }
+    }
+    if req.valid != 0 and !follower {
+      if duplicates#[j] != 0 {
+        mergedAny   = true
+        handled#[j] = blocked#[j] ^ 1
+      } else {
+        const rank = available & (-available)
+        if available != 0 and invalidateAll == 0 and (!separate or (!found and used < extra + (N - pf))) {
+          mut dst = free
+          for i in 0..<N {
+            if !separate and rank#[i] != 0 {
+              dst = i
+            }
+          }
+          whole#[dst]       = overwrite & U1(j == 0)
+          keys[dst]         = req.key
+          speculative#[dst] = 0
+          adds#[dst]        = 1
+          available#[dst]   = 0
+          handled#[j]       = 1
+          // Only the winning line can bypass into this channel. Other
+          // accepted leaders wait for the regular fabric arbiter.
+          for k in 0..<ports {
+            if bypass#[j] != 0 and req.key%ports == k and (issue[k].valid == 0 or (!separate and priority[k] >= N)) {
+              permission#[k] = overwrite & U1(j == 0)
+              source[k]      = dst
+              issue[k]       = req
+              hints#[k]      = 0
+            }
+          }
+        }
+        found = true
+      }
+    }
+    mergedAny = mergedAny or (follower and handled#[j] != 0)
+  }
+  const pre = invalidateAll == 0 and (!separate or cancel == 0) and !found and hint.valid != 0 and duplicates#[P] == 0 and extra < pf and used + 1 < N
+  if pre {
+    whole#[free]       = 0
+    keys[free]         = hint.key
+    adds#[free]        = 1
+    speculative#[free] = 1
+  }
+  // A fire consumes this MSHR's acquire, including an S1 bypass.
+  // Re-poll accepted lines only on idle channels for snoop recovery.
+  if !separate {
+    mut sent = issued
+    for k in 0..<ports {
+      if issue[k].valid != 0 and dAccepted#[k] != 0 {
+        sent#[source[k]] = 1
+      }
+    }
+    if grant.valid != 0 and valid#[filling] != 0 and keys[filling] == grant.key {
+      sent#[filling] = 0
+    }
+    issued = sent & (next | adds)
+  }
+  inserted = adds
+  next     |= adds
+  if used != 0 {
+    rotate = (rotate + 1)%N
+  }
+  valid         = next
+  pending       = used#[0..<std.clog2(N + 1)]
+  allocated     = U1(adds != 0)
+  merged        = U1(mergedAny)
+  duplicateHint = duplicates#[P] & (blocked#[P] ^ 1)
+  prefetched    = U1(pre)
+}

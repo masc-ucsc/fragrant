@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Address map and I/O · Fragrant</title>
+<link rel="stylesheet" href="guide.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<nav aria-label="Guide">
+<a class="brand" href="architecture.html"><svg width="25" height="25" viewBox="0 0 28 28" aria-hidden="true" fill="currentColor"><path d="M13 13C4 13 2 9 2 2c7 0 11 2 11 11Zm2 0C15 4 19 2 26 2c0 7-2 11-11 11ZM13 15c0 9-4 11-11 11 0-7 2-11 11-11Z"/><path opacity=".56" d="M15 15c9 0 11 4 11 11-7 0-11-2-11-11Z"/></svg>Fragrant</a>
+<a href="architecture.html">Architecture</a>
+<a href="architecture.html#processors">Processors</a>
+<a href="memory.html">Memory</a>
+<a href="jasmine.html">Jasmine</a>
+<a href="io.html" aria-current="page">I/O</a>
+<a href="power.html">Power</a>
+<a href="verification.html">Verification</a>
+<a href="acknowledgements.html">Acknowledgements</a>
+</nav>
+<main id="content">
+<p class="kicker">Platform  /  Firmware interfaces</p>
+<h1>Address map and I/O</h1>
+<p class="lead">The same numeric address can have different permissions at different ports. Sage owns the service controls. The MCU gets local memory and device pages. Garden traffic passes through a separate protection check.</p>
+<div class="toc" role="navigation" aria-label="On this page">
+<a href="#map">Memory regions</a>
+<a href="#registers">Sage control offsets</a>
+<a href="#devices">Devices and expansion</a>
+</div>
+<h2 id="map">Memory regions</h2>
+<p>Addresses in this guide are physical. Ranges below include the final byte. The shared definitions live in <a href="../soc/AddressMap.prp">AddressMap.prp</a>.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Address or range</th><th scope="col">Owner and use</th></tr></thead>
+<tbody>
+<tr><td><code>0x60000000</code></td><td>Sage controls and status, detailed below</td></tr>
+<tr><td><code>0x60001000</code></td><td>Sage DMI registers, stride 8 bytes</td></tr>
+<tr><td><code>0x60010000</code></td><td>One management mailbox, trusted machine-mode request interface and Sage</td></tr>
+<tr><td><code>0x61000000–0x61000fff</code></td><td>MCU GPIO</td></tr>
+<tr><td><code>0x61001000–0x61001fff</code></td><td>MCU side of the work mailbox</td></tr>
+<tr><td><code>0x61002000–0x61ffffff</code></td><td>MCU expansion port, denied when unconnected</td></tr>
+<tr><td><code>0x68000000–0x68ffffff</code></td><td>External SPI flash, instruction refills and reserved <a href="power.html#flash">records</a></td></tr>
+<tr><td><code>0x70000000–0x7000ffff</code></td><td>Sage private SRAM</td></tr>
+<tr><td><code>0x70010000–0x70010fff</code></td><td>Sage boot ROM window, first 64-byte line implemented</td></tr>
+<tr><td><code>0x71000000–0x7100ffff</code></td><td>MCU SRAM and reset entry. Sage access while held or halted</td></tr>
+<tr><td><code>0x80000000</code></td><td>Application memory base and Lavender reset entry</td></tr>
+<tr><td><code>0x80010000</code></td><td>Default Minion reset entry</td></tr>
+</tbody>
+</table>
+</div>
+<p>A Garden transfer overlapping private SRAM, ROM or the MCU’s two local pages is denied before lookup or forwarding. A denied read returns zero data with the error flags. Ordinary Jasmine packets cannot issue service commands or access DMI, RPMI or flash.</p>
+<h2 id="registers">Sage control offsets</h2>
+<p>Use aligned 64-bit operations relative to <code>0x60000000</code>.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Offset</th><th scope="col">Register</th></tr></thead>
+<tbody>
+<tr><td><code>+0x00</code></td><td>Selected firmware entry</td></tr>
+<tr><td><code>+0x08</code></td><td><a href="sage.html#release">Garden release and enable mask</a></td></tr>
+<tr><td><code>+0x10</code></td><td>Read-only Smol first retirement and faults</td></tr>
+<tr><td><code>+0x18</code></td><td>MCU release bit</td></tr>
+<tr><td><code>+0x20, +0x28</code></td><td><a href="mcu.html#work">Work mailbox</a> status and message</td></tr>
+<tr><td><code>+0x30, +0x38</code></td><td>Chip reset cause and power warning</td></tr>
+<tr><td><code>+0x40</code></td><td>SPI command and result for the shutdown sector</td></tr>
+<tr><td><code>+0x80 + 8 × slot</code></td><td>Two most recent reset causes and a saturating start count</td></tr>
+<tr><td><code>+0x200–0x21f</code></td><td>Optional progress command, status and three payload words</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="devices">Devices and expansion</h2>
+<p>MCU GPIO uses 32-bit accesses. Offsets 0, 4 and 8 select input, output latch and output enable. The integrator supplies pad drivers and input synchronization. For expansion pages the MCU holds a byte address, write flag, byte enables and lane-aligned data until a reply. A device must commit exactly once on the handshake.</p>
+<p><b>Planned.</b> UART, I²C and timers can use local pages. Shared VirtIO devices should serve either application CPU family. Adapt Smol’s device ideas to Pyrope, route interrupts and use coherent DMA for bulk buffers. Keep side-effecting MMIO uncached and order buffer writes before notification.</p>
+<p>Future radios and <a href="../rosemary/README.md">Rosemary</a>, the reserved NPU, need a device interface, access limits and completion signaling. Neither has an implemented endpoint. Minion buffers still need <a href="mimosa.html#handoff">explicit maintenance</a>.</p>
+<h2 id="sources">Source files</h2>
+<div class="related">
+<a href="../soc/AddressMap.prp">AddressMap.prp</a>
+<a href="../soc/MMIO.prp">MMIO.prp</a>
+<a href="../sage/pyrope/PhysicalMap.prp">PhysicalMap.prp</a>
+<a href="../jasmine/SharedCache.prp">SharedCache.prp</a>
+<a href="../tests/MCU.prp">MCU.prp</a>
+</div>
+</main>
+<footer><div><a href="architecture.html">Fragrant architecture</a>
+<a href="power.html">Power and recovery →</a></div></footer>
+</body>
+</html>

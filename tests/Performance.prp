@@ -1,0 +1,113 @@
+const alu = import("../lavender/performance/backend/pyrope/Alu.Alu")
+const detector = import("../lavender/performance/backend/pyrope/AgeDetector.AgeDetector")
+const rank = import("../lavender/performance/backend/pyrope/DispatchRank.rank")
+
+// Six queues are sorted by load, then arrivals can reorder each group of three.
+pub mod dispatch(load:U30, arriving:U12) -> (positions:U18@[0]) {
+  mut loads:[6]U5 = nil
+  mut arrivals:[6]U2 = nil
+  for i in 0..<6 {
+    loads[i] = load#[5*i..+5]
+    arrivals[i] = arriving#[2*i..+2]
+  }
+  const order = rank<B=5, N=6>(load=loads, arriving=arrivals)
+  for i in 0..<6 {
+    positions#[3*i..+3] = order.position[i]
+  }
+}
+
+test dispatch.ties {
+  mut dut = dispatch
+  dut.load = 0
+  dut.arriving = 0
+  step
+  // With equal loads the higher indices win the first group. The second
+  // sort reverses ties within that group, giving queue order 3,4,5,0,1,2.
+  for i in 0..<6 {
+    assert(dut.positions#[3*i..+3] == (i + 3)%6)
+  }
+  // Two arrivals move queue 3 behind queues 4 and 5, still ahead of queue 0.
+  dut.arriving = 2 << 6
+  step
+  assert(dut.positions#[9..+3] == 2 and dut.positions#[12..+3] == 0)
+  assert(dut.positions#[15..+3] == 1 and dut.positions#[0..+3] == 3)
+  dut.load = (1 << 5) | (2 << 10) | (3 << 15) | (4 << 20) | (5 << 25)
+  dut.arriving = 0
+  step
+  for i in 0..<6 {
+    assert(dut.positions#[3*i..+3] == i)
+  }
+}
+
+// Rotate two enqueue ports around a non-power-of-two queue. Compare the
+// complete oldest one-hot mask against insertion order on independent ports.
+pub mod age(clock:Clock, reset:Reset, place:U18, can:U18) -> (winner:U18@[]) {
+  mut enq:[2]U9      = nil
+  mut eligible:[2]U9 = nil
+  for i in 0..<2 {
+    enq[i]      = place#[i*9..+9]
+    eligible[i] = can#[i*9..+9]
+  }
+  const ranking = detector<N=9>(clock, reset, enq, eligible)
+  winner = (ranking.oldest[1] << 9) | ranking.oldest[0]
+}
+test age.replace {
+  mut d            = age
+  mut stamp:[9]U32 = 0
+  mut rnd:U32      = 123
+  mut live:U9      = 0
+  tick 512 {
+    d.reset = clock == 0
+    wrap rnd = rnd*1664525 + 1013904223
+    const a  = (clock*2)%9
+    const b  = (a + 4)%9
+    const lo = if clock == 0 or rnd#[0] == 0 { 0 } else { 1 << a }
+    const hi = if clock == 0 or rnd#[1] == 0 { 0 } else { 1 << b }
+    d.place = (hi << 9) | lo
+    d.can   = (rnd >> 4) & ((live << 9) | live)
+    step
+    if lo != 0 {
+      stamp[a] = 2*clock
+    }
+    if hi != 0 {
+      stamp[b] = 2*clock + 1
+    }
+    live = live | lo | hi
+    for p in 0..<2 {
+      mut best:U32 = 0xffffffff
+      mut mask:U9  = 0
+      for i in 0..<9 {
+        if d.can#[p*9 + i] != 0 and stamp[i] < best {
+          best = stamp[i]
+          mask = 1 << i
+        }
+      }
+      assert(d.winner#[9*p..+9] == mask)
+    }
+  }
+}
+
+// Exercise the boundaries between the word, arithmetic and comparison groups.
+test alu.groups {
+  mut dut = alu
+  dut.a = 0x8000000080000000
+  dut.b = 1
+  dut.op = 0x10
+  step
+  assert(dut.result == 0xffffffff80000001)
+  dut.op = 0x1a
+  step
+  assert(dut.result == 0xffffffffc0000000)
+  dut.op = 0x22
+  step
+  assert(dut.result == 0x8000000080000001)
+  dut.op = 0x30
+  step
+  assert(dut.result == 0x800000007fffffff)
+  dut.op = 0x31
+  step
+  assert(dut.result == 0)
+  dut.op = 0x32
+  step
+  assert(dut.result == 1)
+}

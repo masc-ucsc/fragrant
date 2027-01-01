@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2t-clocks · Independent clock domains</title>
+<link rel="stylesheet" href="../docs/guide.css">
+</head>
+<body>
+<nav aria-label="Project"><a class="brand" href="index.html">← Fragrant TODO</a>
+<a href="../docs/architecture.html">Architecture</a><a href="../docs/power.html">Power</a></nav>
+<main>
+<h1><strong class="tag test">2t-clocks</strong> Independent clock domains</h1>
+<p class="lead">Give each Garden a separate clock. Target 4 GHz for Lavender and Mimosa, 2 GHz for the SoC and 500 MHz for Sage. Smol advances on alternate Garden edges and stays synchronous with its Garden.</p>
+<h2>Depends on</h2>
+<p>None for the crossing circuits. Test stopped destinations together with <a href="2t-suspend.html#D">wake and idle control</a>.</p>
+<h2>Subtasks — pending</h2>
+<ul class="subtasks">
+<li id="B"><strong>B — Define every boundary.</strong>
+  <ul><li>Trace the request, reply, snoop and writeback paths between <a href="../soc/Cluster.prp">Cluster</a> and <a href="../jasmine/GardenBus.prp">GardenBus</a>. Include release masks, reset causes, startup flags, debug, work messages, interrupts and power warnings at <a href="../soc/Controller.prp">Controller</a>.</li>
+  <li>Give each signal a source, destination and reset rule. Use handshakes for events and asynchronous queues for streams. Move a multibit payload as one transaction.</li></ul></li>
+<li id="C"><strong>C — Survive independent reset and clock stop.</strong>
+  <ul><li>Synchronize reset release locally. Drain or explicitly cancel in-flight work before shutting down a domain. Prevent a late reply from satisfying a new request after a local reset.</li>
+  <li>Keep wake detection on a running clock. Latch the event until the restarted destination acknowledges it. Preserve a live route for coherence traffic.</li></ul></li>
+</ul>
+<h2>Subtasks — landed</h2>
+<ul class="subtasks">
+<li id="A"><strong>A — Synchronous baseline.</strong> <a href="../soc/Managed.prp">Managed</a> uses a common clock. <a href="../soc/SmolGroup.prp.in">SmolGroup</a> exercises a half-rate enable in the external fixture.</li>
+</ul>
+<h2>Completion check</h2>
+<p>Run LiveHD with varying phases and non-integer clock ratios as well as the target ratios. Stall replies, reset one side at a time and stop a destination just before wake. Account for every accepted transaction exactly once, including explicit cancellations. Review synchronization structures separately from functional simulation.</p>
+</main>
+</body>
+</html>

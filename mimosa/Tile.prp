@@ -1,0 +1,68 @@
+const minion = import("pyrope/minion_top.minion_top")
+const mem = import("Memory")
+const tl = import("../jasmine/Link")
+
+// Bare-metal, thread 0, vector unit and retirement trace enabled.
+pub mod Tile(
+  clock:Clock, reset:Reset, shire:U8=1, number:U3, enable:U1, vector:U32,
+  txr:U1, rxv:U1, rx:tl.Packet, halt:U1=0, resume:U1=0, stopOnReset:U1=0,
+  resetCause:U5=0,
+) -> (txv:U1@[], tx:tl.Packet@[], rxr:U1@[], retired:U1@[], exception:U1@[], fault:U1@[], halted:U1@[], dpc:U64@[]) {
+  wire loadReady:U3 = nil
+  wire writeReady:U2 = nil
+  wire dataValid:U1 = nil
+  wire response:mem.Response = nil
+  wire fetchReady:U1 = nil
+  wire fetched:U1 = nil
+  wire instruction:U256 = nil
+  wire fetchFault:U1 = nil
+  const rst = U1(reset) ^ 1
+  // Keep the sampled cause stable through the internal reset synchronizer.
+  reg reason:U5:[reset_pin=false] = nil
+  if reset { reason = resetCause }
+  const core = minion(resetCause=reason,
+    clk_i=clock, rst_c_ni=rst, rst_d_ni=rst, rst_w_ni=rst,
+    dft_i=(scanmode=0, scan_reset_n=1, sram_clk_override=0, ram_rei=0, ram_wei=0),
+    eco_i=0, ioshire_i=0, nsleepin_i=1, iso_enable_i=0,
+    chicken_bits_i=(rsv_1=0, rsv_0=0, min_frontend_clock_gate_disable=0,
+      min_dcache_clock_gate_disable=0, min_vputrans_clock_gate_disable=0,
+      min_vputima_clock_gate_disable=0, min_vpulane_clock_gate_disable=0, min_intpipe_clock_gate_disable=0),
+    l2_dcache_evict_req_ready_i=writeReady, l2_dcache_miss_req_ready_i=loadReady,
+    l2_dcache_resp_valid_i=dataValid, l2_dcache_resp_i=response,
+    icache_req_ready_i=fetchReady, icache_resp_valid_i=fetched, icache_resp_miss_i=0,
+    icache_resp_i=(data=instruction, page_fault=0, access_fault=fetchFault, cacheable=1, bus_err=0, ecc_err=0),
+    icache_fill_done_i=1, dc_ptw_req_ready_i=0, ptw_dc_resp_valid_i=0,
+    ptw_dc_resp_data_i=(canceled_req=0, access_fault=0, rsvd_for_hw=0, ppn=0, rsvd_for_sw=0,
+      d=0, a=0, g=0, u=0, x=0, w=0, r=0, v=0),
+    interrupts_i=(mieco=0, mtip=0, msip=0, meip=0, seip=0, fcc=0, ipi_with_pc=0, ipi_pc=0),
+    shire_id_i=shire, shire_min_id_i=number, enabled_i=enable, reset_vector_i=vector,
+    mprot_i=(enable_secure_memory=0, dram_size=0, disable_osbox_access=0, disable_pcie_access=0, io_access_mode=0),
+    vmspagesize_i=0, flb_neigh_resp_valid_i=0, flb_neigh_resp_data_i=0,
+    te_thread_sel_i=0, te_enable_i=1, apb_paddr_i=0, apb_penable_i=0, apb_psel_i=0, apb_pwdata_i=0, apb_pwrite_i=0,
+    debug_in_i=(halt=halt, resume=resume, resethalt=stopOnReset, ackhavereset=0),
+    minion_dbg_signals_mux_i=0, minion_dbg_sig_enable_i=0,
+    esr_features_i=(disable_lock_unlock=0, disable_multithreading=0, trap_on_u_scp=0,
+      trap_on_u_cacheops=0, trap_on_ml=0, trap_on_gfx=0),
+    esr_bypass_dcache_i=0, esr_shire_coop_mode_i=0, esr_minion_mem_override_i=0, pmu_read_data_i=0,
+  )
+  const port = mem.Memory(clock, reset, fetch=core.icache_req_valid_o, pc=core.icache_req_o.addr,
+    flush=core.icache_flush_data_o, loadValid=core.l2_dcache_miss_req_valid_o, load=core.l2_dcache_miss_req_o,
+    writeValid=core.l2_dcache_evict_req_valid_o, write=core.l2_dcache_evict_req_o,
+    dataReady=core.l2_dcache_resp_ready_o, txr, rxv, rx)
+  loadReady = port.loadReady
+  writeReady = port.writeReady
+  dataValid = port.dataValid
+  response = port.response
+  fetchReady = port.fetchReady
+  fetched = port.fetched
+  instruction = port.instruction
+  fetchFault = port.fetchFault
+  txv = port.txv
+  tx = port.tx
+  rxr = port.rxr
+  halted = core.debug_out_o.halted#[0]
+  dpc = if halted != 0 { core.debug_pc } else { 0 }
+  retired = core.trace_encoder_o.instr_valid
+  exception = core.trace_encoder_o.exception
+  fault = port.fault | core.dc_ptw_req_valid_o | core.flb_neigh_req_valid_o
+}

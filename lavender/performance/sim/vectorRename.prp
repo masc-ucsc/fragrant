@@ -1,0 +1,896 @@
+const vr  = import("../backend/pyrope/VecRename")
+const cfg = import("../common/pyrope/XSConfig")
+
+pub mod vectorRename(
+  clock:Clock,
+  reset:Reset,
+  first:U32,
+  second:U32,
+  owner:U4,
+  cut:U1,
+  retire:U1,
+  flush:U1,
+  slot:U4,
+) -> (a:U6@[], dst:U6@[], issue:U2@[], old:U6@[], space:U1@[], stall:U1@[], v1:U6@[], v2:U6@[]) {
+  comptime const c = cfg.small
+  const q = vr.VecRename<C=c>(
+    clock,
+    reset,
+    cut=(head=0, slot=3, valid=cut),
+    kind=0,
+    start=0,
+    owner,
+    retire,
+    flush,
+    vectors=(slots=((slot + 1)#[0..+4] << c.opBits) | slot, valid=(U1(second != 0) << 1) | U1(first != 0), xs=(second << 32) | first),
+  )
+  stall = q.stall
+  space = q.space
+  issue = (q.lanes[1].valid << 1) | q.lanes[0].valid
+  const chosen = if q.lanes[0].valid != 0 { q.lanes[0].tags } else { q.lanes[1].tags }
+  a   = chosen.a
+  old = chosen.prior
+  dst = chosen.dst
+  v1  = q.arch[1]
+  v2  = q.arch[2]
+}
+
+test vectorRename.recover {
+  mut d = vectorRename
+  d.cut = 0
+  tick 10 {
+    d.reset  = clock == 0
+    d.first  = if clock == 1 or clock == 5 { 0x021080d7 } else { 0 }
+    d.second = if clock == 1 { 0x02108157 } else { 0 }
+    d.slot   = 3
+    d.owner  = 3
+    d.retire = U1(clock == 4 or clock == 8)
+    d.flush  = U1(clock == 4)
+    step
+    if clock == 1 {
+      assert(d.stall == 1 and d.v1 == 1)
+    } elif clock == 2 {
+      assert(d.issue == 2 and d.a == 1 and d.dst == 32 and d.stall == 1)
+    } elif clock == 3 {
+      assert(d.issue == 1)
+      assert(d.a == 32)
+      assert(d.dst == 33)
+      assert(d.stall == 0)
+    } elif clock == 4 {
+      assert(d.issue == 0 and d.v1 == 32 and d.v2 == 2)
+    } elif clock == 6 {
+      assert(d.issue != 0 and d.a == 32 and d.old == 32 and d.dst == 33)
+    } elif clock == 9 {
+      assert(d.v1 == 33 and d.v2 == 2)
+    }
+  }
+}
+
+test vectorRename.recycle {
+  mut d = vectorRename
+  d.cut = 0
+  tick 82 {
+    d.reset  = clock == 0
+    d.first  = if clock%4 == 1 { 0x021080d7 } else { 0 }
+    d.second = 0
+    d.slot   = 3
+    d.owner  = 3
+    d.retire = U1(clock%4 == 0 and clock != 0)
+    d.flush  = 0
+    step
+    if clock%4 == 2 {
+      assert(d.issue != 0 and d.a == d.v1 and d.old == d.a and d.dst != d.a)
+    }
+    if clock == 68 {
+      assert(d.v1 == 1)
+    }
+  }
+}
+
+test vectorRename.redirect {
+  mut d = vectorRename
+  tick 7 {
+    d.reset  = clock == 0
+    d.first  = if clock == 1 { 0x021080d7 } else { 0 }
+    d.second = if clock == 1 { 0x02210157 } else { 0 }
+    d.slot   = 3
+    d.owner  = 3
+    d.cut    = U1(clock >= 2)
+    d.retire = U1(clock == 4)
+    d.flush  = U1(clock == 5)
+    step
+    if clock == 2 {
+      assert(d.issue == 2 and d.dst == 32)
+    }
+    if clock >= 4 {
+      assert(d.issue == 0 and d.v1 == 32 and d.v2 == 2)
+    }
+  }
+}
+
+test vectorRename.parallel {
+  mut d = vectorRename
+  tick 5 {
+    d.reset  = clock == 0
+    d.first  = if clock == 1 { 0x021080d7 } else { 0 }
+    d.second = if clock == 1 { 0x02210157 } else { 0 }
+    d.slot   = 3
+    d.owner  = 3
+    d.cut    = 0
+    d.retire = 0
+    d.flush  = 0
+    step
+    if clock == 2 {
+      assert(d.issue == 3)
+    }
+    if clock == 3 {
+      assert(d.issue == 0 and d.stall == 0 and d.v1 == 1 and d.v2 == 2)
+    }
+  }
+}
+
+const vector = import("../backend/pyrope/Vector.Vector")
+
+// Generate two-lane groups with a deliberately small set of source and
+// destination names. Use the same ops in a serial architectural reference.
+comb instruction(bits:U16) -> (x:U32) {
+  const vd   = bits#[0..+3]
+  const vs   = bits#[3..+3]
+  const vt   = bits#[6..+3]
+  const vm   = bits#[9] | U1(vd == 0)
+  const ctrl = match bits#[10..+3] {
+    == 0 { 0 }
+    == 1 { 3 }
+    == 2 { 11 << 3 }
+    == 3 { (23 << 3) | 3 }
+    == 4 { (24 << 3) | 3 }
+    == 5 { (4 << 3) | 1 }
+    == 6 { (24 << 3) | 1 }
+    else { (20 << 3) | 2 }
+  }
+  const fn   = ctrl >> 3
+  const src  = if fn == 20 or (vm != 0 and fn == 23) { 0 } else { vs }
+  const rhs  = if fn == 20 { 17 } elif ctrl#[0..+3] == 3 { bits#[11..+5] } else { vt }
+  x = (fn << 26) | (vm << 25) | (src << 20) | (rhs << 15) | (ctrl#[0..+3] << 12) | (vd << 7) | 0x57
+}
+
+pub mod vectorPair(clock:Clock, reset:Reset, phase:U5, seed:U32, keep:U3, wide:U1) -> (mismatch:U1@[]) {
+  comptime const C = cfg.small
+  reg pending:[6]U32 = nil
+  const first             = instruction(bits=seed#[0..+16])
+  const second            = instruction(bits=seed#[16..+16])
+  const send              = phase < 3
+  const commit            = phase >= 9 and phase < 15 and phase < 9 + keep
+  const scan              = phase >= 16 and phase < 24
+  const slot              = (phase - 9)#[0..+3]
+  const start             = phase == 31
+  const x                 = if start { 0xc1027057 } elif scan { 0x02006027 | (phase#[0..+3] << 7) } else { pending[slot%6] }
+  const active            = U1(commit or scan or start)
+  const batch:vr.Batch<C> = (
+    slots=(((phase#[0..+2] << 1) | 1) << C.opBits) | (phase#[0..+2] << 1),
+    valid=if send { 3 } else { 0 },
+    xs=(second.x << 32) | first.x,
+  )
+  const pair              = commit and wide != 0
+  const oddTail           = phase == 8 + keep
+  const count             = if !pair { 0 } elif phase#[0] == 0 { 2 } elif oddTail { 1 } else { 0 }
+  const spec              = vector<C=C, buffered=true>(
+    clock,
+    reset,
+    x,
+    active=if pair { 0 } else { active },
+    owner=slot,
+    cut=(head=slot & 6, slot=0, valid=0),
+    batch=count,
+    vectors=batch,
+    flush=U1(phase == 15),
+    a=0,
+    b=0,
+    faultByte=0,
+    fpEnabled=1,
+    memData=0,
+    memFault=0,
+    memReady=0,
+    setStart=0,
+    startValue=0,
+  )
+  const serial            = vector<C=C, buffered=true>(
+    clock,
+    reset,
+    x,
+    active,
+    a=0,
+    b=0,
+    faultByte=0,
+    fpEnabled=1,
+    memData=0,
+    memFault=0,
+    memReady=0,
+    setStart=0,
+    startValue=0,
+  )
+  reg priorFlags:U5 = nil
+  const mismatchPair = (count == 2 and (spec.readySlots#[0..+2] != 3 or spec.batchFlags != (serial.flags | priorFlags)))
+    or (count == 1 and (spec.readySlots#[0] == 0 or spec.batchFlags != serial.flags))
+  priorFlags = serial.flags
+  reg failed:U1 = nil
+  mismatch = failed
+  failed   = U1(
+    (
+      send and spec.space == 0
+    ) or (
+        (commit or start) and (serial.done == 0 or (if pair { mismatchPair } else { spec.done == 0 or spec.flags != serial.flags }))
+      ) or (scan and (spec.fragment.valid == 0 or serial.fragment.valid == 0 or spec.fragment.bits != serial.fragment.bits))
+  )
+  if send {
+    pending[(phase*2)%6]     = first.x
+    pending[(phase*2 + 1)%6] = second.x
+  }
+}
+
+test vectorPair.differential {
+  mut d         = vectorPair
+  mut state:U32 = 0x73ab9102
+  mut keep:U3   = 0
+  d.wide = 0
+  tick 6146 {
+    d.reset = clock == 0
+    d.phase = if clock < 2 { 31 } else { (clock - 2)%24 }
+    if d.phase == 0 {
+      keep = state#[0..+3]
+    }
+    d.keep = keep
+    d.seed = state
+    state  ^= (state << 13)#[0..+32]
+    state  ^= state >> 17
+    state  ^= (state << 5)#[0..+32]
+    step
+    if clock > 0 {
+      assert(d.mismatch == 0)
+    }
+  }
+}
+
+test vectorPair.batch {
+  mut d         = vectorPair
+  mut state:U32 = 0x73ab9102
+  mut keep:U3   = 0
+  d.wide = 1
+  tick 6146 {
+    d.reset = clock == 0
+    d.phase = if clock < 2 { 31 } else { (clock - 2)%24 }
+    if d.phase == 0 {
+      keep = state#[0..+3]
+    }
+    d.keep = keep
+    d.seed = state
+    state  ^= (state << 13)#[0..+32]
+    state  ^= state >> 17
+    state  ^= (state << 5)#[0..+32]
+    step
+    if clock > 0 {
+      assert(d.mismatch == 0)
+    }
+  }
+}
+
+// An LMUL2 move feeds both registers of the following add. The low
+// add must bypass while the high move is still occupying VFEX0.
+pub mod vectorOverlap(
+  clock:Clock,
+  reset:Reset,
+  send:U1,
+  batch:U2,
+  flush:U1,
+  trim:U1=0,
+  retry:U1=0,
+  mixed:U1=0,
+  operation:U6=0,
+) -> (high:U6@[], low:U6@[], overlap:U1@[], ready:U2@[], result:U6@[]) {
+  comptime const c = cfg.small
+  const q = vr.VecRename<C=c>(
+    clock,
+    reset,
+    kind=1,
+    start=0,
+    owner=0,
+    retire=0,
+    flush,
+    batch,
+    truncate=trim,
+    cut=(head=0, slot=if trim != 0 { 1 } else { 0 }, valid=trim),
+    vectors=(
+      slots=if retry != 0 { 2 } else { (if mixed != 0 { 2 } else { 1 }) << c.opBits },
+      valid=if send != 0 { 3 } elif retry != 0 { 1 } else { 0 },
+      xs=if retry != 0 { 0x02840557 } else { (operation << 58) | (0x02840557 << 32) | 0x5e01b457 },
+    ),
+  )
+  low    = q.arch[8]
+  high   = q.arch[9]
+  result = q.arch[10]
+  ready  = q.readySlots#[0..+2]
+  const a = q.lanes[0]
+  const b = q.lanes[1]
+  overlap = U1(a.valid != 0 and a.slot == 0 and a.part == 1 and b.valid != 0 and b.slot == 1 and b.part == 0 and b.tags.a == 32 and b.tags.b == 32)
+}
+
+test vectorOverlap.rollback {
+  mut d = vectorOverlap
+  tick 9 {
+    d.reset = clock == 0
+    d.send  = U1(clock == 1)
+    d.batch = U1(clock == 6)
+    d.flush = U1(clock == 6)
+    step
+    if clock == 3 {
+      assert(d.overlap != 0)
+    }
+    if clock == 5 {
+      assert(d.ready == 3)
+    }
+    if clock >= 6 {
+      assert(d.low == 32 and d.high == 33 and d.result == 10)
+    }
+  }
+}
+
+test vectorOverlap.recycle {
+  mut d = vectorOverlap
+  tick 514 {
+    d.reset = clock == 0
+    d.send  = U1(clock%8 == 1)
+    d.batch = if clock%8 == 6 { 2 } else { 0 }
+    d.flush = 0
+    step
+    if clock%8 == 5 {
+      assert(d.ready == 3)
+      assert(d.low != d.high and d.low != d.result and d.high != d.result)
+    }
+  }
+}
+
+// Two physical results, one destination-free VSETIVLI and four results.
+// Publish the setup in the same prefix as the move. A simultaneous
+// redirect must retain that prefix and discard all four younger tags.
+pub mod vectorMixed(clock:Clock, reset:Reset, phase:U4, cancel:U1) -> (installed:U1@[], issued:U4@[], prior:U6@[], tailTag:U6@[], wrong:U1@[]) {
+  comptime const c = cfg.small
+  const batch = if phase == 12 { 2 } elif phase == 14 and cancel == 0 { 1 } else { 0 }
+  const q     = vr.VecRename<C=c>(
+    clock,
+    reset,
+    kind=0x19,
+    start=0,
+    owner=0,
+    retire=0,
+    flush=cancel & U1(phase == 12),
+    batch,
+    full=1,
+    nonempty=1,
+    vectors=(
+      slots=if phase == 1 { 1 << c.opBits } else { 2 },
+      valid=if phase == 1 { 3 } elif phase == 2 { 1 } else { 0 },
+      xs=if phase == 1 { (0xc1a47057 << 32) | 0x5e01b457 } else { 0x02880457 },
+    ),
+  )
+  reg seen:U4:[reset_pin=reset]      = 0
+  reg published:U1:[reset_pin=reset] = 0
+  mut parts = seen
+  wrong = 0
+  for i in 0..<c.vecLanes {
+    const lane = q.lanes[i]
+    if lane.valid != 0 and lane.slot == 2 {
+      wrong               |= U1(lane.shape != 0x1a or lane.configured == 0 or lane.part >= 4 or parts#[lane.part%4] != 0)
+      parts#[lane.part%4] = 1
+    }
+  }
+  issued    = seen
+  seen      = parts
+  installed = published
+  published = q.installed & U1(q.newType == 0x1a)
+  prior     = q.arch[8]
+  tailTag   = q.arch[11]
+}
+
+test vectorMixed.precise {
+  mut d = vectorMixed
+  tick 32 {
+    d.phase  = clock%16
+    d.reset  = d.phase == 0
+    d.cancel = clock#[4]
+    step
+    if d.phase > 0 {
+      assert(d.wrong == 0)
+      assert(d.installed == U1(d.phase == 12))
+    }
+    if d.phase == 11 {
+      assert(d.issued == 15)
+    }
+    if d.phase == 12 {
+      assert(d.prior == 32 and d.tailTag == 11)
+    }
+    if d.phase == 15 {
+      assert(d.prior == (if d.cancel != 0 { 32 } else { 34 }))
+      assert(d.tailTag == (if d.cancel != 0 { 11 } else { 37 }))
+    }
+  }
+}
+
+// Rename an LMUL2 move to v8 and v9, change to LMUL4 and read a
+// store before the move commits. v10 and v11 retain their old tags.
+pub mod storeSources(clock:Clock, reset:Reset, phase:U4, cancel:U1, x:U32) -> (ready:U8@[], tags:U24@[]) {
+  comptime const c = cfg.small
+  const q = vr.VecRename<C=c>(
+    clock,
+    reset,
+    kind=0x19,
+    start=0,
+    full=1,
+    nonempty=1,
+    owner=0,
+    retire=0,
+    cut=(head=0, slot=1, valid=cancel),
+    flush=U1(phase == 10),
+    vectors=(
+      slots=if phase == 1 { 1 << c.opBits } else { 2 },
+      valid=if phase == 1 { 3 } elif phase == 2 { 1 } else { 0 },
+      xs=if phase == 1 { (0xc1a47057 << 32) | 0x5e01b457 } else { x },
+    ),
+  )
+  ready = q.storeReady
+  for i in 0..<4 {
+    tags#[i*6..+6] = q.storeTags[i]
+  }
+}
+test storeSources.speculation {
+  mut d       = storeSources
+  mut partial = false
+  tick 48 {
+    d.reset  = clock%16 == 0
+    d.phase  = clock%16
+    d.cancel = U1(clock == 8)
+    d.x      = if clock < 16 { 0x02047427 } elif clock < 32 { 0x00047427 } else { 0x020474a7 }
+    step
+    if clock == 8 or clock >= 10 {
+      assert(d.ready == 0)
+    } elif d.ready != 0 {
+      assert(d.tags#[0..+6] == 32 and d.tags#[6..+6] == 33)
+      assert(d.tags#[12..+6] == 10 and d.tags#[18..+6] == 11)
+      partial = partial or d.ready == 13
+    }
+    if clock == 7 {
+      assert(d.ready == 15 and partial)
+    }
+  }
+}
+
+test vectorOverlap.trim {
+  mut d = vectorOverlap
+  tick 14 {
+    d.reset = clock == 0
+    d.send  = U1(clock == 1)
+    d.mixed = 1
+    d.trim  = U1(clock == 3)
+    d.retry = U1(clock == 5)
+    d.flush = 0
+    d.batch = U1(clock == 6 or clock == 11)
+    step
+    if clock == 5 {
+      assert(d.ready == 1)
+    }
+    if clock >= 6 {
+      assert(d.low == 32 and d.high == 33)
+      assert(d.result == if clock >= 11 { 34 } else { 10 })
+    }
+  }
+}
+
+// All four min/max encodings consume both parts of the previous move.
+// A redirect between groups must reclaim the younger physical tags.
+test vectorOverlap.extrema {
+  mut d = vectorOverlap
+  tick 32 {
+    const cycle = clock%8
+    d.reset     = cycle == 0
+    d.operation = 4 + clock/8
+    d.send      = U1(cycle == 1)
+    d.batch     = U1(cycle == 6)
+    d.flush     = U1(cycle == 6)
+    step
+    if cycle == 3 {
+      assert(d.overlap != 0)
+    }
+    if cycle == 5 {
+      assert(d.ready == 3)
+    }
+    if cycle == 7 {
+      assert(d.low == 32 and d.high == 33 and d.result == 10)
+    }
+  }
+}
+
+const line = import("../cache/pyrope/Line")
+const load = import("../mem/pyrope/VectorLoad.VectorLoad")
+
+// VLE32 v1 -> VADD v2,v1,v1 -> VSE32 v2. The first prediction
+// misses and carries poison data. Only the second attempt may issue.
+pub mod vfBypass(
+  clock:Clock,
+  reset:Reset,
+  phase:U5,
+  split:U1=0,
+  short:U1=0,
+  grouped:U1=0,
+  fp:U1=0,
+  stream:U1=0,
+  wider:U1=0,
+) -> (canceled:U1@[], data:U128@[], done:U1@[], flags:U5@[], predicted:U1@[], saved:U128@[]) {
+  comptime const C = cfg.small
+  const ld:U32  = if grouped != 0 { 0x02006107 } else { 0x02006087 }
+  const add:U32 = if wider != 0 { 0xc610a157 } elif fp != 0 { 0x12211257 } elif grouped != 0 { 0x02210257 } else { 0x02108157 }
+  const finish  = if stream != 0 { 11 } elif split != 0 or grouped != 0 { 14 } else { 10 }
+  wire ahead:U3               = nil
+  wire addr:U64               = nil
+  wire fragment:line.Fragment = nil
+  mut scalar:[C.loads]line.Read      = nil
+  mut reply:[C.loads]line.Reply      = nil
+  mut wake:[C.l2Banks + 1]line.Query = nil
+  mut release:[2]line.Query          = nil
+  for i in 0..<C.loads {
+    scalar[i] = (address=0, age=0, covered=0, size=0, valid=0)
+    reply[i]  = (
+      bad=0,
+      data=if phase < 8 {
+        0xdeadbeef
+      } elif grouped != 0 and phase >= (if stream != 0 { 10 } else { 11 }) {
+        if i == 0 and fp != 0 { 0x000000067f800001 } elif i == 0 { 0x0000000600000005 } else { 0x0000000800000007 }
+      } elif split != 0 {
+        if i == 0 { 0x0000000400000003 } else { 0x0000000200000001 }
+      } elif i == 0 {
+        0x0000000200000001
+      } else {
+        0x0000000400000003
+      },
+      ready=U1(phase >= 8),
+    )
+  }
+  for j in 0..<2 {
+    wake[j]    = line.idle
+    release[j] = line.idle
+  }
+  const response = load<C>(
+    nextLoad=ahead,
+    clock,
+    reset,
+    fragment,
+    scalar,
+    release,
+    wake,
+    result=reply,
+    scalarLookup=scalar,
+    covered=scalar,
+    owner=0,
+    flush=0,
+    handled=0,
+    inject=0,
+    store=0,
+    valid=U1(phase >= 4 and phase <= finish),
+    ahead=(address=0, mask=0, packed=0, size=0, slot=0, valid=0),
+    mem=(address=addr, command=0, compare=0, data=0, size=2, store=0),
+  )
+  const q        = vector<C=C, buffered=true>(
+    clock,
+    reset,
+    owner=if phase <= finish { 0 } else { 1 },
+    active=U1(phase == 1 or (phase >= 3 and phase <= finish) or phase == 18 or phase == 20 or ((grouped != 0 or wider != 0) and phase == 21)),
+    x=if phase == 1 { if grouped != 0 { 0xc1147057 } elif short != 0 { 0xc1017057 } else { 0xc1027057 } }
+      elif phase == 18 { add }
+      elif phase >= 20 { if wider != 0 { 0x02007127 } elif grouped != 0 { 0x02006227 } else { 0x02006127 } }
+      else { ld },
+    vectors=(slots=1 << C.opBits, valid=if phase == 2 { 3 } else { 0 }, xs=(add << 32) | ld),
+    a=if split != 0 and phase <= finish { 56 } else { 0 },
+    b=0,
+    fpEnabled=1,
+    faultByte=0,
+    setStart=0,
+    startValue=0,
+    loadNotice=response.notice,
+    memData=response.data,
+    memFault=0,
+    memReady=response.ready | U1(phase >= 20),
+  )
+  reg captured:U128               = nil
+  reg status:U5:[reset_pin=reset] = 0
+  flags    = status
+  status   = q.flags
+  saved    = captured
+  captured = q.fragment.bits
+  ahead    = if stream != 0 { q.nextLoad } else { 0 }
+  addr     = q.address
+  fragment = q.fragment
+  reg previous:U1:[reset_pin=reset] = 0
+  reg failed:U1:[reset_pin=reset]   = 0
+  reg progress:U1:[reset_pin=reset] = 0
+  predicted = previous
+  canceled  = failed
+  done      = progress
+  previous  = q.loadPredicted
+  failed    = q.loadCanceled
+  progress  = q.done
+  data      = q.fragment.bits
+}
+test vfBypass.retry {
+  mut d = vfBypass
+  tick 22 {
+    d.reset = clock == 0
+    d.phase = clock
+    step
+    if clock == 6 or clock == 9 {
+      assert(d.predicted == 1)
+    }
+    if clock == 7 {
+      assert(d.canceled == 1)
+    }
+    if clock == 10 or clock == 18 {
+      assert(d.done == 1)
+    }
+    if clock == 20 {
+      assert(d.data == 0x00000008000000060000000400000002)
+    }
+  }
+}
+
+// An eight-byte suffix on the next cache line completes the register.
+// The first half (including its retry) must never wake the add.
+test vfBypass.splitLine {
+  mut d = vfBypass
+  tick 22 {
+    d.reset = clock == 0
+    d.phase = clock
+    d.split = 1
+    d.short = 0
+    step
+    if clock > 0 {
+      assert(d.predicted == U1(clock == 13))
+      assert(d.canceled == 0)
+    }
+    if clock == 14 or clock == 18 {
+      assert(d.done != 0)
+    }
+    if clock == 20 {
+      assert(d.data == 0x00000008000000060000000400000002)
+    }
+  }
+}
+test vfBypass.shortVL {
+  mut d = vfBypass
+  tick 22 {
+    d.reset = clock == 0
+    d.phase = clock
+    d.split = 0
+    d.short = 1
+    step
+    if clock == 6 or clock == 9 {
+      assert(d.predicted != 0)
+    }
+    if clock == 7 {
+      assert(d.canceled != 0)
+    }
+    if clock == 10 or clock == 18 {
+      assert(d.done != 0)
+    }
+    if clock == 20 {
+      assert(d.data == 0x0000000400000002)
+    }
+  }
+}
+
+// A retry of the low register cannot release the high register.
+// Both consumers use the same producer on VS1 and VS2.
+test vfBypass.group {
+  mut d = vfBypass
+  tick 22 {
+    d.reset   = clock == 0
+    d.grouped = 1
+    d.phase   = clock
+    d.short   = 0
+    d.split   = 0
+    step
+    if clock > 0 {
+      assert(d.predicted == U1(clock == 6 or clock == 9 or clock == 13))
+      assert(d.canceled == U1(clock == 7))
+    }
+    if clock == 10 {
+      assert(d.done == 0)
+    }
+    if clock == 14 or clock == 18 or clock == 21 {
+      assert(d.done != 0)
+    }
+    if clock == 20 {
+      assert(d.saved == 0x00000008000000060000000400000002)
+    }
+    if clock == 21 {
+      assert(d.saved == 0x000000100000000e0000000c0000000a)
+    }
+  }
+}
+
+// Only the high register contains a signaling NaN. Its invalid flag
+// must survive the two independent issue cycles and publish once.
+test vfBypass.groupFloat {
+  mut d = vfBypass
+  tick 22 {
+    d.reset   = clock == 0
+    d.phase   = clock
+    d.grouped = 1
+    d.fp      = 1
+    step
+    if clock > 0 {
+      assert(d.predicted == U1(clock == 6 or clock == 9 or clock == 13))
+      assert(d.canceled == U1(clock == 7))
+      assert(d.flags == if clock == 18 { 16 } else { 0 })
+    }
+    if clock == 20 {
+      assert(d.saved == 0x00000004000000030000000200000001)
+    }
+    if clock == 21 {
+      assert(d.saved == 0x0000000800000007000000067fc00000)
+    }
+  }
+}
+
+// VLSEG2E32 interleaves v2 and v3. The dependent VADD must wait
+// for both fields, even when the last element of v2 was a hit.
+pub mod segmentForward(clock:Clock, reset:Reset, phase:U5) -> (data:U128@[], done:U1@[], predicted:U1@[]) {
+  comptime const C = cfg.small
+  const ld:U32  = 0x22006107
+  const add:U32 = 0x02218257
+  const loading = phase >= 3 and phase <= 18
+  const vec     = vector<C=C, buffered=true>(
+    clock,
+    reset,
+    owner=U1(phase > 18),
+    active=U1(phase == 1 or loading or phase == 23 or phase == 25),
+    x=if phase == 1 { 0xc1027057 } elif phase == 23 { add } elif phase == 25 { 0x02006227 } else { ld },
+    vectors=(slots=1 << C.opBits, valid=if phase == 2 { 3 } else { 0 }, xs=(add << 32) | ld),
+    a=0,
+    b=0,
+    fpEnabled=1,
+    faultByte=0,
+    setStart=0,
+    startValue=0,
+    loadNotice=U1(loading and phase#[0] != 0),
+    memReady=U1((loading and phase#[0] == 0) or phase == 25),
+    memFault=0,
+    memData=phase,
+  )
+  reg issued:U1:[reset_pin=reset]  = 0
+  reg retired:U1:[reset_pin=reset] = 0
+  reg bits:U128                    = nil
+  predicted = issued
+  done      = retired
+  data      = bits
+  issued    = vec.loadPredicted
+  retired   = vec.done
+  bits      = vec.fragment.bits
+}
+
+test segmentForward.twoFields {
+  mut d = segmentForward
+  tick 26 {
+    d.phase = clock
+    d.reset = clock == 0
+    step
+    if clock > 0 {
+      assert(d.predicted == U1(clock == 17))
+      assert(d.done == U1(clock == 1 or clock == 18 or clock == 23 or clock == 25))
+    }
+    if clock == 25 {
+      assert(d.data == 0x000000220000001a000000120000000a)
+    }
+  }
+}
+
+// Simultaneous S3 bypass and S2 prediction must use distinct tags.
+// The first miss cancels its dependent without losing the second row.
+test vfBypass.stream {
+  mut d = vfBypass
+  tick 22 {
+    d.reset   = clock == 0
+    d.grouped = 1
+    d.stream  = 1
+    d.phase   = clock
+    d.short   = 0
+    d.split   = 0
+    step
+    if clock > 0 {
+      assert(d.predicted == U1(clock == 6 or clock == 9 or clock == 10))
+      assert(d.canceled == U1(clock == 7))
+    }
+    if clock == 10 {
+      assert(d.done == 0)
+    }
+    if clock == 11 or clock == 18 or clock == 21 {
+      assert(d.done != 0)
+    }
+    if clock == 20 {
+      assert(d.saved == 0x00000008000000060000000400000002)
+    }
+    if clock == 21 {
+      assert(d.saved == 0x000000100000000e0000000c0000000a)
+    }
+  }
+}
+
+// The two renamed VWADD halves share both input tags. A canceled
+// first attempt must leave both halves waiting for the replay.
+test vfBypass.widen {
+  mut d = vfBypass
+  tick 22 {
+    d.reset = clock == 0
+    d.phase = clock
+    d.wider = 1
+    step
+    if clock == 6 or clock == 9 {
+      assert(d.predicted == 1)
+    }
+    if clock == 7 {
+      assert(d.canceled == 1)
+    }
+    if clock == 10 or clock == 18 {
+      assert(d.done == 1)
+    }
+    if clock == 20 {
+      assert(d.saved == ((4 << 64) | 2))
+    }
+    if clock == 21 {
+      assert(d.saved == ((8 << 64) | 6))
+    }
+  }
+}
+
+// VLE32 v1 and VWADD v2,v1,v1 arrive in one packet. S2 announces
+// v1 while its two consumers are being inserted. Record edge values
+// so the checks see the grant before the issue slots are recycled.
+pub mod enqueueWake(clock:Clock, reset:Reset, phase:U4, miss:U1) -> (bypass:U8@[], canceled:U1@[], issue:U2@[], predicted:U1@[]) {
+  comptime const c = cfg.small
+  const retry = miss != 0 and phase == 6
+  const q     = vr.VecRename<C=c>(
+    clock,
+    reset,
+    kind=16,
+    start=0,
+    owner=0,
+    retire=0,
+    flush=0,
+    full=1,
+    nonempty=1,
+    loadRow=1,
+    loadNotice=U1(phase == 3 or retry),
+    loadHit=U1((phase == 4 and miss == 0) or (phase == 7 and miss != 0)),
+    vectors=(slots=1 << c.opBits, valid=if phase == 1 { 3 } else { 0 }, xs=(0xc610a157 << 32) | 0x02006087),
+  )
+  reg sample:U12:[reset_pin=reset] = 0
+  predicted = sample#[0]
+  canceled  = sample#[1]
+  issue     = sample#[2..+2]
+  bypass    = sample#[4..+8]
+  sample    = q.predicted | (q.revoked << 1) | (q.lanes[0].valid << 2) | (q.lanes[1].valid << 3) | (q.bypass << 4)
+}
+test enqueueWake.hitAndRetry {
+  mut d = enqueueWake
+  tick 20 {
+    const p = clock%10
+    d.reset = p == 0
+    d.phase = p
+    d.miss  = U1(clock >= 10)
+    step
+    if p != 0 {
+      assert(d.predicted == U1(p == 3 or clock == 16))
+      assert(d.canceled == U1(clock == 14))
+      assert(d.issue == if clock == 4 or clock == 17 { 3 } else { 0 })
+      if d.issue != 0 {
+        assert(d.bypass == 0x33)
+      }
+    }
+  }
+}

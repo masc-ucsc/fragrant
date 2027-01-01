@@ -1,0 +1,90 @@
+const tx   = import("ChiRequest.TXREQ")
+const chi  = import("ChiLink.Link")
+const cfg  = import("../../common/pyrope/XSConfig")
+const arb  = import("LlcRequestBuffer")
+const path = import("LlcReadPath")
+
+// RequestBuffer reserves a slot through chosenQ until S1 accepts it.
+// MSHRs own the request address and L1 destinations, so only IDs move.
+pub mod buffer<C>(clock:Clock, id:path.Id<C>, put:U1, reset:Reset, take:U1) -> (empty:U1@[], out:path.Id<C>@[], room:U1@[], valid:U1@[]) {
+  comptime const n = C.l2Buffer
+  reg live:Unsigned(bits=n):[reset_pin=reset]   = 0
+  reg chosen:Unsigned(bits=n):[reset_pin=reset] = 0
+  const advance = take | U1(chosen == 0)
+  const next    = arb.choose<n>(clock, reset, valid=live, accept=advance)
+  const free    = (~live)#[0..<n]
+  const insert  = if put != 0 { free & (-free)#[0..<n] } else { 0 }
+  mut item:path.Id<C> = 0
+  for i in 0..<n {
+    reg slot:path.Id<C> = nil
+    if chosen#[i] != 0 {
+      item = slot
+    }
+    if insert#[i] != 0 {
+      slot = id
+    }
+  }
+  out   = item
+  room  = U1(free != 0)
+  empty = U1(live == 0)
+  valid = U1(chosen != 0)
+  live  = (live | insert) & ~(if take != 0 { chosen } else { 0 })
+  if advance != 0 {
+    // The retiring entry participates in this arbitration. A duplicate
+    // winner is canceled in chosenQ when its slot loses readiness.
+    chosen = next.grant & ~(if take != 0 { chosen } else { 0 })
+  }
+}
+
+// A slice queues misses behind its TXREQ port. Two additional inputs
+// on the CHI arbiter are reserved for MMIO and stash prefetch.
+pub mod transmit<C>(
+  accept:U1,
+  clock:Clock,
+  ids:[C.l2Banks]path.Id<C>,
+  request:Unsigned(bits=C.l2Banks),
+  reset:Reset,
+) -> (data:[C.l2Banks]path.Id<C>@[], sent:Unsigned(bits=C.l2Banks)@[]) {
+  comptime const n = C.l2Banks
+  wire grant:Unsigned(bits=n) = nil
+  comptime const d = C.chiStages
+  reg link:[d]Unsigned(bits=n):[reset_pin=reset] = 0
+  reg tags:[d]path.Id<C>                         = nil
+  const rx = link[d - 1]
+  // Return the credit on ingress to the RX queue. Its two local
+  // forwarding stages overlap registered LCRDV and TX sampling.
+  comptime const ingress = if d > 2 { d - 3 } else { 0 }
+  const credits = chi<Credits=C.chiCredits>(clock, reset, consume=U1(grant != 0), retire=U1(link[ingress] != 0))
+  const ready   = accept & credits.ready
+  sent = rx
+  mut tag:path.Id<C>          = 0
+  mut offers:Unsigned(bits=n) = 0
+  for i in 0..<n {
+    // Register S3 directory misses before the non-flowing queue.
+    // Each request owns a unique MSHR until the final grant.
+    reg valid:U1:[reset_pin=reset] = 0
+    reg slot:path.Id<C>            = nil
+    const port = tx<C>(clock, reset, id=slot, offer=valid, take=grant#[i], valid=1)
+    offers#[i] = port.present
+    data[i]    = tags[d - 1]
+    if grant#[i] != 0 {
+      tag = port.out
+    }
+    if port.ready != 0 or valid == 0 {
+      valid = request#[i]
+      slot  = ids[i]
+    }
+  }
+  const pick = arb.choose<(n + 2)>(clock, reset, valid=offers, accept=ready)
+  grant = if ready != 0 { pick.grant#[0..<n] } else { 0 }
+  for k in 0..<d {
+    comptime const j = d - 1 - k
+    if j == 0 {
+      link[j] = grant
+      tags[j] = tag
+    } else {
+      link[j] = link[j - 1]
+      tags[j] = tags[j - 1]
+    }
+  }
+}

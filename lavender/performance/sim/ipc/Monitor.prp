@@ -1,0 +1,88 @@
+const cfg    = import("../../common/pyrope/XSConfig")
+const system = import("../../core/pyrope/WideSystem.WideSystem")
+
+// Both external interfaces stay enabled. Capture edge inputs so a branch
+// recovery on the next cycle cannot change the PCs behind a retire count.
+pub mod Monitor(
+  clock:Clock,
+  load:U1,
+  reset:Reset,
+  run:U1,
+  slot:U14,
+  word:U64,
+) -> (cause:U64@[], count:U7@[], dest:U320@[], flags:U153@[], pcs:U4096@[], readback:U64@[], trap:U1@[], trapPC:U64@[], values:U4096@[]) {
+  const C    = cfg.standard
+  const core = system<C=C, words=16384>(clock, reset, run, load, slot, word, fetchEnable=1, dataEnable=1, probe=0, probeKey=0, injectFault=0)
+  const e    = core.events
+  reg n:U7         = nil
+  reg rd:U320      = nil
+  reg result:U4096 = nil
+  reg paths:U4096  = nil
+  reg exception:U1 = nil
+  reg faultPC:U64  = nil
+  reg reason:U64   = nil
+  reg events:U153  = nil
+  dest      = rd
+  values    = result
+  rd        = core.dest
+  result    = core.values
+  count     = n
+  pcs       = paths
+  trap      = exception
+  trapPC    = faultPC
+  faultPC   = core.pc
+  cause     = reason
+  flags     = events
+  n         = core.retired
+  paths     = core.pcs
+  exception = core.trap
+  reason    = core.cause
+  events    = e.iMiss
+    | (e.dMiss << 1)
+    | (e.l2Miss << 2)
+    | (e.l2Hit << 3)
+    | (e.iFill << 4)
+    | (e.dFill << 5)
+    | (e.bankConflict << 6)
+    | (e.sliceConflict << 7)
+    | (core.flush << 8)
+    | (core.lsq.replay << 9)
+    | (core.lsq.forwarded << 10)
+    | (e.prefetch << 11)
+    | (core.vectorFull << 12)
+    | (core.vectorPartial << 13)
+    | (core.vectorRead << 14)
+    | (core.prediction << 15)
+    | (core.stages << 24)
+    | (core.lsq.issued << 32)
+    | (core.lsq.retry << 33)
+    | (core.lsq.blocked << 34)
+    | (core.lsq.violation << 35)
+    | (e.merged << 36)
+    | (core.vectorIssue << 37)
+    | (core.vectorRetry << 38)
+    | (core.vectorConflict << 39)
+    | (core.storeAccepted << 40)
+    | (core.vectorChecked << 41)
+    | (core.vectorMask << 42)
+    | (e.iLine#[0..+11] << 58)
+    | (e.dLine#[0..+11] << 69)
+    | (core.lsq.predicted << 144)
+    | (core.lsq.canceled << 145)
+    | (core.lsq.rejected << 146)
+    | (core.lsq.baseCancel << 147)
+    | (core.lsq.addrCancel << 148)
+    | (core.lsq.dataCancel << 149)
+    | (core.lsq.fpPredicted << 150)
+    | (core.lsq.fpCanceled << 151)
+    | (core.lsq.tlbRetry << 152)
+    | (core.provisional << 143)
+    | (e.wbState << 128)
+    | (e.wbKey#[0..+11] << 132)
+  for i in 0..<C.l2Banks {
+    const h = core.l2Hints[i]
+    comptime const pos = 80 + 12*i
+    events#[pos..+12] = (h.key#[0..+11] << 1) | h.valid
+  }
+  readback = core.readback
+}

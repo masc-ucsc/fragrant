@@ -1,0 +1,100 @@
+const dm = import("Debug")
+
+// Oversample the four JTAG pins in the always-on domain. Hold each TCK
+// half-cycle for at least four service clocks. TDO changes on falling TCK.
+pub mod Jtag<idcode=0x00001001>(
+  clock:Clock, reset:Reset, enable:U1, tck:U1, tms:U1, tdi:U1,
+  accepted:U1, response:dm.Response,
+) -> (tdo:U1@[], drive:U1@[], claim:U1@[], request:dm.Request@[], ready:U1@[]) {
+  reg ck:U3:[ordering="old"] = 0
+  reg ms:U2:[ordering="old"] = 3
+  reg di:U2:[ordering="old"] = 0
+  ck = ((ck << 1) | tck)#[0..+3]
+  ms = ((ms << 1) | tms)#[0..+2]
+  di = ((di << 1) | tdi)#[0..+2]
+  const rise = ck#[1..+2] == 1
+  const fall = ck#[1..+2] == 2
+  // reset, idle, then DR select/capture/shift/exit1/pause/exit2/update,
+  // followed by the seven corresponding IR states.
+  const low:[16]U4  = (1,1,3,4,4,6,6,4,1,10,11,11,13,13,11,1)
+  const high:[16]U4 = (0,2,9,5,5,8,7,8,2,0,12,12,15,14,15,2)
+  reg state:U4:[ordering="old"] = 0
+  reg ir:U5:[ordering="old"] = 1
+  reg scan:U41:[ordering="old"] = 0
+  reg bitOut:U1 = 0
+  reg outputEnable:U1 = 0
+  reg owner:U1 = 0
+  reg pending:dm.Request:[ordering="old"] = dm.idle
+  reg waiting:U1:[ordering="old"] = 0
+  reg sticky:U2:[ordering="old"] = 0
+  reg result:U32:[ordering="old"] = 0
+  reg lastAddr:U7 = 0
+  const busy = pending.op != 0 or waiting != 0
+  tdo = bitOut & enable
+  drive = outputEnable & enable
+  claim = owner & enable
+  request = pending
+  ready = 1
+  if pending.op != 0 and accepted != 0 {
+    pending = dm.idle
+    waiting = 1
+  }
+  if response.valid != 0 and waiting != 0 {
+    result = response.data
+    waiting = 0
+    if response.failed != 0 { sticky = 2 }
+  }
+  if enable == 0 {
+    state = 0
+    owner = 0
+    ir = 1
+    pending = dm.idle
+    waiting = 0
+    sticky = 0
+    outputEnable = 0
+    result = 0
+    scan = 0
+    bitOut = 0
+  } elif rise {
+    const advance = if ms#[1] != 0 { high[state] } else { low[state] }
+    state = advance
+    if advance == 0 {
+      ir = 1
+      owner = 0
+      pending = dm.idle
+      waiting = 0
+      sticky = 0
+    } elif state == 10 {
+      scan = 1
+    } elif state == 11 {
+      scan = (di#[1] << 4) | scan#[1..+4]
+    } elif state == 15 {
+      ir = scan#[0..+5]
+      if scan#[0..+5] == 0x11 { owner = 1 }
+    } elif state == 3 {
+      if ir == 1 { scan = idcode }
+      elif ir == 0x10 { scan = (2 << 12) | (sticky << 10) | (7 << 4) | 1 }
+      elif ir == 0x11 {
+        scan = (lastAddr << 34) | (result << 2) | (if busy { 3 } else { sticky })
+        if busy { sticky = 3 }
+      } else { scan = 0 }
+    } elif state == 4 {
+      if ir == 0x11 { scan = (di#[1] << 40) | (scan >> 1) }
+      elif ir == 1 or ir == 0x10 { scan = (di#[1] << 31) | scan#[1..+31] }
+      else { scan = di#[1] }
+    } elif state == 8 {
+      if ir == 0x10 and scan#[16..+2] != 0 {
+        sticky = 0
+      } elif ir == 0x11 and scan#[0..+2] != 0 and sticky == 0 {
+        if busy { sticky = 3 }
+        else {
+          pending = (address=scan#[34..+7], data=scan#[2..+32], op=scan#[0..+2])
+          lastAddr = scan#[34..+7]
+        }
+      }
+    }
+  } elif fall {
+    bitOut = scan#[0]
+    outputEnable = U1(state == 4 or state == 11)
+  }
+}

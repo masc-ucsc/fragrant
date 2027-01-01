@@ -1,0 +1,143 @@
+const rowArray = import("DCacheDataArray.DCacheDataArray")
+const defaultConfig = import("RocketConfig.selected")
+
+// A way reads its tag and data in parallel, with one cycle of SRAM latency.
+mod way<C>(clk:Clock, read:U1, vaddr:U32, paddr:U32, fillAddr:U32, fillIndex:U32, beat:Unsigned(bits=std.clog2(C.icacheBlockBytes/(C.dLen/8))), fill:U1, last:U1, invalidated:U1, error:U1, wdata:Unsigned(bits=C.dLen)) -> (data:Unsigned(bits=C.dLen)@[], fault:U1@[], hit:U1@[]) {
+  comptime const sets = C.icacheSets
+  comptime const indexEnd = std.clog2(C.icacheBlockBytes*sets)
+  comptime const tagStart = if C.useVM and indexEnd > 12 { 12 } else { indexEnd }
+  comptime const tagBits = 32 - tagStart
+  reg tags:[sets]Unsigned(bits=tagBits + 1):[__store_clock_pin=clk, ordering="old"] = nil
+  reg present:Unsigned(bits=sets):[clock_pin=clk, ordering="old"] = 0
+  reg previous:U32:[clock_pin=clk, ordering="old"] = nil
+  previous = vaddr
+  const set = fillIndex%sets
+  if fill != 0 {
+    present#[set] = last & ~invalidated
+  }
+  if (fill & last) != 0 {
+    tags[set] = (error << tagBits) | (fillAddr >> tagStart)
+  }
+  const lookup = (previous >> std.clog2(C.icacheBlockBytes))%sets
+  const tag = tags[lookup]
+  hit = present#[lookup] & U1(tag#[0..<tagBits] == (paddr >> tagStart))
+  fault = tag#[tagBits]
+  const byteAddr = if fill != 0 { (set*C.icacheBlockBytes) | (beat << std.clog2(C.dLen/8)) } else { vaddr }
+  data = rowArray<CAPACITY=(sets*C.icacheBlockBytes), W=C.dLen>(valid=read != 0 or fill != 0, address=byteAddr#[0..<indexEnd], write=fill != 0 and invalidated == 0, wdata=wdata, mask=(1 << (C.dLen/8)) - 1)
+}
+
+pub mod ICache<C=defaultConfig>::[timecheck=false](aReady:U1, clk:Clock, dCorrupt:U1, dData:Unsigned(bits=C.dLen), dOpcode:U4, dValid:U1, fetch:U1, invalidate:U1, killS1:U1, killS2:U1, paddr:U32, prefetchAllowed:Bool=true, rst:Reset, vaddr:U32) -> (aAddress:U32@[], aValid:U1@[], accessFault:U1@[], acquired:U1@[], busy:Bool@[], data:U32@[], hint:Bool@[], valid:U1@[]) {
+  comptime const beatsPerLine = C.icacheBlockBytes/(C.dLen/8)
+  reg s1Valid:U1:[ordering="old"] = 0
+  reg s1Address:U32:[ordering="old"] = nil
+  reg s2Valid:U1:[ordering="old"] = 0
+  reg s2Hit:U1:[ordering="old"] = nil
+  reg s2Data:U32:[ordering="old"] = nil
+  reg s2Error:U1:[ordering="old"] = nil
+  reg canRefill:U1 = nil
+  reg filling:U1:[ordering="old"] = 0
+  reg fillAddr:U32:[ordering="old"] = nil
+  reg beat:Unsigned(bits=std.clog2(C.icacheBlockBytes/(C.dLen/8))) = 0
+  reg fillError:U1 = nil
+  reg invalidated:U1 = nil
+
+  const miss = s2Valid & ~s2Hit & ~killS2
+  const available = ~(miss | filling)
+  const request = miss & canRefill
+  wire sending:Bool = nil
+  const start = request & aReady & U1(!sending)
+  const hasData = dValid & dOpcode#[0]
+  const last = U1(beat == beatsPerLine - 1)
+  const read = fetch & ~hasData
+  const error = dCorrupt | (U1(beat != 0) & fillError)
+
+  // A way larger than one page uses virtual index bits above the page offset.
+  // Hold those bits with the refill and compare the entire physical page tag.
+  mut fillIndex:U32 = fillAddr >> std.clog2(C.icacheBlockBytes)
+  if C.useVM and C.icacheSets*C.icacheBlockBytes > 4096 {
+    reg virtualSet:Unsigned(bits=std.clog2(C.icacheSets)):[ordering="old"] = nil
+    if (s1Valid & available) != 0 {
+      virtualSet = (s1Address >> std.clog2(C.icacheBlockBytes))%C.icacheSets
+    }
+    fillIndex = virtualSet
+  }
+  mut chosen = 0
+  if C.icacheWays > 1 {
+    // Advance replacement for this set only after the line finishes.
+    reg victim:[C.icacheSets]Unsigned(bits=std.clog2(C.icacheWays)):[ordering="old"] = 0
+    const set = fillIndex%C.icacheSets
+    chosen = victim[set]
+    if (hasData & last) != 0 {
+      victim[set] = (victim[set] + 1)%C.icacheWays
+    }
+  }
+  mut hit:U1 = 0
+  mut fault:U1 = 0
+  mut word:Unsigned(bits=C.dLen) = 0
+  for i in 0..<C.icacheWays {
+    const w = way<C>(beat, clear=invalidate != 0, clk, error, fill=hasData & U1(chosen == i), fillAddr, fillIndex, invalidated, last, paddr, read, vaddr, wdata=dData)
+    if w.hit != 0 {
+      hit = 1
+      word = w.data
+      fault = w.fault
+    }
+  }
+  s1Valid = read
+  s2Valid = s1Valid & ~killS1
+  filling = (start | filling) & ~(hasData & last)
+  if hasData != 0 {
+    beat = if last != 0 { 0 } else { (beat + 1)%beatsPerLine }
+  }
+  canRefill = available
+  invalidated = filling & (invalidate | invalidated)
+  if read != 0 {
+    s1Address = vaddr
+  }
+  if (s1Valid & available) != 0 {
+    fillAddr = paddr
+  }
+  if hasData != 0 {
+    fillError = error
+  }
+  s2Hit = hit
+  if s1Valid != 0 {
+    s2Data = if C.dLen == 64 and s1Address#[2] != 0 { word#[32..<64] } else { word#[0..<32] }
+    s2Error = fault
+  }
+  valid = s2Valid & s2Hit
+  data = s2Data
+  accessFault = s2Error
+  const line = fillAddr & ~(C.icacheBlockBytes - 1)
+  hint = false
+  busy = (filling | s1Valid | s2Valid | request) != 0
+  aAddress = line
+  if C.icachePrefetch {
+    reg eligible:Bool:[ordering="old"] = false
+    if (s1Valid & available) != 0 {
+      eligible = prefetchAllowed
+    }
+    reg send:Bool:[ordering="old"] = false
+    reg outstanding:Bool:[ordering="old"] = false
+    reg nextLine:U32:[ordering="old"] = nil
+    const next:U32 = (line + C.icacheBlockBytes)#[0..<32]
+    if start != 0 and eligible and !outstanding and (line >> 12) == (next >> 12) {
+      send = true
+      nextLine = next
+    }
+    if send and aReady != 0 {
+      send = false
+      outstanding = true
+    }
+    if dValid != 0 and dOpcode == 2 {
+      outstanding = false
+    }
+    if send {
+      aAddress = nextLine
+    }
+    busy = busy or send or outstanding
+    hint = send
+  }
+  sending = hint
+  aValid = request | U1(hint)
+  acquired = start
+}

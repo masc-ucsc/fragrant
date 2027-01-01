@@ -1,0 +1,27 @@
+// Rotate only after acceptance. Each level uses a local endpoint number.
+pub mod Jasmine<N=9>(
+  clock:Clock, reset:Reset, valid:Unsigned(bits=N), accept:U1,
+  rspValid:U1, target:U5, ready:Unsigned(bits=N),
+) -> (grant:Unsigned(bits=N)@[], reply:Unsigned(bits=N)@[], receive:U1@[]) {
+  cassert(N >= 1 and N <= 30)
+  comptime const bits = if N == 1 { 1 } else { std.clog2(N) }
+  reg cursor:Unsigned(bits=bits) = 0
+  mut chosen:Unsigned(bits=bits) = 0
+  mut picked = false
+  mut after = false
+  for i in 0..<N {
+    if valid#[i] != 0 and (not picked or (i >= cursor and not after)) {
+      chosen = i
+      picked = true
+      after = i >= cursor
+    }
+  }
+  const active = U1(reset) == 0
+  const admit = active and picked and accept != 0
+  grant = if admit { (1 << chosen)#[0..+N] } else { 0 }
+  if admit {
+    cursor = if chosen == N - 1 { 0 } else { (chosen + 1)#[0..+bits] }
+  }
+  reply = if active and rspValid != 0 { (1 << target)#[0..+N] } else { 0 }
+  receive = U1((reply & ready) != 0)
+}

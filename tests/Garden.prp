@@ -1,0 +1,27 @@
+const cfg = import("../lavender/performance/common/pyrope/XSConfig")
+const boot = import("GardenWorkload.GardenWorkload")
+
+// Fast debug and comparison top. Keep its original probe names and timing.
+pub mod BootGarden(clock:Clock, reset:Reset, stall:U1) -> (
+  clients:U9@[], retired:U8@[], committed:U1@[],
+  hit:U1@[], miss:U1@[], tapped:U8@[], fetched:U1@[], failed:U1@[],
+) {
+  (clients, retired, committed, hit, miss, tapped, fetched, failed) =
+    boot<C=cfg.small>(clock, reset, stall)
+}
+
+test garden.boot {
+  mut dut = BootGarden
+  tick 1200 {
+    dut.reset = clock < 8
+    dut.stall = U1(clock % 7 == 3)
+    step
+  }
+  assert(dut.committed != 0, "the performance core committed")
+  assert(dut.fetched == 1, "the performance L2 filled from Jasmine")
+  assert(dut.tapped == 255, "all eight Minions used the L2 tap")
+  assert(dut.retired == 255, "all eight Minions retired instructions")
+  assert(dut.clients == 511, "every Minion read the performance core's store")
+  assert(dut.hit == 1 and dut.miss == 1, "LLC filled and reused")
+  assert(dut.failed == 0, "unexpected packet, exception or address")
+}

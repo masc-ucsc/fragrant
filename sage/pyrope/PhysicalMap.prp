@@ -1,0 +1,37 @@
+const addr = import("../../soc/AddressMap")
+const config = import("RocketConfig.selected")
+
+// Rocket uses the low bits of the physical address to index the data SRAM.
+pub comb dtim<SETS=config.dcacheSets, BLOCK=config.dcacheBlockBytes, BASE=addr.sageSRAM>(address:U32) -> (hit:Bool) {
+  cassert(BASE%(SETS*BLOCK) == 0)
+  cassert((BASE == addr.sageSRAM and SETS*BLOCK <= addr.sageSRAMBytes) or
+          (BASE == addr.mcuSRAM and SETS*BLOCK <= addr.mcuSRAMBytes))
+  hit = address >= BASE and address < BASE + SETS*BLOCK
+}
+
+// The core applies privilege and PMP permissions separately.
+pub comb attributes<SETS=config.dcacheSets, SCRATCH=true, IO_ONLY=false, BLOCK=config.dcacheBlockBytes, BASE=addr.sageSRAM>(address:U32, debug:U1) -> (atomic:U1, effects:U1, execute:U1, mapped:U1, partial:U1, read:U1, write:U1) {
+  cassert(addr.sageSRAM + addr.sageSRAMBytes <= addr.sageROM)
+  cassert(addr.sageROM + addr.sageROMBytes <= addr.dramBase)
+  const debugPage = address < 0x1000
+  const errorPage = address >= 0x3000 and address < 0x4000
+  const bootROM = address >= addr.sageROM and address < addr.sageROM + addr.sageROMBytes
+  const clint = address >= 0x02000000 and address < 0x02010000
+  const plic = address >= 0x0c000000 and address < 0x10000000
+  const reservedSRAM = address >= addr.sageSRAM and address < addr.sageSRAM + addr.sageSRAMBytes
+  const localSRAM = address >= BASE and address < BASE + SETS*BLOCK
+  const external = address >= 0x60000000 and address < addr.dramBase and !reservedSRAM and !bootROM and !localSRAM
+  const scratch = if SCRATCH { dtim<BLOCK=BLOCK, SETS=SETS, BASE=BASE>(address) } else { false }
+  // With a DTIM, ordinary DRAM accesses leave on the uncached port.
+  const dram = address >= addr.dramBase
+  const access = !debugPage or debug != 0
+  const devices = clint or plic
+  const memory = debugPage or errorPage or scratch or dram
+  mapped = U1(memory or bootROM or devices or external)
+  read = mapped & U1(access)
+  partial = U1(memory or devices or external)
+  write = partial & U1(access)
+  execute = U1((memory or bootROM or external) and access)
+  atomic = U1(debugPage or errorPage or devices or ((scratch or (dram and !SCRATCH)) and !IO_ONLY))
+  effects = U1(debugPage or devices or external)
+}

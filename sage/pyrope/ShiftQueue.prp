@@ -1,0 +1,32 @@
+// Five fetch packets share the read and write pointers. An empty queue bypasses storage.
+pub mod ShiftQueue<Entry>(clock:Clock, offer:Bool, packet:Entry, reset:Reset, take:Bool) -> (head:Entry@[], occupancy:U3@[], ready:Bool@[], valid:Bool@[])
+  token items(
+    enq  = (valid=offer, retry=!ready, data=packet),
+    deq  = (valid=valid, retry=!take,  data=head),
+    pair = order,
+  )
+  ensures[items](head == packet, "order")
+  ensures(occupancy == items.len(), "occupancy")
+  ensures(ready == (items.len() < 5), "space")
+  ensures(valid == (items.len() > 0 or offer), "available")
+{
+  reg entries:[5]Entry:[ordering="old"] = nil
+  reg readSlot:U3:[ordering="old"] = 0
+  reg writeSlot:U3 = 0
+  reg count:U3:[ordering="old"] = 0
+  const occupied = count != 0
+  ready = count < 5
+  valid = occupied or offer
+  const push = ready and offer and (occupied or !take)
+  const pop = occupied and take
+  if pop {
+    readSlot = if readSlot == 4 { 0 } else { (readSlot + 1)#[0..<3] }
+  }
+  if push {
+    entries[writeSlot] = packet
+    writeSlot = if writeSlot == 4 { 0 } else { (writeSlot + 1)#[0..<3] }
+  }
+  wrap count = count + U1(push) - U1(pop)
+  occupancy = count
+  head = if occupied { entries[readSlot] } else { packet }
+}

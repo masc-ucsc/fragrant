@@ -1,0 +1,457 @@
+const vr         = import("VecRename")
+const walk       = import("RobWalk.Recovery")
+const vt         = import("VTypeGen")
+const robEntries = import("RobEntries.RobEntries")
+const cfg        = import("../../common/pyrope/XSConfig")
+const compress   = import("CompressUnit.CompressUnit")
+const u          = import("IntUop")
+
+// A compressed entry contains up to two slots. Each can describe a run
+// of simple operations. Keep the per-instruction payloads and completion
+// tags in a circular side array. Only entry tails consume ROB row space.
+// Retire a ready prefix of one ROB line. An SQ group may
+// occur anywhere in that prefix. Trap and CSR handling stay at the head.
+pub mod IntRob<C=cfg.standard>(
+  clock:Clock,
+  fire:Unsigned(bits=C.renameWidth),
+  irq:U64=0,
+  ops:[C.renameWidth]u.Op<C>,
+  poison:Unsigned(bits=C.opSlots),
+  probe:u.Index<C>=0,
+  readySlots:vr.Ready<C>=0,
+  recover:U1=0,
+  reset:Reset,
+  rollback:U1=0,
+  serial:u.Result<C>,
+  slotsReady:Unsigned(bits=C.commitWidth)=0,
+  storeSlots:Unsigned(bits=C.opBits*C.commitWidth)=0,
+  wb:[C.completions]u.Result<C>,
+) -> (
+  batch:vr.Count<C>@[],
+  barrierDone:U1@[],
+  additional:Unsigned(bits=std.clog2(C.commitWidth + 1))@[],
+  tail:u.Index<C>@[],
+  space:U1@[],
+  ordered:u.Issue<C>@[],
+  ahead:u.Issue<C>@[],
+  preread:u.Issue<C>@[],
+  arch:[C.retireWidth]u.Retire<C>@[],
+  count:Unsigned(bits=std.clog2(C.retireWidth + 1))@[],
+  flush:U1@[],
+  next:U64@[],
+  correction:u.Inst@[],
+  branch:u.Inst@[],
+  progress:u.Cursor<C>@[],
+  trap:U1@[],
+  cause:U64@[],
+  tval:U64@[],
+  headPC:U64@[],
+  head:u.Index<C>@[],
+  retry:U1@[],
+  truncate:U1@[],
+  survivors:Unsigned(bits=32*C.retireWidth)@[],
+  occupancy:Unsigned(bits=std.clog2(C.robSize + 1))@[],
+) {
+  comptime const n    = C.opSlots
+  comptime const w    = C.renameWidth
+  comptime const r    = C.retireWidth
+  comptime const bits = std.clog2(C.robSize + 1)
+  reg start:u.Index<C>:[reset_pin=reset]                     = 0
+  reg endPtr:u.Index<C>:[reset_pin=reset]                    = 0
+  reg entries:[n]u.Op<C>                                     = nil
+  reg results:[n]u.Result<C>                                 = nil
+  reg boundary:Unsigned(bits=n)                              = nil
+  reg completed:Unsigned(bits=n):[reset_pin=reset]           = 0
+  reg used:Unsigned(bits=std.clog2(n + 1)):[reset_pin=reset] = 0
+  // The selected branch has already written its result by the FTQ edge.
+  branch = entries[probe%n].inst
+  mut solo:Unsigned(bits=w)   = 0
+  mut simple:Unsigned(bits=w) = 0
+  for i in 0..<w {
+    const op   = ops[i]
+    const code = op.inst.x#[0..+7]
+    solo#[i]   = U1(op.inst.fault != 0 or (op.unit == u.ordered and code != 0x23))
+    simple#[i] = U1(
+      C.highDensityRobCompression and ((op.unit == u.alu and code != 0x17) or op.unit == u.multiply or op.unit == u.divide or op.unit >= u.upper)
+    )
+  }
+  const layout = compress<C>(valid=fire, actual=fire, simple, solo, forceSingle=U1(!C.robCompression))
+  wire free:Unsigned(bits=std.clog2(C.commitWidth + 1)) = nil
+  wire clear:U1                                         = nil
+  wire walkRow:Unsigned(bits=C.robBits)                 = nil
+  mut writes:Unsigned(bits=w)                         = 0
+  mut typeChanges:Unsigned(bits=w)                    = 0
+  mut orderedMask:Unsigned(bits=w)                    = 0
+  mut slots:Unsigned(bits=w*C.opBits)                 = 0
+  mut written:Unsigned(bits=C.completions)            = 0
+  mut resultsAt:Unsigned(bits=C.completions*C.opBits) = 0
+  for i in 0..<w {
+    writes#[i]                    = u.renameDestination(inst=ops[i].inst, rd=ops[i].rd)
+    typeChanges#[i]               = vt.isVSet(inst=ops[i].inst.x)
+    orderedMask#[i]               = U1(ops[i].unit == u.ordered or ops[i].unit == u.upper or u.move(inst=ops[i].inst))
+    slots#[i*C.opBits..+C.opBits] = ops[i].slot
+  }
+  for i in 0..<C.completions {
+    written#[i]                       = wb[i].valid
+    resultsAt#[i*C.opBits..+C.opBits] = wb[i].slot
+  }
+  wire reclaim:U1 = nil
+  const banks = robEntries<C>(
+    clock,
+    reset,
+    fire,
+    slots,
+    probe,
+    redirect=recover,
+    truncate=reclaim,
+    kinds=layout.kinds,
+    walkRow,
+    writes,
+    typeChanges,
+    written,
+    results=resultsAt,
+    serial=orderedMask,
+    heads=layout.heads,
+    former=layout.former,
+    latter=layout.latter,
+    released=free,
+    flush=clear,
+  )
+  // Read each retire position once for readiness, store selection and commit.
+  mut window:[r]u.Op<C>           = nil
+  mut statusWindow:[r]u.Result<C> = nil
+  for i in 0..<r {
+    const slot = (start + i)%n
+    window[i]       = entries[slot]
+    statusWindow[i] = results[slot]
+  }
+  // Look through independent work and stores to the oldest vector load.
+  // Only a VSET at the head can forward its result. A second VSET,
+  // CSR, fence or another load of vector state must resolve first.
+  mut vectorReady = true
+  mut permit      = C.hasVPU and C.loadSpeculation
+  // Only two adjacent, unmasked unit-stride loads can share
+  // the vector pipeline. Never speculate through a fault or VSET.
+  const pair = C.loads >= 2 and (window[0].inst.x & 0xfff0007f) == 0x02000007 and u.vectorMemory(window[0].inst.x) and window[0].inst.fault == 0
+  ahead = (op=window[0], valid=0)
+  for i in 0..<r {
+    const candidate = window[i]
+    const x         = candidate.inst.x
+    const op        = x#[0..+7]
+    // An older vector producer can change v0 or the index group.
+    // Keep base-only loads eligible while it executes.
+    const sourceReady = vectorReady or (x#[25] != 0 and x#[26] == 0)
+    if permit
+      and (!pair or (i == 1 and (x & 0xfff0007f) == 0x02000007))
+      and sourceReady
+      and i > 0
+      and i < used
+      and op == 7
+      and u.vectorMemory(x)
+      and candidate.inst.fault == 0 {
+      ahead = (op=candidate, valid=1)
+    }
+    if op == 0x57 and x#[12..+3] != 7 {
+      vectorReady = false
+    }
+    const vectorOp = op == 0x57 and (x#[12..+3] != 7 or (i == 0 and candidate.inst.fault == 0))
+    if candidate.unit == u.ordered and op != 0x23 and !(op == 0x27 and u.vectorMemory(x)) and !vectorOp and !(pair and i == 0) {
+      permit = false
+    }
+  }
+  // A store can reach the SQ before the paired load completes. Once
+  // accepted it is irrevocable and will be at the head on the next
+  // cycle. Keep its response until both halves can retire together.
+  reg issued:U1:[reset_pin=reset] = 0
+  reg saved:u.Result<C>           = nil
+  const first = window[0]
+  // Recover the exact nested walk GPA for htval/mtval2 on a guest
+  // page fault. Successful accesses never traverse the ordered port.
+  const recheck = first.unit == u.load and completed#[start] != 0 and statusWindow[0].trap != 0 and statusWindow[0].cause == 21
+  // Only renamed OP-V results can bypass the ordered execution port.
+  // An instruction fetch fault must take the normal precise trap path.
+  mut fast:vr.Ready<C> = 0
+  for i in 0..<r {
+    const inst = window[i].inst
+    fast#[i] = readySlots#[i] & U1(inst.fault == 0 and inst.x#[0..+7] == 0x57)
+  }
+  const special = used != 0 and ((first.unit == u.ordered and fast#[0] == 0) or recheck)
+  // Select before consulting the store response. Poison, exception and
+  // redirect boundaries must never expose a younger store to the buffer.
+  // Compute eligibility before evaluating the serial port. A compressed
+  // run waits for its final member. Exceptions and redirects cut a pair
+  // at the affected instruction, so younger work cannot block recovery.
+  mut endOf:Unsigned(bits=r)                               = 0
+  mut eligibleRow:Unsigned(bits=r)                         = 0
+  mut full:Unsigned(bits=r)                                = 0
+  mut span:Unsigned(bits=std.clog2(r + C.commitWidth + 1)) = banks.column
+  mut completeRow:Unsigned(bits=r)                         = 0
+  for i in 0..<r {
+    const id = (start + i)%n
+    endOf#[i]       = boundary#[id]
+    eligibleRow#[i] = U1(i < used and span < C.commitWidth and banks.live#[span%C.commitWidth] != 0)
+    completeRow#[i] = banks.ready#[span%C.commitWidth]
+    span            += endOf#[i]
+  }
+  // Rob.scala allowOnlyOneCommit. A known precise fault anywhere
+  // on this row limits the prefix to one physical ROB entry. Both
+  // the serial-store selector and retirement must see the same limit.
+  mut single = false
+  for i in 0..<r {
+    const slot = (start + i)%n
+    single = single or (eligibleRow#[i] != 0 and (window[i].inst.fault != 0 or (completed#[slot] != 0 and statusWindow[i].trap != 0)))
+  }
+  mut boundarySeen = false
+  for i in 0..<r {
+    eligibleRow#[i] &= U1(!single or !boundarySeen)
+    boundarySeen    = boundarySeen or endOf#[i] != 0
+  }
+  // A simple former half shares the store's completion edge. Keep its
+  // issue eligibility separate so an unacknowledged store can still start.
+  mut partner:[r]u.Index<C>   = 0
+  mut joins:Unsigned(bits=r)  = 0
+  mut paired:Unsigned(bits=r) = 0
+  mut readySuffix             = false
+  mut exceptional             = false
+  for k in 0..<r {
+    comptime const i = r - 1 - k
+    const id     = (start + i)%n
+    const cut    = poison#[id] != 0 or window[i].unit == u.ordered
+    const status = statusWindow[i]
+    comptime const j = (i + 1)%r
+    const store = window[j].unit == u.ordered and window[j].inst.x#[0..+7] == 0x23 and window[j].inst.fault == 0
+    partner[i]  = if store { window[j].slot } else { partner[j] }
+    joins#[i]   = U1(i + 1 < r and endOf#[i] == 0 and window[i].unit != u.ordered and (store or joins#[j] != 0))
+    paired#[i]  = U1(endOf#[i] == 0 and !readySuffix)
+    readySuffix = cut or (completed#[id] != 0 and (endOf#[i] != 0 or readySuffix or status.trap != 0 or status.redirect != 0))
+    // An older redirect or exception may discard unfinished members.
+    // Only these cuts and the serial path need per-slot readiness.
+    exceptional = cut or (completed#[id] != 0 and (status.trap != 0 or status.redirect != 0)) or (endOf#[i] == 0 and exceptional)
+    full#[i]    = if exceptional { U1(readySuffix) } else { completeRow#[i] }
+  }
+  // Interrupt only between instructions. A serial transfer that has
+  // already started can have externally visible side effects.
+  reg inFlight:U1:[reset_pin=reset] = 0
+  const interrupt = irq#[63] != 0 and used != 0 and issued == 0 and inFlight == 0 and poison#[start] == 0
+  // Never split a serial operation that has already reached the external
+  // interface. Its own completion is the next precise recovery boundary.
+  // Feed the current physical row to both recovery queues. The first
+  // and last row can be partial, even when they share a bank address.
+  const walking = walk<C>(
+    clock,
+    reset,
+    clear,
+    redirect=recover,
+    first=banks.firstEntry,
+    last=banks.lastEntry,
+    writes=banks.walkWrites,
+    types=banks.walkTypes,
+  )
+  walkRow = walking.row
+  const pause = walking.busy != 0 and inFlight == 0 and issued == 0
+  mut select = first
+  mut active = special and issued == 0 and !pause
+  // Read scalar operands while the previous load waits for its
+  // registered completion or the vector commit ports take a ready
+  // prefix. Only the head can authorize a memory operation.
+  preread = (op=first, valid=0)
+  mut vectorPrefix = !pause
+  mut prefix       = !pause
+  for i in 0..<r {
+    const slot     = (start + i)%n
+    const entry    = window[i]
+    const result   = statusWindow[i]
+    const eligible = prefix and eligibleRow#[i] != 0 and full#[i] != 0 and poison#[slot] == 0
+    if eligible and issued == 0 and entry.unit == u.ordered and entry.inst.x#[0..+7] == 0x23 {
+      select = entry
+      active = true
+    }
+    if i > 0 and i < used and vectorPrefix and poison#[slot] == 0 and u.vectorMemory(x=entry.inst.x) and entry.inst.fault == 0 {
+      preread = (op=entry, valid=U1(!interrupt))
+    }
+    vectorPrefix = vectorPrefix and eligible and (fast#[i] != 0 or (i == 0 and issued != 0))
+    // A ready renamed vector result uses the vector commit lanes.
+    // The ordered port remains available to the next scalar store.
+    prefix = eligible and (fast#[i] != 0 or (entry.unit != u.ordered and completed#[slot] != 0 and result.trap == 0 and result.redirect == 0))
+  }
+  ordered = (op=select, valid=U1(active and !interrupt))
+  headPC  = first.inst.pc
+  head    = start
+  const redo = used != 0 and poison#[start] != 0
+  retry     = U1(redo)
+  tail      = endPtr
+  space     = U1(banks.space != 0 and used + w <= n)
+  occupancy = banks.occupancy
+  mut released:Unsigned(bits=bits)                     = 0
+  mut done:Unsigned(bits=std.clog2(C.retireWidth + 1)) = 0
+  mut stop:Bool                                        = pause
+  mut redirect:Bool                                    = false
+  mut exception:Bool                                   = false
+  mut target:U64                                       = 0
+  correction = first.inst
+  progress   = (offset=0, tag=0, taken=0, valid=0)
+  const oldest = if issued != 0 { saved } elif special { serial } else { statusWindow[0] }
+  additional = 0
+  mut firstStore                                  = false
+  mut vectorCount:Unsigned(bits=std.clog2(r + 1)) = 0
+  mut hold                                        = false
+  // Commit trace only. An eliminated ADDI has no execution value.
+  // Read its architectural source including earlier lanes of this retire group.
+  wire trace:U2048 = nil
+  mut commits:[r]u.Retire<C> = nil
+  cause = if interrupt { irq } else { oldest.cause }
+  tval  = if interrupt { 0 } else { oldest.tval }
+  for i in 0..<r {
+    const slot   = (start + i)%n
+    const entry  = window[i]
+    const vector = fast#[i] != 0
+    const slow   = (entry.unit == u.ordered and !vector) or (i == 0 and recheck)
+    const prior  = i == 0 and issued != 0
+    const status = if prior {
+      saved
+    } elif slow {
+      serial
+    } elif vector {
+      (cause=0, dst=0, next=0, redirect=0, slot=slot, taken=0, trap=0, tval=0, valid=1, value=0)
+    } else {
+      statusWindow[i]
+    }
+    // A following SQ entry can share the first acknowledgement only if
+    // the intervening ROB prefix retires and both halves are complete.
+    const extra     = firstStore
+      and slotsReady#[additional] != 0
+      and slot == storeSlots#[additional*C.opBits..+C.opBits]
+      and paired#[i] == 0
+      and entry.inst.fault == 0
+      and entry.inst.x#[0..+7] == 0x23
+    const ready     = if vector or extra { true } elif slow { prior or (active and slot == select.slot and serial.valid != 0) } else { completed#[slot] != 0 }
+    const ack       = (active and partner[i] == select.slot and serial.valid != 0)
+      or (firstStore and slotsReady#[additional] != 0 and partner[i] == storeSlots#[additional*C.opBits..+C.opBits])
+    const grouped   = joins#[i] == 0 or ack or status.redirect != 0 or status.trap != 0
+    const available = grouped and !interrupt and !stop and eligibleRow#[i] != 0 and full#[i] != 0 and ready and poison#[slot] == 0
+    // NewLoadUnit exposes VLD wakeup and writeback together at S3.
+    // Forward to consumers immediately. The dequeue bank registers
+    // that completion before the ROB may retire the load.
+    const capture     = !prior and entry.inst.x#[0..+7] == 7 and u.vectorMemory(x=entry.inst.x)
+    const partnerWait = entry.inst.x#[0..+7] == 0x23 and paired#[i] != 0
+    const defer       = available and slow and status.trap == 0 and (capture or partnerWait)
+    hold = hold or defer
+    const take = available and status.trap == 0 and !defer
+    if take and extra {
+      additional = (additional + 1)#[0..+std.clog2(C.commitWidth + 1)]
+    }
+    if take and !prior and slow and slot == select.slot and entry.inst.x#[0..+7] == 0x23 {
+      firstStore = true
+    }
+    const src = entry.inst.x#[15..+5]
+    mut data = status.value
+    if entry.unit == u.upper {
+      data = (entry.inst.x#sext[12..+20] << 12)#[0..+64]
+    } elif u.move(inst=entry.inst) {
+      data = trace#[src*64..+64]
+      for j in 0..<i {
+        if commits[j].valid != 0 and commits[j].rd == src and src != 0 {
+          data = commits[j].value
+        }
+      }
+    }
+    commits[i] = (dst=entry.dst, pc=entry.inst.pc, rd=entry.rd, valid=U1(take), value=data, x=entry.inst.x)
+    if i == 0 and available and status.trap != 0 {
+      exception = true
+    }
+    if take {
+      progress = (offset=entry.inst.offset, tag=entry.inst.ftq#[0..<C.ftqBits], taken=status.taken, valid=1)
+    }
+    if take and status.redirect != 0 {
+      redirect   = true
+      target     = status.next
+      correction = entry.inst
+    }
+    stop        = !take or redirect or (slow and entry.inst.x#[0..+7] != 0x23)
+    vectorCount += U1(take and vector)
+    done        += U1(take)
+    released    += U1(take) & endOf#[i]
+  }
+  if hold and issued == 0 {
+    saved = serial
+  }
+  issued   = U1(hold and !exception and !redirect and !redo)
+  inFlight = U1(active and !interrupt and serial.valid == 0 and !exception and !redirect and !redo and select.inst.x != 0x10500073)
+  trap     = U1(exception or interrupt)
+  flush    = U1(interrupt or exception or redirect or redo)
+  next     = if redo { first.inst.pc } else { target }
+  batch    = vectorCount#[0..<std.clog2(C.commitWidth + 1)]
+  // Replay excludes the poisoned slot. The same window supplies the
+  // surviving FP destinations and VSETs in program order, including WAWs.
+  const distance = (probe + n - start)%n
+  mut safe = rollback != 0 and distance > 0 and distance <= r and distance < used and poison#[probe] != 0
+  survivors = 0
+  for i in 0..<r {
+    const id         = (start + i)%n
+    const op         = window[i]
+    const x          = op.inst.x
+    const code       = x#[0..+7]
+    const status     = statusWindow[i]
+    const serialOnly = op.unit == u.ordered and code != 0x23 and !u.fpStore(x) and code != 0x57 and !u.vectorMemory(x)
+    if i < distance and i < used {
+      survivors#[32*i..+32] = x
+      if poison#[id] != 0 or op.inst.fault != 0 or serialOnly or (completed#[id] != 0 and (status.trap != 0 or status.redirect != 0)) {
+        safe = false
+      }
+    }
+  }
+  truncate = U1(safe and done == 0 and flush == 0 and issued == 0 and inFlight == 0 and !active)
+  reclaim  = truncate
+  count    = done
+  // Release a serial barrier on retirement, including the cycle after
+  // a saved vector writeback when the ordered operand port is idle.
+  barrierDone = commits[0].valid & U1(first.unit == u.ordered and fast#[0] == 0 and first.inst.x#[0..+7] != 0x23 and !u.fpStore(x=first.inst.x))
+  arch        = commits
+  mut history:U2048 = nil
+  for addr in 0..<32 {
+    reg value:U64:[reset_pin=reset] = 0
+    history#[addr*64..+64] = value
+    if addr > 0 {
+      for j in 0..<r {
+        if commits[j].valid != 0 and commits[j].rd == addr {
+          value = commits[j].value
+        }
+      }
+    }
+  }
+  trace = history
+  mut readyBits = completed
+  for i in 0..<C.completions {
+    const result = wb[i]
+    if result.valid != 0 {
+      results[result.slot%n]    = result
+      readyBits#[result.slot%n] = 1
+    }
+  }
+  mut added:Unsigned(bits=std.clog2(C.renameWidth + 1)) = 0
+  mut ends                                              = boundary
+  for i in 0..<C.renameWidth {
+    const op = ops[i]
+    if fire#[i] != 0 {
+      entries[op.slot%n] = op
+      ends#[op.slot%n]   = layout.tails#[i]
+      const alias = op.unit == u.upper or u.move(inst=op.inst)
+      readyBits#[op.slot%n] = U1(alias)
+      if alias {
+        results[op.slot%n] = (cause=0, dst=op.dst, next=0, redirect=0, slot=op.slot, taken=0, trap=0, tval=0, valid=1, value=0)
+      }
+      added += 1
+    }
+  }
+  const after = (start + done)%n
+  if truncate != 0 {
+    ends#[(probe + n - 1)%n] = 1
+  }
+  clear     = flush
+  free      = released#[0..<std.clog2(C.commitWidth + 1)]
+  start     = after
+  endPtr    = if flush != 0 { after } elif truncate != 0 { probe } else { (endPtr + added)%n }
+  boundary  = ends
+  completed = if flush != 0 { 0 } else { readyBits }
+  used      = if flush != 0 { 0 } elif truncate != 0 { distance#[0..<std.clog2(n + 1)] } else { (used + added - done)#[0..<std.clog2(n + 1)] }
+}

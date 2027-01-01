@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>System architecture · Fragrant</title>
+<link rel="stylesheet" href="guide.css">
+</head>
+<body>
+<a class="skip" href="#content">Skip to content</a>
+<nav aria-label="Guide">
+<a class="brand" href="architecture.html"><svg width="25" height="25" viewBox="0 0 28 28" aria-hidden="true" fill="currentColor"><path d="M13 13C4 13 2 9 2 2c7 0 11 2 11 11Zm2 0C15 4 19 2 26 2c0 7-2 11-11 11ZM13 15c0 9-4 11-11 11 0-7 2-11 11-11Z"/><path opacity=".56" d="M15 15c9 0 11 4 11 11-7 0-11-2-11-11Z"/></svg>Fragrant</a>
+<a href="architecture.html" aria-current="page">Architecture</a>
+<a href="architecture.html#processors">Processors</a>
+<a href="memory.html">Memory</a>
+<a href="jasmine.html">Jasmine</a>
+<a href="io.html">I/O</a>
+<a href="power.html">Power</a>
+<a href="verification.html">Verification</a>
+<a href="acknowledgements.html">Acknowledgements</a>
+<a href="../todo/index.html">Open tasks</a>
+</nav>
+<main id="content">
+<p class="kicker">Fragrant  /  SoC guide</p>
+<h1>System architecture</h1>
+<p class="lead">Sage boots one Garden with a Lavender performance core and eight Mimosa Minions. Two SmolRV64 efficient cores run in a separate test system. Bringing all eleven Garden cores onto the same L2 is the next integration step.</p>
+<fieldset class="map">
+<legend class="sr">Compare system configurations</legend>
+<input type="radio" name="view" id="managed" aria-controls="current-map" checked><label for="managed">Managed boot</label>
+<input type="radio" name="view" id="smol" aria-controls="smol-map"><label for="smol">Smol test</label>
+<input type="radio" name="view" id="target" aria-controls="future-map"><label for="target">Target design</label>
+
+<figure id="current-map">
+<div class="board">
+<div class="domain left"><strong>Chip services</strong>
+<a class="node svc" href="sage.html">Sage<small>RV64 · 64 KiB SRAM</small></a>
+<span class="wire">work</span>
+<a class="node svc" href="mcu.html">Application MCU<small>Optional · 64 KiB SRAM</small></a>
+</div>
+<span class="bridge">control</span>
+<div class="domain"><strong>Garden 0 · 9 cores</strong>
+<div class="cores">
+<a class="node perf" href="lavender-perf.html">Lavender × 1<small>Performance CPU</small></a>
+<a class="node min" href="mimosa.html">Mimosa × 8<small>Minion cores</small></a>
+</div>
+<a class="node bus" href="memory.html">Lavender L2<small>4 banks · 2 MiB · CPU priority</small></a>
+<span class="wire"></span>
+<a class="node bus" href="jasmine.html">Jasmine → shared cache → memory port</a>
+</div>
+</div>
+<figcaption><b>Managed boot.</b> This view shows the standard configuration. The fast firmware test uses the small core. Sage starts the optional MCU and Garden independently. The MCU can handle GPIO while the Garden stays in reset. <a href="../soc/Managed.prp">Managed.prp</a> exports Smol release and status signals.</figcaption>
+</figure>
+
+<figure id="smol-map">
+<div class="board">
+<div class="domain left"><strong>Test drivers</strong>
+<a class="node svc" href="sage.html">Sage<small>Release test</small></a>
+<span class="wire">test</span>
+<a class="node bus" href="memory.html">DMA requester<small>Test traffic</small></a>
+</div>
+<span class="bridge">control</span>
+<div class="domain"><strong>Separate Smol fixture</strong>
+<div class="cores">
+<a class="node " href="lavender-efficient.html">Smol 0<small>I-cache + write-back L1D</small></a>
+<a class="node " href="lavender-efficient.html">Smol 1<small>I-cache + write-back L1D</small></a>
+</div>
+<a class="node bus" href="memory.html">Local L1 directory<small>Probes · writebacks · DMA</small></a>
+<span class="wire"></span>
+<a class="node perf" href="memory.html">Lavender cache hierarchy · 4 KiB test window</a>
+</div>
+</div>
+<figcaption><b>Smol test.</b> One or two external CPUs run through the Fragrant adapters. The fixture uses a Lavender cache hierarchy without the performance pipeline or the eight Minions. <a href="verification.html#smol">See the checks</a>.</figcaption>
+</figure>
+
+<figure id="future-map">
+<div class="board">
+<div class="domain left"><strong>Chip services</strong>
+<a class="node svc" href="sage.html">Sage<small>RV64 · 64 KiB SRAM</small></a>
+<span class="wire">work</span>
+<a class="node svc" href="mcu.html">Application MCU<small>Optional · 64 KiB SRAM</small></a>
+</div>
+<span class="bridge">control</span>
+<div class="domain"><strong>Target · 11 cores per Garden</strong>
+<div class="cores">
+<a class="node perf" href="lavender-perf.html">Lavender × 1<small>Performance CPU</small></a>
+<a class="node " href="lavender-efficient.html">SmolRV64 × 2<small>Efficient CPUs</small></a>
+<a class="node min" href="mimosa.html">Mimosa × 8<small>Minion cores</small></a>
+</div>
+<a class="node bus" href="memory.html">One L2 per Garden<small>Coherent CPUs and DMA · explicit Minion flushes</small></a>
+<span class="wire"></span>
+<a class="node bus" href="jasmine.html">Distributed directory → SoC network → memory</a>
+</div>
+</div>
+<figcaption><b>Target design.</b> Replicate the Garden 1, 2, 4 or 16 times. Each gets its own clock domain and L2. Address bits choose the directory home. Sage and the optional MCU remain chip-wide.</figcaption>
+</figure>
+</fieldset>
+<h2 id="processors">Processors</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Component</th><th scope="col">Instances</th><th scope="col">Responsibility</th><th scope="col">Integration</th></tr></thead>
+<tbody>
+<tr><td><a href="lavender-perf.html">Lavender performance</a></td><td>1 per Garden</td><td>Eight-wide Kunminghu v3 profile and local L2 host</td><td><span class="tag">Managed boot</span></td></tr>
+<tr><td><a href="lavender-efficient.html">Lavender efficient</a></td><td>2 planned per Garden</td><td>SmolRV64 pipelines with private write-back data caches</td><td><span class="tag test">Separate test</span></td></tr>
+<tr><td><a href="mimosa.html">Mimosa</a></td><td>8 per Garden</td><td>Minion compute group with software-managed L1s</td><td><span class="tag">Managed boot</span></td></tr>
+<tr><td><a href="sage.html">Sage</a></td><td>1 per chip</td><td>Machine-mode Rocket for boot, debug and power policy</td><td><span class="tag">Managed boot</span></td></tr>
+<tr><td><a href="mcu.html">Application MCU</a></td><td>0 or 1 per chip</td><td>Independent Rocket for local I/O and work requests</td><td><span class="tag">Managed option</span></td></tr>
+</tbody>
+</table>
+</div>
+<p>In the managed test, eleven processors can execute together when counting Sage, the MCU and the nine Garden cores. The target count of eleven <em>per Garden</em> excludes both chip-wide processors.</p>
+<p><strong>Lavender configuration.</strong> All design tops default to <code>cfg.standard</code>. Use <code>cfg.small</code> for faster debug runs. The <a href="lavender-perf.html#pipeline">parameter table</a> compares core widths, predictors and cache geometry.</p>
+<h2 id="decisions">Design decisions</h2>
+<h3>Keep boot and local control independent of the Garden</h3>
+<p><a href="sage.html#boot">Sage</a> starts from private ROM and normally jumps to external SPI flash. A scan override supports SRAM boot. Sage loads the optional MCU and decides when to release application cores. Direct boot remains available for debugging. The application entry stays at <code>0x80000000</code>.</p>
+<h3>Give speculative loads priority</h3>
+<p>Lavender schedules work assuming fast load hits. A competing request waits when the performance core needs the same L2 resource. A bank can finish a request it already accepted. Continuous core traffic can starve a peer. The <a href="memory.html#priority">standard design</a> has four L2 banks. The single-bank profile is for debugging.</p>
+<h3>Define who owns each line</h3>
+<p>Lavender, Smol and DMA belong in one coherent domain. A local directory already coordinates the Smol test caches. Each Minion owns the maintenance of its private L1. Software must <a href="mimosa.html#handoff">publish and relinquish a buffer</a> before another agent changes it.</p>
+<h3>Share services across Gardens</h3>
+<p>The <a href="jasmine.html#scale">multi-Garden comparison</a> uses Garden 0’s L2 and a common clock. The target gives each Garden its own L2 and keeps address-mapped directory homes reachable during shutdown. Shared VirtIO, coherent DMA and accelerators belong on the <a href="io.html#devices">chip fabric</a>.</p>
+<h3>Let firmware choose the power policy</h3>
+<p>Sage uses board-specific information to grant work. The SoC supplies reset causes and a power warning. <a href="power.html">Suspend to powered SRAM</a> and recovery after a complete outage have different storage requirements. Only external SPI flash survives a complete loss of supply today.</p>
+<h2 id="targets">System targets and current limits</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th scope="col">Area</th><th scope="col">Current implementation</th><th scope="col">Target</th></tr></thead>
+<tbody>
+<tr><td>Clocks</td><td>One prototype clock. Smol advances every other cycle in its fixture.</td><td>4 GHz Garden, synchronous 2 GHz Smol, separate 2 GHz SoC and 500 MHz Sage clocks.</td></tr>
+<tr><td>Memory</td><td>Sv48 in standard Lavender, 32-bit Jasmine addresses and small test memories.</td><td>48-bit physical addresses, Sv48 translation and 16 GiB with 50 ns fixed latency.</td></tr>
+<tr><td>Power</td><td>Release controls and a standalone clock-gating test.</td><td>Independent suspend for Lavender, each Smol, Mimosa as a group and the L2.</td></tr>
+<tr><td>Software</td><td>Bare-metal RV64 programs and directed hardware tests.</td><td>Managed application boot, shared devices and workloads that run on either application CPU family.</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="start">Where to start</h2>
+<p>Run these from the repository root using the sibling LiveHD build. The second command reads the external SmolRV64 checkout.</p>
+<pre><code>make check managed-boot
+make smol-caches smol-boot SMOL=../smolrv64</code></pre>
+<p>See <a href="verification.html">verification coverage and known gaps</a>, the <a href="io.html">address map</a> and <a href="acknowledgements.html">code and research credits</a>.</p>
+<h2 id="sources">Source files</h2>
+<div class="related">
+<a href="../soc/Managed.prp">Managed.prp</a>
+<a href="../soc/Cluster.prp">Cluster.prp</a>
+<a href="../soc/Garden.prp">Garden.prp</a>
+<a href="../soc/Chip.prp">Chip.prp</a>
+<a href="../soc/MANAGED.md">MANAGED.md</a>
+</div>
+</main>
+<footer><div><a href="architecture.html" aria-current="page">Fragrant architecture</a>
+<a href="lavender-perf.html">Lavender performance →</a></div></footer>
+</body>
+</html>

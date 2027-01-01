@@ -1,0 +1,109 @@
+const tile = import("../mimosa/Tile.Tile")
+const tl = import("../jasmine/Link")
+
+pub mod MinionISA(clock:Clock, reset:Reset, garden:U4, slot:U3, cache:U1, evict:U1, stall:U1) ->
+    (reads:U4@[], writes:U4@[], address:U32@[], fault:U1@[]) {
+  // ET software reads hartid (0xcd0). Compare it with mhartid (0xf14)
+  // in machine mode, spin on disagreement, then select a 64-byte line.
+  const ids:[4]U64 = (
+    0xcd0022f3007f0397, // auipc t2,0x7f0     csrr t0,hartid
+    0x00629063f1402373, // csrr t1,mhartid    bne t0,t1,.
+    0x005383b300629293, // slli t0,t0,6       add t2,t2,t0
+    0x0000006f0003be03) // ld t3,0(t2)        j .
+  // Write 42 over 17 in the upper half, fence, then publish one line
+  // to L2. A later read of that word selects the final load address.
+  // Model a peer writing 43 once all eight writeback beats arrive.
+  const op = if evict != 0 { 0x89f31073 } else { 0x8bf31073 }
+  const maintenance:[8]U64 = (
+    0x02a00293007f0397, // auipc t2,0x7f0     li t0,42
+    0x0ff0000f0253b423, // sd t0,40(t2)       fence
+    0x03a3131300100313, // li t1,1            slli t1,t1,58 (L2)
+    0x04000f9300736333, // or t1,t1,t2        li x31,64 (stride)
+    0x00600e9300000000 | op, // csrw evict_va/flush_va,t1    li t4,6
+    0x0283be03830e9073, // csrw tensor_wait,t4    ld t3,40(t2)
+    0x01c38e33006e1e13, // slli t3,t3,6       add t3,t2,t3
+    0x0000006f000e3e83) // ld t4,0(t3)        j .
+  reg sending:U1 = 0
+  reg request:tl.Packet = nil
+  reg beat:U3:[ordering="old"] = 0
+  reg fills:U4:[ordering="old"] = 0
+  reg stores:U4:[ordering="old"] = 0
+  reg bad:U1 = 0
+  reg line:U32 = 0
+  mut response = tl.idle
+  response.ch = tl.D
+  response.opcode = U1(request.opcode == 4)
+  response.size = request.size
+  response.tl_source = request.tl_source
+  const lane = beat#[0..+2]
+  response.data = if request.addr == 0x80010000 and cache == 0 { ids[lane] }
+                  elif request.addr >> 6 == 0x80010000 >> 6 and cache != 0 { maintenance[(request.addr#[5] << 2) | lane] }
+                  elif request.addr == 0x80800000 { if stores == 8 and beat == 5 { 43 } else { 17 } }
+                  else { 0x0000006f0000006f }
+  const ready = U1(sending == 0 and stall == 0)
+  const valid = sending & ~stall
+  const m = tile(clock, reset, shire=garden + 1, number=slot, enable=1, vector=0x80010000,
+    txr=ready, rxv=valid, rx=response)
+  if ready != 0 and m.txv != 0 {
+    sending = 1
+    request = m.tx
+    beat = 0
+    if m.tx.opcode == 0 {
+      if cache == 0 or m.tx.size != 3 or m.tx.mask != 255 or m.tx.addr != 0x80800000 + stores*8 or
+         m.tx.data != (if stores == 5 { 42 } else { 17 }) { bad = 1 }
+      wrap stores += 1
+    } elif m.tx.size == 6 and m.tx.opcode == 4 {
+      wrap fills += 1
+      line = m.tx.addr
+      if cache != 0 {
+        if fills <= evict and m.tx.addr != 0x80800000 { bad = 1 }
+        if fills != 0 and stores != 8 { bad = 1 }
+      }
+    }
+  } elif valid != 0 and m.rxr != 0 {
+    if request.size == 3 or beat == 7 or (request.size == 5 and beat == 3) { sending = 0 }
+    wrap beat += 1
+  }
+  reads = fills
+  writes = stores
+  address = line
+  fault = bad | m.fault | m.exception
+}
+
+test mimosa.hartid {
+  mut m = MinionISA
+  // Reuse one physical tile for all eight thread-zero IDs in each Garden.
+  tick 32768 {
+    m.reset = clock%256 < 8
+    m.cache = 0
+    m.evict = 0
+    m.stall = 0
+    m.garden = clock >> 11
+    m.slot = (clock >> 8)%8
+    step
+    if clock%256 >= 8 { assert(m.fault == 0, "Minion ID program trapped") }
+    if clock%256 == 255 {
+      const expected = 64*(m.garden + 1) + 2*m.slot
+      assert(m.reads == 1 and m.address == 0x80800000 + 64*expected, "ET hartid and mhartid must agree on the slot")
+    }
+  }
+}
+
+test mimosa.maintenance {
+  mut m = MinionISA
+  tick 4096 {
+    m.reset = clock%1024 < 8
+    m.garden = 0
+    m.slot = 0
+    m.cache = 1
+    m.evict = U1(clock%2048 >= 1024)
+    m.stall = U1(clock >= 2048 and clock%5 < 2)
+    step
+    if clock%1024 >= 8 { assert(m.fault == 0, "Minion cache operation or writeback failed") }
+    if clock%1024 == 1023 {
+      assert(m.writes == 8, "expected one full line writeback")
+      assert(m.reads == 2 + m.evict, "only eviction must force a refill")
+      assert(m.address == 0x80800000 + 64*(42 + m.evict), "expected 42 after flush and 43 after eviction")
+    }
+  }
+}

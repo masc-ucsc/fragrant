@@ -1,0 +1,118 @@
+const frame = import("SpiRead.Frame")
+const map = import("../soc/AddressMap")
+
+// One serial engine, one outstanding request. A normal instruction
+// refill uses just 03h. Only an explicit Sage MMIO store can issue a
+// program or erase. Keep the contents and lifetime of records in software.
+pub mod SpiNor<divider=4, pollLimit=2097152>(
+  clock:Clock, reset:Reset, valid:U1, fetch:U1, address:U24, request:U64,
+  inhibit:U1, miso:U1, progress:U1=0,
+) -> (ready:U1@[], failed:U1@[], data:U64@[], csn:U1@[], sck:U1@[], mosi:U1@[]) {
+  cassert(pollLimit >= 2)
+  cassert(map.flashSector == 0x68fff000)
+  comptime const idle = 0
+  comptime const check = 1
+  comptime const read = 2
+  comptime const enable = 3
+  comptime const armed = 4
+  comptime const modify = 5
+  comptime const poll = 6
+  comptime const disable = 7
+  comptime const error = 8
+  reg phase:U4:[ordering="old"] = idle
+  reg attempts:Unsigned(max=pollLimit - 1):[ordering="old"] = 0
+  reg gap:Unsigned(max=8*divider):[ordering="old"] = 0
+  // A tile reset can abandon a transfer just as CS rises. Check BUSY
+  // before resuming XIP if the NOR may still be programming or erasing.
+  reg outstanding:U1:[ordering="old"] = 0
+  const op = request#[0..+2]
+  // Only the internal task adapter may select the two progress sectors.
+  const region = request#[12..+20]
+  const sector = if progress != 0 {
+    region == map.progressA >> 12 or region == map.progressB >> 12
+  } else { region == map.flashSector >> 12 }
+  const legal = sector and ((op == 0 and request >> 32 == 0) or op == 1 or
+                            (request#[0..+12] == 2 and request >> 32 == 0))
+  const location:U24 = if fetch != 0 { address } else { request#[2..+22] << 2 }
+  mut payload:U32 = 0
+  for i in 0..<4 { payload#[8*i..+8] = request#[8*(7-i)..+8] }
+
+  // Select the next frame. Delay between commands with CS high.
+  mut command:U64 = 5 << 56
+  mut bits:U7 = 16
+  if phase == read {
+    command = (3 << 56) | (location << 32)
+    bits = if fetch != 0 { 96 } else { 64 }
+  } elif phase == enable or phase == disable {
+    command = if phase == enable { 6 << 56 } else { 4 << 56 }
+    bits = 8
+  } elif phase == modify {
+    command = ((if op == 1 { 2 } else { 0x20 }) << 56) | (location << 32) | payload
+    bits = if op == 1 { 64 } else { 32 }
+  }
+  // Once a frame starts, finish it. Truncating a page program after
+  // a whole byte could commit a partial word.
+  reg sending:U1:[ordering="old"] = 0
+  const blocked = inhibit != 0 and sending == 0 and (phase == enable or phase == modify)
+  const active = phase != idle and phase != error and valid != 0 and gap == 0 and !blocked
+  const rx = frame<divider=divider>(clock, reset, valid=U1(active), bits, command, miso)
+  csn = rx.csn
+  sck = rx.sck
+  mosi = rx.mosi
+  sending = U1(active and rx.ready == 0)
+  const busy = rx.data#[0] != 0
+  const wel = rx.data#[1] != 0
+  ready = 0
+  failed = 0
+  data = 0
+  if gap != 0 { wrap gap -= 1 }
+  if valid == 0 {
+    if sending != 0 { gap = 8*divider }
+    phase = idle
+  } elif phase == idle {
+    attempts = 0
+    if fetch != 0 { phase = if outstanding != 0 { check } else { read } }
+    elif !legal { phase = error }
+    else { phase = check }
+  } elif phase == error {
+    ready = 1
+    failed = 1
+    phase = idle
+  } elif blocked {
+    phase = if phase == modify { disable } else { error }
+  } elif active {
+    if phase == modify { outstanding = 1 }
+    if rx.ready != 0 {
+      gap = 8*divider
+      if phase == read {
+        if fetch != 0 {
+          for i in 0..<8 { data#[8*i..+8] = rx.data#[8*(7-i)..+8] }
+          gap = 2*divider
+        } else {
+          for i in 0..<4 { data#[8*i..+8] = rx.data#[8*(3-i)..+8] }
+        }
+        ready = 1
+        phase = idle
+      } elif phase == enable { phase = armed }
+      elif phase == armed { phase = if wel and !busy and inhibit == 0 { modify } else { disable } }
+      elif phase == disable { phase = error }
+      elif phase == modify { phase = poll }
+      elif busy {
+        outstanding = 1
+        if attempts == pollLimit - 1 { phase = error }
+        else { wrap attempts += 1 }
+      } else {
+        outstanding = 0
+        attempts = 0
+        if phase == poll {
+          if wel { phase = disable }
+          else {
+            ready = 1
+            phase = idle
+          }
+        } elif fetch != 0 or op == 0 { phase = read }
+        else { phase = enable }
+      }
+    }
+  }
+}

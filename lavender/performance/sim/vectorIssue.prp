@@ -1,0 +1,477 @@
+const serial = import("../backend/pyrope/SerialIssue.SerialIssue")
+const cfg    = import("../common/pyrope/XSConfig")
+const line   = import("../cache/pyrope/Line")
+const load   = import("../mem/pyrope/VectorLoad.VectorLoad")
+
+pub mod vectorIssue(
+  clock:Clock,
+  reset:Reset,
+  younger:U1=0,
+  ahead:U1,
+  nextLoad:U3=0,
+  drained:U1=0,
+  head:U1,
+  store:U1,
+  address:U64,
+  flush:U1,
+  hit:U1,
+  data:U64,
+  wakeKey:U58,
+  inject:U16,
+) -> (both:U1@[], consumed:U1@[], failed:U1@[], high:U64@[], low:U64@[], offset:U4@[], read:U1@[], upper:U128@[], word:U61@[]) {
+  mut scalar:[2]line.Read   = nil
+  mut reply:[2]line.Reply   = nil
+  mut wake:[2]line.Query    = nil
+  mut release:[2]line.Query = nil
+  for i in 0..<2 {
+    scalar[i]  = (address=0, age=1, covered=0, size=3, valid=0)
+    reply[i]   = (ready=hit, data=data ^ i, bad=0)
+    wake[i]    = (key=wakeKey, valid=U1(wakeKey != 0 and i == 0))
+    release[i] = line.idle
+  }
+  const v = load<C=cfg.small>(
+    nextLoad,
+    drained,
+    extraData=(data << 64) | (data + 2),
+    clock,
+    reset,
+    scalar,
+    flush,
+    store,
+    wake,
+    release,
+    inject,
+    handled=3,
+    ahead=(address=64 + 64*younger, mask=65535, packed=1, size=0, slot=3 + younger, valid=ahead),
+    owner=if younger != 0 and address == 128 { 4 } else { 3 },
+    fragment=(
+      bits=0,
+      mask=if store != 0 {
+        1
+      } else {
+        65535
+      },
+      valid=1,
+    ),
+    mem=(compare=0, address=address, store=store, command=store, data=0, size=0),
+    valid=head,
+    result=reply,
+    covered=scalar,
+    scalarLookup=scalar,
+  )
+  reg pair:U1    = nil
+  reg extra:U128 = nil
+  both  = pair
+  upper = extra
+  pair  = v.ready & v.dual
+  extra = v.second
+  reg retired:U1:[reset_pin=reset] = 0
+  reg checked:U1:[reset_pin=reset] = 0
+  reg bits:U128                    = nil
+  reg bad:U1                       = nil
+  reg pos:U4                       = nil
+  reg selected:U61                 = nil
+  word     = selected
+  selected = v.lookup[0]
+  read     = checked
+  consumed = retired
+  low      = bits#[0..+64]
+  high     = bits#[64..+64]
+  failed   = bad
+  offset   = pos
+  retired  = v.ready
+  checked  = v.reads[0].valid
+  bits     = v.data
+  bad      = v.bad
+  pos      = v.faultByte
+}
+
+test vectorIssue.waitForLine {
+  mut d = vectorIssue
+  tick 12 {
+    d.reset   = clock == 0
+    d.ahead   = U1(clock >= 1 and clock < 5)
+    d.head    = U1(clock >= 5 and clock <= 11)
+    d.address = 64
+    d.store   = 0
+    d.flush   = 0
+    d.hit     = U1(clock >= 4)
+    d.data    = 0x1234
+    d.inject  = 0x1200
+    d.wakeKey = if clock == 4 { 2 } elif clock == 6 { 1 } else { 0 }
+    step
+    assert(d.read == U1(clock == 3 or clock == 10))
+    assert(d.consumed == U1(clock == 11))
+    if clock == 11 {
+      assert(d.low == 0x1234 and d.high == 0x1235 and d.failed == 1 and d.offset == 9)
+    }
+  }
+}
+
+test vectorIssue.lateStore {
+  mut d = vectorIssue
+  tick 30 {
+    const phase = clock%10
+    d.reset   = clock == 0
+    d.ahead   = U1(phase >= 1 and phase < 5)
+    d.head    = U1(phase >= 5 and phase <= (if clock < 10 { 5 } else { 8 }))
+    d.store   = U1(phase == 4 and clock < 20)
+    d.address = if clock == 4 { 80 } elif clock == 14 { 79 } else { 64 }
+    d.flush   = U1(clock == 24)
+    d.hit     = 1
+    d.data    = if phase < 5 { 1 } else { 2 }
+    d.inject  = 0
+    d.wakeKey = 0
+    step
+    assert(d.read == U1(phase == 3 or (phase == 7 and clock > 10)))
+    assert(d.consumed == U1(clock == 5 or clock == 18 or clock == 28))
+    if d.consumed != 0 {
+      assert(d.low == (if clock == 5 { 1 } else { 2 }))
+    }
+  }
+}
+
+test vectorIssue.wrongAddress {
+  mut d = vectorIssue
+  tick 8 {
+    d.reset   = clock == 0
+    d.ahead   = U1(clock == 1)
+    d.head    = U1(clock >= 2 and clock <= 6)
+    d.address = 128
+    d.store   = 0
+    d.flush   = 0
+    d.hit     = 1
+    d.data    = clock
+    d.inject  = 0
+    d.wakeKey = 0
+    step
+    if clock == 2 {
+      assert(d.word == 0)
+    }
+    if clock == 4 {
+      assert(d.word == 16)
+    }
+    assert(d.read == U1(clock == 5))
+    assert(d.consumed == U1(clock == 6))
+    if d.consumed != 0 {
+      assert(d.low == 5)
+    }
+  }
+}
+
+// Sweep a byte store across the line and both neighboring lines.
+// Encode the sample cycle in the data so stale results are observable.
+test vectorIssue.byteOverlap {
+  mut d = vectorIssue
+  tick 23040 {
+    const phase   = clock%10
+    const pos     = clock/160
+    const fault   = (clock/10)%16
+    const overlap = pos >= 64 and pos < 80
+    const consume = if overlap { 8 } else { 5 }
+    const sample  = if overlap { 7 } else { 3 }
+    d.reset   = phase == 0
+    d.ahead   = U1(phase >= 1 and phase < 5)
+    d.head    = U1(phase >= 5 and phase <= consume)
+    d.address = if phase == 4 { pos } else { 64 }
+    d.store   = U1(phase == 4)
+    d.flush   = 0
+    d.hit     = 1
+    d.data    = phase
+    d.inject  = 1 << fault
+    d.wakeKey = 0
+    step
+    assert(d.consumed == U1(phase == consume))
+    if d.consumed != 0 {
+      assert(d.low == sample and d.high == (sample ^ 1))
+      assert(d.failed == 1 and d.offset == fault)
+    }
+  }
+}
+
+// An older store and the speculative load launch together. At S1 the
+// address check races the CAM lookup. Replay only overlapping bytes.
+test vectorIssue.sameLaunch {
+  mut d = vectorIssue
+  tick 144 {
+    const phase   = clock%8
+    const offset  = clock/8
+    const overlap = offset > 0 and offset <= 16
+    d.reset   = phase == 0
+    d.ahead   = U1(phase == 1)
+    d.head    = U1(phase >= 2 and phase <= (if overlap { 7 } else { 4 }))
+    d.store   = U1(phase == 1)
+    d.address = if phase == 1 { 63 + offset } else { 64 }
+    d.flush   = 0
+    d.hit     = 1
+    d.data    = phase
+    d.inject  = 0
+    d.wakeKey = 0
+    step
+    assert(d.read == U1(phase == 3 or (overlap and phase == 6)))
+    assert(d.consumed == U1(phase == (if overlap { 7 } else { 4 })))
+    if d.consumed != 0 {
+      assert(d.low == (if overlap { 6 } else { 3 }))
+    }
+  }
+}
+
+pub mod setupWake(clock:Clock, reset:Reset, valid:U1, x:U32, setupAge:U2=0) -> (issue:U1@[], retire:U1@[]) {
+  const C = cfg.standard
+  const a = serial<C>(clock, reset, valid, x, setupAge, slot=0, change=0)
+  reg saved:U2 = nil
+  issue  = saved#[0]
+  retire = saved#[1]
+  saved  = a.forwarding | (a.grant << 1)
+}
+
+test setupWake.vset {
+  mut d = setupWake
+  tick 9 {
+    d.reset = clock == 0
+    d.valid = U1(clock > 0 and clock <= 7)
+    d.x     = if clock == 7 { 0x5e01b157 } else { 0xc0087557 }
+    step
+    assert(d.issue == U1(clock >= 4 and clock <= 6))
+    assert(d.retire == U1(clock == 6))
+  }
+}
+
+// Immediate setup crosses from ALU3. The LSU can consume VL
+// before a VFEX register operand can cross the same boundary.
+test setupWake.immediate {
+  mut d = setupWake
+  tick 8 {
+    d.reset    = clock == 0
+    d.valid    = U1(clock != 0)
+    d.setupAge = if clock == 1 { 1 } elif clock == 2 { 2 } else { 0 }
+    d.x        = if clock <= 2 { 0xc1b87057 } elif clock == 3 { 0x02057407 } else { 0x02840857 }
+    step
+    assert(d.issue == U1(clock == 2))
+    assert(d.retire == U1(clock == 2 or clock == 3 or clock == 7))
+  }
+}
+
+const vec = import("../mem/pyrope/VectorAccess")
+const u   = import("../backend/pyrope/IntUop")
+
+pub mod preview(x:U32, mask:U16, mapped:U1, free:U1) -> (addr:U64@[], lanes:U16@[], packed:U1@[], valid:U1@[]) {
+  mut candidate:u.Issue<cfg.small> = nil
+  candidate.valid     = 1
+  candidate.op.slot   = 1
+  candidate.op.inst.x = x
+  const d = vec.preview<C=cfg.small>(base=0x80000400, candidate, enabled=1, mapped, mask, indexReady=free, offset=0x123408, length=8, kind=0, start=0)
+  addr   = d.address
+  lanes  = d.mask
+  valid  = d.valid
+  packed = d.packed
+}
+
+test preview.sources {
+  mut d = preview
+  d.free   = 0
+  d.mask   = 0x55
+  d.mapped = 0
+  d.x      = 0x00040207
+  step
+  assert(d.valid == 1 and d.packed == 1 and d.lanes == 0x55)
+  d.mask = 0xaa
+  step
+  assert(d.valid == 0, "masked first element cannot launch")
+  d.x = 0x06240207
+  step
+  assert(d.valid == 0, "indexed read waits for VS2")
+  d.free = 1
+  step
+  assert(d.valid == 1 and d.packed == 0 and d.addr == 0x80000408 and d.lanes == 1)
+  d.x      = 0x02040207
+  d.mapped = 1
+  step
+  assert(d.valid == 1 and d.packed == 0 and d.lanes == 1, "watched beat checks one element at a time")
+}
+
+// Four aligned sectors overlap S2 and S3 for the next S1
+// sample. A fault prevents the following sample and survives to S3.
+test vectorIssue.stream {
+  mut d = vectorIssue
+  tick 22 {
+    const phase = clock%11
+    d.reset    = phase == 0
+    d.ahead    = 0
+    d.head     = U1(phase > 0 and (clock < 11 or phase <= 6))
+    d.nextLoad = if phase <= 5 { 2 } elif phase == 6 { 1 } else { 0 }
+    d.address  = if phase <= 4 { 64 } elif phase == 5 { 80 } elif phase == 6 { 96 } else { 112 }
+    d.store    = 0
+    d.flush    = 0
+    d.hit      = 1
+    d.data     = clock*2
+    d.inject   = if clock >= 16 { 1 } else { 0 }
+    d.wakeKey  = 0
+    step
+    if phase > 0 {
+      const result = phase >= 4 and phase <= 7 and (clock < 11 or phase <= 5)
+      assert(d.consumed == U1(result))
+      if result {
+        assert(d.low == (clock - 1)*2 and d.high == (clock - 1)*2 + 1)
+        assert(d.failed == U1(clock >= 16))
+        if phase < 6 and d.failed == 0 {
+          assert(d.word == 4 + phase*2)
+        } else {
+          assert(d.word == 0)
+        }
+      }
+    }
+  }
+}
+
+// The younger request is already in S2 when the older owner returns.
+// A delayed ROB transition must hold its data. Flush discards it.
+test vectorIssue.owners {
+  mut d = vectorIssue
+  tick 20 {
+    const p = clock%10
+    d.reset    = p == 0
+    d.younger  = 1
+    d.ahead    = U1(p >= 2 and p <= 4)
+    d.head     = U1((p >= 1 and p <= 4) or p == 6)
+    d.nextLoad = 0
+    d.address  = if p <= 4 { 64 } else { 128 }
+    d.store    = 0
+    d.flush    = U1(clock == 15)
+    d.hit      = 1
+    d.data     = clock*2
+    d.inject   = 0
+    d.wakeKey  = 0
+    step
+    if p > 0 {
+      assert(d.consumed == U1(p == 4 or clock == 6))
+      if p == 3 {
+        assert(d.word == 16)
+      }
+      if p == 4 {
+        assert(d.low == (clock - 1)*2)
+      }
+      if clock == 6 {
+        assert(d.low == 8)
+      }
+    }
+  }
+}
+
+// While slot 3 sleeps, slot 4 can miss or supply a clean result.
+// Neither can bypass the retiring head. A miss must recheck at S2.
+test vectorIssue.independentMiss {
+  mut d = vectorIssue
+  tick 40 {
+    const t = clock%20
+    d.reset   = t == 0
+    d.younger = 1
+    d.head    = U1(t > 0 and t <= 13)
+    d.ahead   = U1(t > 0 and t <= 12)
+    d.address = if t <= 12 { 64 } else { 128 }
+    d.hit     = U1(t >= 6 or (clock < 20 and t == 5))
+    d.data    = clock*2
+    d.store   = 0
+    d.flush   = 0
+    d.inject  = 0
+    d.wakeKey = if t == 7 { 1 } else { 0 }
+    step
+    if t != 0 {
+      assert(d.read == U1(t == 3 or t == 5 or t == 11 or clock == 32))
+      assert(d.consumed == U1(t == 12 or t == 13))
+      if clock == 13 {
+        assert(d.low == 10)
+      }
+      if clock == 33 {
+        assert(d.low == 64)
+      }
+    }
+  }
+}
+
+test vectorIssue.dual {
+  mut d = vectorIssue
+  tick 28 {
+    const p      = clock%7
+    const retry  = clock >= 7 and clock < 14
+    const kill   = clock >= 14 and clock < 21
+    const single = clock >= 21
+    d.reset    = p == 0
+    d.drained  = U1(!single)
+    d.ahead    = 0
+    d.head     = U1(p > 0 and p <= 5)
+    d.store    = 0
+    d.nextLoad = if p <= 4 { 3 } elif single { 2 } else { 1 }
+    d.address  = if p <= 4 { 64 } elif single { 80 } else { 96 }
+    d.data     = clock
+    d.flush    = U1(kill and p == 3)
+    d.hit      = U1(!retry or p != 3)
+    d.inject   = 0
+    d.wakeKey  = 0
+    step
+    if p == 4 or p == 5 {
+      assert(d.consumed == U1(!retry and !kill))
+      assert(d.both == U1(!retry and !kill and !single))
+      if d.both != 0 {
+        assert(d.low == clock - 1 and d.upper == (((clock - 1) << 64) | (clock + 1)))
+      }
+    }
+  }
+}
+
+// Issue only active byte lanes up to the first disabled sector. A page
+// transition, even to the immediately following VPN, needs a new lookup.
+pub mod sectorPlan(address:U64, index:U8, limit:U8, mask:U128, size:U2, vm:U1) -> (count:U3@[], lanes:U80@[], next:U8@[]) {
+  const plan = vec.lookahead<C=cfg.small>(addr=address, index, limit, mask, size, vm)
+  count = plan.count
+  lanes = plan.lanes
+  next  = vec.skip<C=cfg.small>(index, limit, mask)
+}
+
+test sectorPlan.masked {
+  mut d = sectorPlan
+  d.address = 0x80000000
+  d.size    = 2
+  d.vm      = 0
+  d.limit   = 14
+  d.index   = 0
+  d.mask    = 0x31d1
+  step
+  assert(d.count == 3 and d.lanes == 0x00ff000fff0f, "replicate mask bits across e32 bytes")
+  assert(d.next == 4)
+  d.mask = 0x3001
+  step
+  assert(d.count == 0 and d.next == 12, "do not prefetch through a disabled sector")
+  d.mask = 0
+  step
+  assert(d.next == 14, "stop skipping at VL")
+  d.vm      = 1
+  d.address = 0xfe0
+  step
+  assert(d.count == 1 and d.lanes == 65535)
+  d.address = 0xff0
+  step
+  assert(d.count == 0)
+}
+
+test sectorPlan.wide {
+  mut d = sectorPlan
+  d.address = 0
+  d.size    = 3
+  d.vm      = 1
+  d.mask    = 0
+  d.index   = 2
+  d.limit   = 13
+  step
+  assert(d.count == 5 and d.lanes == 0x00ffffffffffffffffff, "S1 follows paired S2 and S3 returns")
+  d.size  = 0
+  d.limit = 110
+  d.index = 64
+  d.vm    = 0
+  d.mask  = 1 << 94
+  step
+  assert(d.next == 80)
+  d.index = 80
+  step
+  assert(d.next == 94)
+}

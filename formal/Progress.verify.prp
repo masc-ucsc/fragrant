@@ -1,0 +1,25 @@
+const progress = import("../soc/Progress.Progress")
+
+formal progress.publication {
+  mut dut = progress
+  assert((dut.reset == true or dut.host.valid == 0) implies dut.access.valid == 0,
+         "cancel device access on reset or withdrawal")
+  assert((dut.access.valid != 0 and dut.access.write != 0) implies
+         (dut.loaded != 0 and dut.access.index >> 2 != dut.slot),
+         "never write into the recovered slot")
+  assert((dut.access.valid != 0 and dut.access.write != 0 and (dut.access.index & 3) == 0) implies
+         (dut.access.data == 0 or
+          ((dut.access.data >> 32) ^ (dut.access.data & 0xffffffff)) == 0xffffffff),
+         "write only invalid or complementary generation tags")
+  assert((dut.access.valid != 0 and dut.access.write != 0 and (dut.access.index & 3) == 0 and
+          dut.access.data != 0) implies
+         ((dut.access.data & 0xffffffff) == ((dut.generation + 1) & 0xffffffff)),
+         "publish the immediate successor including wraparound")
+  // During publication the controller ignores device read data.
+  // Use these free bits as all possible masks of an interrupted write.
+  assert((dut.access.valid != 0 and dut.access.write != 0 and (dut.access.index & 3) == 0 and
+          (((dut.access.data & dut.device.data) >> 32) ^
+           ((dut.access.data & dut.device.data) & 0xffffffff)) == 0xffffffff) implies
+         (dut.access.data & dut.device.data) == dut.access.data,
+         "a subset of published bits cannot become a different valid tag")
+}
